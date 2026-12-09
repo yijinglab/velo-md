@@ -69,12 +69,17 @@ impl EditorView {
         self.commit_active_block(cx);
 
         let text = self.doc.edit_text(ix);
+        // 用 `&mut *window` 重借用：否则 `&mut Window` 会被闭包移走，
+        // 后面的 `focus(window, cx)` 就没得用了。
         self.input
-            .update(cx, |state, cx| state.set_value(text, window, cx));
+            .update(cx, |state, cx| state.set_value(text, &mut *window, cx));
 
         self.active_block = Some(ix);
         self.rebuild_sizes();
-        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        // 先取出 owned 的 FocusHandle，避免 `read(cx)` 的临时借用
+        // 与 `focus(window, cx)` 需要的 `&mut App` 打架。
+        let handle = self.input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
         cx.notify();
     }
 
@@ -96,7 +101,7 @@ impl EditorView {
         };
 
         // 写回可能改变块数（超 4096B 二次切分），行高表需要重建。
-        self.doc.replace_block(ix, &new_text);
+        let _ = self.doc.replace_block(ix, &new_text);
         self.rebuild_sizes();
         cx.notify();
     }
