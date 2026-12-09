@@ -54,14 +54,20 @@ jobs:
           "$BIN" --headless-bench 50MB_stress.md 2>&1 | tee -a bench.log
           bench_rc=${PIPESTATUS[0]}
 
-          # 把基准输出写进 Job Summary：无需 token 即可从 check-run API 读到，
-          # 便于在无法访问 Actions 日志时定位门禁失败的具体数值。
+          # 把基准输出写进 Job Summary
           {
             echo "### Headless bench (${{ matrix.os }})"
             echo '```'
             cat bench.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+          # 同时发一条 check-run 注解：注解可通过 check-runs API 免认证读取，
+          # 在拿不到 Actions 日志时也能看到 mmap/index/rope/rss 的具体数值。
+          MSG=$(awk '{gsub(/%/,"%25"); printf "%s%%0A", $0}' bench.log)
+          LEVEL=notice
+          if [ "$bench_rc" -ne 0 ]; then LEVEL=error; fi
+          echo "::${LEVEL} title=velo-md bench (${{ matrix.os }}) gen_rc=${gen_rc} bench_rc=${bench_rc}::${MSG}"
 
           if [ "$gen_rc" -ne 0 ]; then exit "$gen_rc"; fi
           exit "$bench_rc"
