@@ -10,6 +10,7 @@ mod editor_view;
 mod markdown;
 mod stress_gen;
 mod theme;
+mod typst_engine;
 
 use std::path::PathBuf;
 use std::time::Instant;
