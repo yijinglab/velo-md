@@ -207,6 +207,7 @@ impl EditorView {
                     .text_color(rgb(t.text_secondary))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(t.bg_hover)))
+                    .id("theme-toggle")
                     .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
                         this.dark = !this.dark;
                         cx.notify();
@@ -217,29 +218,40 @@ impl EditorView {
 
     // ------------------------------------------------------------------ 侧栏
 
+    fn tab_button(
+        &self,
+        label: &'static str,
+        index: usize,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.sidebar_tab == index;
+        div()
+            .flex_1()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .text_size(px(11.0))
+            .text_color(rgb(if selected { t.text_primary } else { t.text_muted }))
+            .bg(if selected {
+                rgb(t.bg_elevated)
+            } else {
+                rgb(t.bg_sidebar)
+            })
+            .cursor_pointer()
+            .id(("tab", index))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.sidebar_tab = index;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let tab = self.sidebar_tab;
-
-        let tab_button = |label: &'static str, index: usize, t: Theme, cx: &mut Context<Self>| {
-            let selected = tab == index;
-            div()
-                .flex_1()
-                .h(px(24.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .text_size(px(11.0))
-                .text_color(rgb(if selected { t.text_primary } else { t.text_muted }))
-                .bg(if selected { rgb(t.bg_elevated) } else { rgb(t.bg_sidebar) })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                    this.sidebar_tab = index;
-                    cx.notify();
-                }))
-                .child(label)
-        };
 
         let mut list = div().flex().flex_col().gap(px(2.0)).px(px(10.0)).pt(px(8.0));
         if tab == 0 {
@@ -303,8 +315,8 @@ impl EditorView {
                     .m(px(10.0))
                     .rounded(px(7.0))
                     .bg(rgb(t.bg_hover))
-                    .child(tab_button("大纲", 0, t, cx))
-                    .child(tab_button("压测", 1, t, cx)),
+                    .child(self.tab_button("大纲", 0, t, cx))
+                    .child(self.tab_button("压测", 1, t, cx)),
             )
             .child(list)
             .child(div().flex_1())
@@ -374,7 +386,7 @@ impl EditorView {
                                 .map(|b| (b.start, b.end))
                                 .unwrap_or((0, 0));
 
-                            let inner = if active {
+                            let inner: AnyElement = if active {
                                 // 编辑态：Indigo 描边 + 左侧 3px 指示条 + 字节区间
                                 div()
                                     .flex()
@@ -420,6 +432,7 @@ impl EditorView {
                                             }
                                         },
                                     ))
+                                    .into_any_element()
                             } else {
                                 // 预览态：无边框，Hover 仅浮现极淡底色
                                 div()
@@ -434,11 +447,13 @@ impl EditorView {
                                     .text_size(px(13.0))
                                     .text_color(rgb(t.text_primary))
                                     .child(this.doc.row_text(ix))
+                                    .id(("row", ix))
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, window, cx| {
                                             this.activate_block(ix, window, cx);
                                         },
                                     ))
+                                    .into_any_element()
                             };
 
                             let row_height = if active {
