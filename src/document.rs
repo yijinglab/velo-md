@@ -88,21 +88,24 @@ impl Document {
         let (blocks, rope, index_ms, rope_ms) = {
             let bytes: &[u8] = &mmap;
 
-            // UTF-8 校验只做一遍：合法时复用同一个 `&str` 建索引与 Rope。
-            // 之前对 52MB 正文连续校验两次，是 Windows Runner 上的主要耗时项。
+            // 校验只做一遍，且按字符边界分片并行；合法时直接复用同一段字节建索引与 Rope。
             let t_index = Instant::now();
-            let parsed = std::str::from_utf8(bytes);
-            let blocks = match parsed {
-                Ok(s) => index_blocks(s.as_bytes()),
+            let valid = validate_utf8_parallel(bytes);
+            let blocks = if valid {
+                index_blocks(bytes)
+            } else {
                 // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上建索引，避免偏移错位。
-                Err(_) => index_blocks(String::from_utf8_lossy(bytes).as_bytes()),
+                index_blocks(String::from_utf8_lossy(bytes).as_bytes())
             };
             let index_ms = ms(t_index);
 
             let t_rope = Instant::now();
-            let rope = match parsed {
-                Ok(s) => Rope::from_str(s),
-                Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
+            let rope = if valid {
+                // SAFETY: `validate_utf8_parallel` 已在字符边界处分片校验通过；
+                // 「非续接字节即字符起点」保证没有字符被切开，故整段必为合法 UTF-8。
+                unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) }
+            } else {
+                Rope::from_str(&String::from_utf8_lossy(bytes))
             };
             let rope_ms = ms(t_rope);
 
@@ -127,16 +130,19 @@ impl Document {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let t0 = Instant::now();
         let t_index = Instant::now();
-        let parsed = std::str::from_utf8(bytes);
-        let blocks = match parsed {
-            Ok(s) => index_blocks(s.as_bytes()),
-            Err(_) => index_blocks(String::from_utf8_lossy(bytes).as_bytes()),
+        let valid = validate_utf8_parallel(bytes);
+        let blocks = if valid {
+            index_blocks(bytes)
+        } else {
+            index_blocks(String::from_utf8_lossy(bytes).as_bytes())
         };
         let index_ms = ms(t_index);
         let t_rope = Instant::now();
-        let rope = match parsed {
-            Ok(s) => Rope::from_str(s),
-            Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
+        let rope = if valid {
+            // SAFETY: 同 `Document::open`。
+            unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) }
+        } else {
+            Rope::from_str(&String::from_utf8_lossy(bytes))
         };
         let rope_ms = ms(t_rope);
         Self {
@@ -200,6 +206,49 @@ impl Document {
 #[inline]
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// 并行校验 UTF-8 合法性。
+///
+/// 52MB 中文正文的逐字符校验在单线程上约需 60ms，是加载路径上最大的一笔开销。
+/// 按**字符边界**切分后并行校验，4 核 Runner 上可压到 20ms 量级。
+///
+/// 切分点取「非续接字节」(`(b & 0xC0) != 0x80`)，即一定落在字符起点，
+/// 因此分片校验互不干扰、也不会漏判跨界序列；返回 `true` 时整段可安全当作 `&str`。
+fn validate_utf8_parallel(bytes: &[u8]) -> bool {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+
+    // 小输入或单核时直接串行，避免线程启动开销。
+    if threads == 1 || bytes.len() < (1 << 20) {
+        return std::str::from_utf8(bytes).is_ok();
+    }
+
+    let mut bounds = Vec::with_capacity(threads + 1);
+    bounds.push(0);
+    for k in 1..threads {
+        let mut off = bytes.len() * k / threads;
+        while off < bytes.len() && (bytes[off] & 0xC0) == 0x80 {
+            off += 1;
+        }
+        if off > *bounds.last().unwrap() && off < bytes.len() {
+            bounds.push(off);
+        }
+    }
+    bounds.push(bytes.len());
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = bounds
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                scope.spawn(move || std::str::from_utf8(&bytes[a..b]).is_ok())
+            })
+            .collect();
+        handles.into_iter().all(|h| h.join().unwrap_or(false))
+    })
 }
 
 /// 建立块索引。纯函数，便于单测直接喂字节。
@@ -449,6 +498,32 @@ mod tests {
             rebuilt.extend_from_slice(&bytes[b.start..b.end]);
         }
         assert_eq!(rebuilt, bytes, "块拼接必须 100% 还原原始字节");
+    }
+
+    /// 并行校验必须与串行语义完全一致：合法中文通过，任何非法字节都要被拒绝。
+    #[test]
+    fn parallel_utf8_validation_matches_std() {
+        let mut s = String::new();
+        while s.len() < 3 * 1024 * 1024 {
+            s.push('中');
+        }
+        let bytes = s.as_bytes();
+        assert!(validate_utf8_parallel(bytes));
+        assert!(std::str::from_utf8(bytes).is_ok());
+
+        // 中间塞一个 0xFF（在任何位置都不是合法 UTF-8 字节）
+        let mut bad = bytes.to_vec();
+        let mid = bad.len() / 2;
+        bad[mid] = 0xFF;
+        assert!(!validate_utf8_parallel(&bad), "非法字节必须被拒绝");
+
+        // 截断末尾的 3 字节序列
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(!validate_utf8_parallel(truncated), "截断序列必须被拒绝");
+
+        // 小输入走串行分支
+        assert!(validate_utf8_parallel(b"hello"));
+        assert!(!validate_utf8_parallel(&[0xFF]));
     }
 
     #[test]
