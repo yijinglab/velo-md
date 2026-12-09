@@ -72,6 +72,10 @@ pub struct BlockEdit {
     pub new_blocks: usize,
     /// 字节增量（新长度 - 旧长度），可为负。
     pub delta: isize,
+    /// 分段耗时（微秒），用于定位写回热点。
+    pub rope_us: u32,
+    pub splice_us: u32,
+    pub shift_us: u32,
 }
 
 impl Document {
@@ -241,14 +245,17 @@ impl Document {
         let char_end = self.rope.byte_to_char(old.end);
 
         // 2) 局部替换（只动这一块，不重建整棵 Rope）
+        let t_rope = Instant::now();
         if char_end > char_start {
             self.rope.remove(char_start..char_end);
         }
         if new_len > 0 {
             self.rope.insert(char_start, new_text);
         }
+        let rope_us = t_rope.elapsed().as_micros() as u32;
 
         // 3) 只重切被编辑的区域
+        let t_splice = Instant::now();
         let sub = index_blocks(new_text.as_bytes());
         let new_count = sub.len();
         match new_count {
@@ -274,15 +281,21 @@ impl Document {
                 self.blocks.splice(ix..ix + 1, replacement);
             }
         }
+        let splice_us = t_splice.elapsed().as_micros() as u32;
 
         // 4) 平移后续块
         let delta = new_len as isize - old_len as isize;
+        let t_shift = Instant::now();
         shift_blocks(&mut self.blocks[ix + new_count..], delta);
+        let shift_us = t_shift.elapsed().as_micros() as u32;
 
         Some(BlockEdit {
             index: ix,
             new_blocks: new_count,
             delta,
+            rope_us,
+            splice_us,
+            shift_us,
         })
     }
 }
@@ -760,9 +773,12 @@ mod tests {
 
             assert!(
                 ms < 1.0,
-                "第 {round} 轮写回耗时 {ms:.3}ms 超过 1ms（delta={}，块数={}）",
+                "第 {round} 轮写回耗时 {ms:.3}ms 超过 1ms（delta={}，块数={}，rope={}µs splice={}µs shift={}µs）",
                 edit.delta,
-                doc.block_count()
+                doc.block_count(),
+                edit.rope_us,
+                edit.splice_us,
+                edit.shift_us,
             );
         }
         println!("[test] 第 30 万块 1000 次写回，最慢 {worst_ms:.3} ms");
