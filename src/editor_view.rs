@@ -160,6 +160,8 @@ impl EditorView {
 
     /// 保存：有路径直接原子写回，没有路径走另存为。
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 先落盘当前正在编辑的块，否则会丢掉未提交的改动。
+        self.commit_active_block(cx);
         if self.doc.path().is_none() {
             self.save_as(window, cx);
             return;
@@ -172,6 +174,7 @@ impl EditorView {
 
     /// 另存为。
     fn save_as(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_block(cx);
         let picked = rfd::FileDialog::new()
             .add_filter("Markdown", &["md", "markdown"])
             .set_file_name("untitled.md")
@@ -191,32 +194,10 @@ impl EditorView {
     /// 命中块去重后最多保留 5000 条，避免极端输入把内存撑爆。
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().to_string();
-        self.matches.clear();
+        self.last_query = query.clone();
+        let (hits, _total, _ms) = self.doc.search_blocks(&query, 5000);
+        self.matches = hits;
         self.match_cursor = 0;
-        if query.is_empty() || self.doc.block_count() == 0 {
-            return;
-        }
-
-        let text = self.doc.rope.to_string();
-        for off in memchr::memmem::find_iter(text.as_bytes(), query.as_bytes()) {
-            let found = self.doc.blocks.binary_search_by(|b| {
-                if b.end <= off {
-                    std::cmp::Ordering::Less
-                } else if b.start > off {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            });
-            if let Ok(ix) = found {
-                if self.matches.last() != Some(&ix) {
-                    self.matches.push(ix);
-                }
-            }
-            if self.matches.len() >= 5000 {
-                break;
-            }
-        }
     }
 
     /// 跳到第 `n` 个命中（环绕）。
@@ -287,6 +268,15 @@ impl EditorView {
             .child(label)
     }
 
+    /// 历史操作后刷新派生状态（大纲、行高、画布）。
+    fn refresh_after_history(&mut self, cx: &mut Context<Self>) {
+        self.active_block = None;
+        let headings = self.doc.headings(512);
+        self.headings = headings;
+        self.rebuild_sizes();
+        cx.notify();
+    }
+
     /// 全局快捷键。
     fn handle_shortcut(
         &mut self,
@@ -316,17 +306,14 @@ impl EditorView {
             ("o", _) => self.open_dialog(window, cx),
             ("n", _) => self.new_document(window, cx),
             ("z", false) => {
-                if self.doc.undo() {
-                    self.active_block = None;
-                    self.rebuild_sizes();
-                    cx.notify();
+                // 正在编辑块时让 Textarea 自己处理撤销，避免两套历史打架。
+                if self.active_block.is_none() && self.doc.undo() {
+                    self.refresh_after_history(cx);
                 }
             }
             ("z", true) | ("y", false) => {
-                if self.doc.redo() {
-                    self.active_block = None;
-                    self.rebuild_sizes();
-                    cx.notify();
+                if self.active_block.is_none() && self.doc.redo() {
+                    self.refresh_after_history(cx);
                 }
             }
             ("l", true) => {
@@ -457,6 +444,9 @@ impl EditorView {
         };
 
         let _ = self.doc.replace_block(ix, &new_text);
+        // 写回可能改变块数（超 4096B 二次切分），行高表与大纲都要重建。
+        let headings = self.doc.headings(512);
+        self.headings = headings;
         self.rebuild_sizes();
         cx.notify();
     }

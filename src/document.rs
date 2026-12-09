@@ -160,9 +160,12 @@ pub struct Document {
     /// 关联的文件路径；`None` 表示尚未落盘。
     pub path: Option<PathBuf>,
     /// 是否有未保存修改。
-    pub is_dirty: bool,
     /// 块级撤销 / 重做栈。
     pub history: EditHistory,
+    /// 内容修订号：每次编辑 +1，撤销 -1，重做 +1。
+    pub revision: usize,
+    /// 最近一次保存时的修订号。与 `revision` 不等即为脏。
+    pub saved_revision: usize,
 }
 
 /// 一次块级写回的结果。
@@ -233,18 +236,11 @@ impl Document {
         let file = File::open(&path_buf)?;
         let len = file.metadata()?.len();
         if len == 0 {
-            return Ok(Self {
-                rope: Rope::new(),
-                blocks: Vec::new(),
-                hard_splits: Vec::new(),
-                path: Some(path_buf),
-                is_dirty: false,
-                history: EditHistory::default(),
-                stats: LoadStats {
-                    file_bytes: 0,
-                    ..LoadStats::default()
-                },
-            });
+            // 空文件也要有一个可编辑空块，否则画布上点不到任何东西。
+            let mut doc = Self::from_bytes(b"\n\n");
+            doc.path = Some(path_buf);
+            doc.stats.file_bytes = 0;
+            return Ok(doc);
         }
 
         let t_mmap = Instant::now();
@@ -263,21 +259,24 @@ impl Document {
                 let info = indexer.join().expect("index thread panicked");
                 (valid, info)
             });
-            let info = if valid {
-                info
+            // lossy 只做一次：50MB 文档上重复转换等于白烧上百毫秒。
+            let lossy = if valid {
+                None
             } else {
-                // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上重建索引，避免偏移错位。
-                index_blocks(String::from_utf8_lossy(bytes).as_bytes())
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            };
+            let info = match &lossy {
+                None => info,
+                Some(text) => index_blocks(text.as_bytes()),
             };
             let index_ms = ms(t_index);
 
             let t_rope = Instant::now();
-            let rope = if valid {
+            let rope = match &lossy {
                 // SAFETY: `validate_utf8_parallel` 已在字符边界处分片校验通过；
                 // 「非续接字节即字符起点」保证没有字符被切开，故整段必为合法 UTF-8。
-                unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) }
-            } else {
-                Rope::from_str(&String::from_utf8_lossy(bytes))
+                None => unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) },
+                Some(text) => Rope::from_str(text),
             };
             let rope_ms = ms(t_rope);
 
@@ -300,7 +299,8 @@ impl Document {
             blocks,
             hard_splits,
             path: Some(path_buf),
-            is_dirty: false,
+            revision: 0,
+            saved_revision: 0,
             history: EditHistory::default(),
             stats: LoadStats {
                 file_bytes: len,
@@ -342,7 +342,8 @@ impl Document {
             blocks,
             hard_splits,
             path: None,
-            is_dirty: false,
+            revision: 0,
+            saved_revision: 0,
             history: EditHistory::default(),
             stats: LoadStats {
                 file_bytes: bytes.len() as u64,
@@ -360,8 +361,18 @@ impl Document {
     }
 
     /// 是否有未保存修改。
+    ///
+    /// 用修订号比对而不是布尔位：撤销回到保存点后必须重新变回「已保存」。
     pub fn is_dirty(&self) -> bool {
-        self.is_dirty
+        self.revision != self.saved_revision
+    }
+
+    /// 标记一次编辑：修订号 +1；若在撤销中途另起分支，保存点永远回不去了。
+    fn bump_revision(&mut self, had_redo: bool) {
+        self.revision = self.revision.saturating_add(1);
+        if had_redo && self.saved_revision > self.revision {
+            self.saved_revision = usize::MAX;
+        }
     }
 
     /// 原子保存到当前路径。未关联文件时返回错误，调用方应改用 [`Self::save_as`]。
@@ -405,7 +416,7 @@ impl Document {
         }
 
         self.path = Some(path.to_path_buf());
-        self.is_dirty = false;
+        self.saved_revision = self.revision;
         Ok(())
     }
 
@@ -417,7 +428,7 @@ impl Document {
         // 一次编辑可能把一块拆成多块，撤销要把这些块一起换回旧文本。
         self.replace_span(record.index, record.new_count, &record.old_text);
         self.history.redo.push(record);
-        self.is_dirty = true;
+        self.revision = self.revision.saturating_sub(1);
         true
     }
 
@@ -428,7 +439,7 @@ impl Document {
         };
         self.replace_span(record.index, record.old_count, &record.new_text);
         self.history.undo.push(record);
-        self.is_dirty = true;
+        self.revision = self.revision.saturating_add(1);
         true
     }
 
@@ -437,17 +448,26 @@ impl Document {
     /// 撤销 / 重做专用：一次编辑可能把一块拆成多块，必须能成组换回。
     /// 这里用 `splice`（两次 memmove）——撤销不是热路径，优先代码简单。
     pub fn replace_span(&mut self, ix: usize, count: usize, new_text: &str) -> Option<BlockEdit> {
-        if count == 0 {
+        if ix > self.blocks.len() {
             return None;
         }
-        let first = *self.blocks.get(ix)?;
-        let last = *self.blocks.get(ix + count - 1)?;
-        let start = first.start;
-        let old_len = last.end - start;
+        // count == 0 表示纯插入（新段落 / 撤销一次删除）。
+        let (start, old_len) = if count == 0 {
+            let at = self
+                .blocks
+                .get(ix)
+                .map(|b| b.start)
+                .unwrap_or_else(|| self.rope.len_bytes());
+            (at, 0)
+        } else {
+            let first = *self.blocks.get(ix)?;
+            let last = *self.blocks.get(ix + count - 1)?;
+            (first.start, last.end - first.start)
+        };
         let new_len = new_text.len();
 
         let char_start = self.rope.byte_to_char(start);
-        let char_end = self.rope.byte_to_char(last.end);
+        let char_end = self.rope.byte_to_char(start + old_len);
         if char_end > char_start {
             self.rope.remove(char_start..char_end);
         }
@@ -472,7 +492,6 @@ impl Document {
         let delta = new_len as isize - old_len as isize;
         shift_blocks(&mut self.blocks[ix + new_count..], delta);
 
-        self.is_dirty = true;
         Some(BlockEdit {
             index: ix,
             new_blocks: new_count,
@@ -480,6 +499,101 @@ impl Document {
             rope_us: 0,
             splice_us: 0,
         })
+    }
+
+    /// 在 `ix` 之后插入一个段落块；`None` 表示插到文档开头。返回新块索引。
+    pub fn insert_block_after(&mut self, ix: Option<usize>, text: &str) -> usize {
+        let body = text.trim_end_matches(&['\n', '\r'][..]);
+        let payload = format!("{body}\n\n");
+
+        let at = match ix {
+            Some(i) => (i + 1).min(self.blocks.len()),
+            None => 0,
+        };
+
+        // 复用 replace_span 的插入路径（count = 0），保证块表与 Rope 同步。
+        let _ = self.replace_span(at, 0, &payload);
+
+        let had_redo = self.history.can_redo();
+        self.history.push(EditRecord {
+            index: at,
+            old_text: String::new(),
+            new_text: payload,
+            old_count: 0,
+            new_count: 1,
+        });
+        self.bump_revision(had_redo);
+        at
+    }
+
+    /// 切换块内第 `task_ordinal` 个任务复选框（`- [ ]` / `* [x]`）。返回是否切换成功。
+    pub fn toggle_task_in_block(&mut self, ix: usize, task_ordinal: usize) -> bool {
+        let text = self.block_text(ix);
+        let bytes = text.as_bytes();
+        let mut seen = 0usize;
+        let mut i = 0usize;
+
+        while i + 4 < bytes.len() {
+            let marker = bytes[i];
+            if (marker == b'-' || marker == b'*')
+                && bytes[i + 1] == b' '
+                && bytes[i + 2] == b'['
+                && bytes[i + 4] == b']'
+            {
+                let state = bytes[i + 3];
+                if state == b' ' || state == b'x' || state == b'X' {
+                    if seen == task_ordinal {
+                        let mut next = String::with_capacity(text.len());
+                        // i..i+5 全是 ASCII，切片必落在字符边界上。
+                        next.push_str(&text[..i + 3]);
+                        next.push(if state == b' ' { 'x' } else { ' ' });
+                        next.push_str(&text[i + 4..]);
+                        let _ = self.replace_block(ix, &next);
+                        return true;
+                    }
+                    seen += 1;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// 全文搜索：按块扫描，命中块索引去重，返回 `(块索引, 总命中数, 耗时 ms)`。
+    ///
+    /// 逐块用 `RopeSlice::as_str()` 拿零拷贝切片；只有跨 chunk 的少数块才回退到
+    /// 分配一次 `String`。这样 50 万块不会各分配一个字符串。
+    pub fn search_blocks(&self, query: &str, max_results: usize) -> (Vec<usize>, usize, f64) {
+        let started = Instant::now();
+        let mut hits: Vec<usize> = Vec::new();
+        let mut total = 0usize;
+
+        if query.is_empty() || self.blocks.is_empty() {
+            return (hits, total, 0.0);
+        }
+
+        let finder = memchr::memmem::Finder::new(query.as_bytes());
+        for (ix, block) in self.blocks.iter().enumerate() {
+            let slice = self.rope.byte_slice(block.start..block.end);
+            let hay = match slice.as_str() {
+                Some(text) => std::borrow::Cow::Borrowed(text),
+                None => std::borrow::Cow::Owned(slice.to_string()),
+            };
+
+            let mut hit = false;
+            for _ in finder.find_iter(hay.as_bytes()) {
+                total += 1;
+                hit = true;
+            }
+            if hit {
+                hits.push(ix);
+                if hits.len() >= max_results {
+                    break;
+                }
+            }
+        }
+
+        (hits, total, started.elapsed().as_secs_f64() * 1000.0)
     }
 
     #[inline]
@@ -583,7 +697,7 @@ impl Document {
         );
         let splice_us = t_splice.elapsed().as_micros() as u32;
 
-        self.is_dirty = true;
+        let had_redo = self.history.can_redo();
         if old_text != new_text {
             self.history.push(EditRecord {
                 index: ix,
@@ -592,6 +706,7 @@ impl Document {
                 old_count: 1,
                 new_count,
             });
+            self.bump_revision(had_redo);
         }
 
         Some(BlockEdit {
@@ -1004,6 +1119,67 @@ mod tests {
         assert_eq!(doc.block_text(1), "第二段 with ascii\n\n");
         assert_eq!(doc.row_text(0), "第一段");
         assert_eq!(doc.edit_text(0), "第一段");
+    }
+
+    #[test]
+    fn insert_block_after_keeps_invariants() {
+        let mut doc = Document::from_bytes(b"a\n\nb\n\n");
+        assert_eq!(doc.block_count(), 2);
+        assert!(!doc.is_dirty());
+
+        let at = doc.insert_block_after(Some(0), "插入的段落");
+        assert_eq!(at, 1);
+        assert_eq!(doc.block_count(), 3);
+        assert!(doc.block_text(1).starts_with("插入的段落"));
+        assert!(doc.is_dirty());
+
+        let whole = doc.rope.to_string();
+        assert_eq!(doc.blocks.last().unwrap().end, whole.len());
+        for w in doc.blocks.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "插入后块之间不得有空洞");
+        }
+
+        // 撤销应回到保存点，脏标记必须自动变回 false。
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 2);
+        assert!(!doc.is_dirty(), "撤销回到保存点后不应再是脏的");
+    }
+
+    #[test]
+    fn toggle_task_flips_state() {
+        let mut doc = Document::from_bytes(b"- [ ] a\n- [x] b\n\n");
+        assert!(doc.toggle_task_in_block(0, 0));
+        assert!(doc.block_text(0).starts_with("- [x] a"));
+        assert!(doc.toggle_task_in_block(0, 1));
+        assert!(doc.block_text(0).contains("- [ ] b"));
+        assert!(!doc.toggle_task_in_block(0, 5), "越界序号应返回 false");
+    }
+
+    #[test]
+    fn search_blocks_finds_all_occurrences() {
+        let mut src = String::new();
+        for i in 0..2_000usize {
+            src.push_str("第 ");
+            src.push_str(&i.to_string());
+            src.push_str(" 段 needle 出现\n\n");
+        }
+        let doc = Document::from_bytes(src.as_bytes());
+        let (hits, total, ms) = doc.search_blocks("needle", 5_000);
+        assert_eq!(total, 2_000, "总命中数不对");
+        assert_eq!(hits.len(), 2_000, "命中块数不对");
+        assert!(ms < 200.0, "搜索耗时 {ms:.1}ms 异常");
+    }
+
+    #[test]
+    fn empty_file_still_has_one_editable_block() {
+        let dir = std::env::temp_dir().join("velo-md-empty-test");
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("empty.md");
+        std::fs::write(&path, b"").expect("写空文件");
+        let doc = Document::open(&path).expect("打开空文件");
+        assert_eq!(doc.block_count(), 1, "空文件必须有一个可编辑空块");
+        assert!(!doc.is_dirty(), "刚打开的空文件不应是脏的");
+        let _ = std::fs::remove_file(&path);
     }
 
     struct SplitMix(u64);

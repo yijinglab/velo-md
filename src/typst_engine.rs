@@ -31,6 +31,10 @@ pub struct RenderedFormula {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    /// 本次渲染耗时（毫秒）：命中缓存时是查表耗时，冷启动时是编译+光栅化耗时。
+    pub compile_ms: f64,
+    /// 是否命中 LRU 缓存。
+    pub cache_hit: bool,
 }
 
 /// 进程内共享的 Typst 资源：标准库、字体册、字体表、固定主文件 ID。
@@ -148,12 +152,16 @@ pub fn render_formula(
 
     // 主题进哈希键：同一公式在明暗两套配色下是两张不同的位图。
     let key = cache_key(crate::markdown::math_hash(latex, display, scale.to_bits()), is_dark);
+    let started = std::time::Instant::now();
 
     // 先查缓存，命中即返回（锁在作用域结束自动释放，不阻塞渲染）。
     {
         let mut cache = cache().lock();
         if let Some(hit) = cache.get(&key) {
-            return Ok((**hit).clone());
+            let mut formula = (**hit).clone();
+            formula.cache_hit = true;
+            formula.compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(formula);
         }
     }
 
@@ -162,7 +170,9 @@ pub fn render_formula(
     let source = build_source(&typst_math, display, is_dark);
 
     // 高分屏超采样：外部 scale 再乘 2。
-    let rendered = render_typst(&source, scale * 2.0)?;
+    let mut rendered = render_typst(&source, scale * 2.0)?;
+    rendered.compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+    rendered.cache_hit = false;
 
     // 控制 comemo 全局缓存水位，避免长时间编辑把内存撑大。
     comemo::evict(32);
@@ -179,11 +189,12 @@ fn build_source(typst_math: &str, display: bool, is_dark: bool) -> String {
     let body = typst_math.trim();
     let mut source = String::with_capacity(body.len() + 128);
     source.push_str("#set page(width: auto, height: auto, margin: 2pt, fill: none)\n");
-    // 主题感知：暗色底必须把字形改成浅色，否则「黑字黑底」直接隐身。
+    // 主题感知 + 基准字号：13.5pt 在 2x 超采样后换回逻辑像素，
+    // 与正文 14.5px 视觉接近，块级公式也不会显得单薄。
     source.push_str(if is_dark {
-        "#set text(fill: rgb(\"#E2E8F0\"))\n"
+        "#set text(size: 13.5pt, fill: rgb(\"#E2E8F0\"))\n"
     } else {
-        "#set text(fill: rgb(\"#1E293B\"))\n"
+        "#set text(size: 13.5pt, fill: rgb(\"#1E293B\"))\n"
     });
     if display {
         source.push_str("$ ");
@@ -254,6 +265,8 @@ fn render_typst(source_text: &str, pixel_per_pt: f32) -> Result<RenderedFormula,
         width,
         height,
         bgra: data,
+        compile_ms: 0.0,
+        cache_hit: false,
     })
 }
 

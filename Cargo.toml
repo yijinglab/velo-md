@@ -2,6 +2,9 @@
 name = "velo-md"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+description = "50MB 级 Markdown 编辑器：Rust + GPUI + Ropey + Typst"
+repository = "https://github.com/yijinglab/velo-md"
 
 [dependencies]
 # UI 框架与虚拟列表/输入框（gpui-kit 内部已对齐 gpui-pre 与 gpui-component）
