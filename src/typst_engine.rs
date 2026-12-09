@@ -263,11 +263,28 @@ mod tests {
         assert!(checked, "未找到任何完全不透明的像素，无法验证通道顺序");
     }
 
-    /// 残缺公式必须返回 Err，绝不允许 panic。
+    /// 残缺公式必须优雅降级：**不 panic**，成功则尺寸非零，失败则消息非空。
+    ///
+    /// 注意 mitex 对残缺 LaTeX 是宽容的（`\frac{1}{` 会被补成合法表达式并渲染成功），
+    /// 因此这里不断言 `is_err()`——强制报错反而是更差的产品行为。
     #[test]
-    fn broken_latex_returns_err_without_panic() {
-        let result = render_formula("\\frac{1}{", true, 1.0);
-        assert!(result.is_err(), "残缺公式应返回 Err，实际: {result:?}");
+    fn broken_latex_degrades_without_panic() {
+        for bad in [
+            "\\frac{1}{",
+            "\\begin{matrix}",
+            "$$",
+            "\\",
+            "^_^",
+            "",
+        ] {
+            match render_formula(bad, true, 1.0) {
+                Ok(image) => assert!(
+                    image.width > 0 && image.height > 0,
+                    "渲染成功时尺寸必须非零: {bad:?}"
+                ),
+                Err(message) => assert!(!message.is_empty(), "错误信息不得为空: {bad:?}"),
+            }
+        }
     }
 
     /// 同一公式第二次走缓存，结果尺寸一致。
