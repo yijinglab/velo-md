@@ -22,6 +22,7 @@ pub struct Theme {
     pub accent_bar: u32,
     pub emerald: u32,
     pub danger: u32,
+    pub danger_bg: u32,
     pub amber: u32,
 }
 
@@ -46,6 +47,7 @@ impl Theme {
             accent_bar: 0x818CF8,
             emerald: 0x10B981,
             danger: 0xF87171,
+            danger_bg: 0x2D161B,
             amber: 0xFBBF24,
         }
     }
@@ -70,6 +72,7 @@ impl Theme {
             accent_bar: 0x4F46E5,
             emerald: 0x059669,
             danger: 0xDC2626,
+            danger_bg: 0xFEE2E2,
             amber: 0xD97706,
         }
     }

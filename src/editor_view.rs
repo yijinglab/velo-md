@@ -44,6 +44,9 @@ pub struct EditorView {
     sidebar_open: bool,
     /// 公式哈希 -> 已渲染好的位图。
     formulas: HashMap<u64, Arc<RenderImage>>,
+    /// 渲染失败的公式 -> 错误信息。**必须记住失败**，否则每帧都会重新派发，
+    /// 错误公式会把 CPU 打满（这是 v1.0 修掉的一个真实 P0）。
+    formula_errors: HashMap<u64, String>,
     /// 正在后台渲染的公式哈希，避免重复派发。
     pending: HashSet<u64>,
     /// 视口代际：可见范围一变就自增，用于丢弃过期的公式渲染结果。
@@ -89,6 +92,7 @@ impl EditorView {
             sidebar_tab: 0,
             sidebar_open: true,
             formulas: HashMap::new(),
+            formula_errors: HashMap::new(),
             pending: HashSet::new(),
             epoch: 0,
             last_visible: (usize::MAX, usize::MAX),
@@ -130,6 +134,7 @@ impl EditorView {
         self.active_block = None;
         self.welcome = false;
         self.formulas.clear();
+        self.formula_errors.clear();
         self.pending.clear();
         self.epoch = 0;
         self.last_visible = (usize::MAX, usize::MAX);
@@ -347,7 +352,10 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let key = typst_engine::cache_key(hash, is_dark);
-        if self.formulas.contains_key(&key) || !self.pending.insert(key) {
+        if self.formulas.contains_key(&key)
+            || self.formula_errors.contains_key(&key)
+            || !self.pending.insert(key)
+        {
             return;
         }
 
@@ -369,9 +377,15 @@ impl EditorView {
                 if this.epoch != epoch {
                     return;
                 }
-                if let Ok(formula) = rendered {
-                    if let Some(image) = to_render_image(&formula) {
-                        this.formulas.insert(key, image);
+                match rendered {
+                    Ok(formula) => {
+                        if let Some(image) = to_render_image(&formula) {
+                            this.formulas.insert(key, image);
+                        }
+                    }
+                    // 记住失败：否则下一帧会再次派发，错误公式直接打满 CPU。
+                    Err(message) => {
+                        this.formula_errors.insert(key, message);
                     }
                 }
                 cx.notify();
@@ -615,12 +629,22 @@ impl EditorView {
             .bg(rgb(t.bg_frame))
             .child(
                 div()
+                    .id("sidebar-toggle")
+                    .h(px(22.0))
+                    .w(px(24.0))
                     .flex()
-                    .flex_row()
-                    .gap(px(7.0))
-                    .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(rgb(0xFF5F57)))
-                    .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(rgb(0xFEBC2E)))
-                    .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(rgb(0x28C840))),
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .text_size(px(13.0))
+                    .text_color(rgb(t.text_secondary))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                        this.sidebar_open = !this.sidebar_open;
+                        cx.notify();
+                    }))
+                    .child("◧"),
             )
             .child(
                 div()
@@ -981,10 +1005,10 @@ impl EditorView {
                                                 is_dark,
                                                 cx,
                                             );
+                                            let key = typst_engine::cache_key(*hash, is_dark);
                                             render_math(
-                                                this.formulas.get(&typst_engine::cache_key(
-                                                    *hash, is_dark,
-                                                )),
+                                                this.formulas.get(&key),
+                                                this.formula_errors.get(&key),
                                                 latex,
                                                 *display,
                                                 t,
@@ -1151,30 +1175,42 @@ fn to_render_image(formula: &RenderedFormula) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
-/// 渲染一个公式片段：已渲染好就上屏，否则先显示占位胶囊。
+/// 渲染一个公式片段：已渲染好就上屏；失败显示浅红降级胶囊；否则占位。
 fn render_math(
     image: Option<&Arc<RenderImage>>,
+    error: Option<&String>,
     latex: &str,
     display: bool,
     t: Theme,
 ) -> AnyElement {
-    match image {
-        Some(image) => img(image.clone())
+    if let Some(image) = image {
+        return img(image.clone())
             .h(px(if display { 26.0 } else { 16.0 }))
-            .into_any_element(),
-        None => div()
-            .px(px(5.0))
-            .rounded(px(4.0))
-            .bg(rgb(t.bg_math_card))
-            .text_size(px(12.0))
-            .text_color(rgb(t.accent_bar))
-            .child(if display {
-                format!("∑ {latex}")
-            } else {
-                format!("${latex}$")
-            })
-            .into_any_element(),
+            .into_any_element();
     }
+    if let Some(message) = error {
+        return div()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(rgb(t.danger_bg))
+            .text_size(px(11.0))
+            .text_color(rgb(t.danger))
+            .child(format!("⚠ {latex} — {message}"))
+            .into_any_element();
+    }
+    div()
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .bg(rgb(t.bg_math_card))
+        .text_size(px(12.0))
+        .text_color(rgb(t.accent_bar))
+        .child(if display {
+            format!("∑ {latex}")
+        } else {
+            format!("${latex}$")
+        })
+        .into_any_element()
 }
 
 /// 把一个解析片段渲染成 gpui 元素。
