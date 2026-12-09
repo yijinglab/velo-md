@@ -5,8 +5,10 @@
 //! - 点击任意块 -> 原地变为带 Indigo 描边与左侧 3px 指示条的源码卡片；
 //! - 按 `Esc` 或点击其他块 -> 写回 `Rope` 并重新渲染（见 `Document::replace_block`）。
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::v_virtual_list;
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -15,6 +17,7 @@ use gpui_kit::*;
 use crate::document::Document;
 use crate::markdown::{self, Segment, SpanStyle};
 use crate::theme::Theme;
+use crate::typst_engine::{self, RenderedFormula};
 
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const STATUSBAR_HEIGHT: f32 = 26.0;
@@ -31,6 +34,10 @@ pub struct EditorView {
     dark: bool,
     sidebar_tab: usize,
     sidebar_open: bool,
+    /// 公式哈希 -> 已渲染好的位图。
+    formulas: HashMap<u64, Arc<RenderImage>>,
+    /// 正在后台渲染的公式哈希，避免重复派发。
+    pending: HashSet<u64>,
 }
 
 impl EditorView {
@@ -46,9 +53,40 @@ impl EditorView {
             dark: true,
             sidebar_tab: 0,
             sidebar_open: true,
+            formulas: HashMap::new(),
+            pending: HashSet::new(),
         };
         view.rebuild_sizes();
         view
+    }
+
+    /// 把一条公式丢到后台线程渲染，完成后回主线程更新。
+    ///
+    /// 后台只搬 `Vec<u8>`（`BackgroundExecutor::spawn` 要求 `Send + 'static`），
+    /// `Arc<RenderImage>` 在主线程构造，避免跨线程碰 GPUI 类型。
+    fn ensure_formula(&mut self, hash: u64, latex: String, display: bool, cx: &mut Context<Self>) {
+        if self.formulas.contains_key(&hash) || !self.pending.insert(hash) {
+            return;
+        }
+
+        let executor = cx.background_executor();
+        cx.spawn(async move |this, cx| {
+            let rendered = executor
+                .spawn(async move { typst_engine::render_formula(&latex, display, 1.0) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.pending.remove(&hash);
+                if let Ok(formula) = rendered {
+                    if let Some(image) = to_render_image(&formula) {
+                        this.formulas.insert(hash, image);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn theme(&self) -> Theme {
@@ -454,7 +492,28 @@ impl EditorView {
                                         },
                                     ));
                                 for seg in &segments {
-                                    row = row.child(render_segment(seg, t));
+                                    let element = match seg {
+                                        Segment::Math {
+                                            hash,
+                                            latex,
+                                            display,
+                                        } => {
+                                            this.ensure_formula(
+                                                *hash,
+                                                latex.clone(),
+                                                *display,
+                                                cx,
+                                            );
+                                            render_math(
+                                                this.formulas.get(hash),
+                                                latex,
+                                                *display,
+                                                t,
+                                            )
+                                        }
+                                        Segment::Styled { .. } => render_segment(seg, t),
+                                    };
+                                    row = row.child(element);
                                 }
                                 row.into_any_element()
                             };
@@ -569,6 +628,42 @@ impl Render for EditorView {
             .child(main)
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             .child(self.statusbar(cx))
+    }
+}
+
+/// 把渲染好的 BGRA 位图包成 GPUI 可绘制的图像。
+///
+/// GPUI 的纹理格式本身就是 BGRA；`RgbaImage` 在这里只当字节容器用，
+/// **不要再做 R/B 交换**，否则会得到红蓝互换的「阿凡达蓝」。
+fn to_render_image(formula: &RenderedFormula) -> Option<Arc<RenderImage>> {
+    let buffer =
+        image::RgbaImage::from_raw(formula.width, formula.height, formula.bgra.clone())?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+/// 渲染一个公式片段：已渲染好就上屏，否则先显示占位胶囊。
+fn render_math(
+    image: Option<&Arc<RenderImage>>,
+    latex: &str,
+    display: bool,
+    t: Theme,
+) -> AnyElement {
+    match image {
+        Some(image) => img(image.clone())
+            .h(px(if display { 26.0 } else { 16.0 }))
+            .into_any_element(),
+        None => div()
+            .px(px(5.0))
+            .rounded(px(4.0))
+            .bg(rgb(t.bg_math_card))
+            .text_size(px(12.0))
+            .text_color(rgb(t.accent_bar))
+            .child(if display {
+                format!("∑ {latex}")
+            } else {
+                format!("${latex}$")
+            })
+            .into_any_element(),
     }
 }
 
