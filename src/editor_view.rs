@@ -38,6 +38,10 @@ pub struct EditorView {
     formulas: HashMap<u64, Arc<RenderImage>>,
     /// 正在后台渲染的公式哈希，避免重复派发。
     pending: HashSet<u64>,
+    /// 视口代际：可见范围一变就自增，用于丢弃过期的公式渲染结果。
+    epoch: u64,
+    /// 上一次渲染的可见块范围。
+    last_visible: (usize, usize),
 }
 
 impl EditorView {
@@ -55,6 +59,8 @@ impl EditorView {
             sidebar_open: true,
             formulas: HashMap::new(),
             pending: HashSet::new(),
+            epoch: 0,
+            last_visible: (usize::MAX, usize::MAX),
         };
         view.rebuild_sizes();
         view
@@ -64,24 +70,40 @@ impl EditorView {
     ///
     /// 后台只搬 `Vec<u8>`（`BackgroundExecutor::spawn` 要求 `Send + 'static`），
     /// `Arc<RenderImage>` 在主线程构造，避免跨线程碰 GPUI 类型。
-    fn ensure_formula(&mut self, hash: u64, latex: String, display: bool, cx: &mut Context<Self>) {
-        if self.formulas.contains_key(&hash) || !self.pending.insert(hash) {
+    fn ensure_formula(
+        &mut self,
+        hash: u64,
+        latex: String,
+        display: bool,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = typst_engine::cache_key(hash, is_dark);
+        if self.formulas.contains_key(&key) || !self.pending.insert(key) {
             return;
         }
 
         // `background_executor()` 返回的是引用，必须 clone 成 owned 才能被
         // `'static` 的后台任务捕获。
         let executor = cx.background_executor().clone();
+        let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
             let rendered = executor
-                .spawn(async move { typst_engine::render_formula(&latex, display, 1.0) })
+                .spawn(async move {
+                    typst_engine::render_formula(&latex, display, 1.0, is_dark)
+                })
                 .await;
 
             this.update(cx, |this, cx| {
-                this.pending.remove(&hash);
+                this.pending.remove(&key);
+                // 视口代际已前进 -> 这条公式早已滚出屏幕，丢弃结果，
+                // 避免快速滚屏时一堆陈旧编译抢当前可见屏的 CPU。
+                if this.epoch != epoch {
+                    return;
+                }
                 if let Ok(formula) = rendered {
                     if let Some(image) = to_render_image(&formula) {
-                        this.formulas.insert(hash, image);
+                        this.formulas.insert(key, image);
                     }
                 }
                 cx.notify();
@@ -417,6 +439,12 @@ impl EditorView {
                       _window: &mut Window,
                       cx: &mut Context<Self>| {
                     let t = this.theme();
+                    // 可见范围变化即推进代际：滚走的公式渲染结果会被丢弃。
+                    let visible = (range.start, range.end);
+                    if this.last_visible != visible {
+                        this.last_visible = visible;
+                        this.epoch = this.epoch.wrapping_add(1);
+                    }
                     range
                         .map(|ix| {
                             let active = this.active_block == Some(ix);
@@ -500,14 +528,18 @@ impl EditorView {
                                             latex,
                                             display,
                                         } => {
+                                            let is_dark = this.dark;
                                             this.ensure_formula(
                                                 *hash,
                                                 latex.clone(),
                                                 *display,
+                                                is_dark,
                                                 cx,
                                             );
                                             render_math(
-                                                this.formulas.get(hash),
+                                                this.formulas.get(&typst_engine::cache_key(
+                                                    *hash, is_dark,
+                                                )),
                                                 latex,
                                                 *display,
                                                 t,

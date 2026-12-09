@@ -120,6 +120,18 @@ fn cache() -> &'static Mutex<LruCache<u64, Arc<RenderedFormula>>> {
     })
 }
 
+/// 把「公式哈希 + 主题」合成缓存键。
+///
+/// 同一公式在明暗两套配色下是两张不同的位图，键里必须带主题，
+/// 否则切换主题后会复用上一套配色的图，暗色下黑字直接隐身。
+pub fn cache_key(hash: u64, is_dark: bool) -> u64 {
+    if is_dark {
+        hash ^ 0xD1B5_4A32_D192_ED03
+    } else {
+        hash
+    }
+}
+
 /// 渲染一条 LaTeX 公式。`display` 为 true 表示块级 `$$..$$`。
 ///
 /// 失败时返回可读错误字符串，不 panic。
@@ -127,13 +139,15 @@ pub fn render_formula(
     latex: &str,
     display: bool,
     scale: f32,
+    is_dark: bool,
 ) -> Result<RenderedFormula, String> {
     // 上限 16 是防御性护栏：避免异常缩放导致 tiny-skia 分配超大 Pixmap 时 panic。
     if !scale.is_finite() || scale <= 0.0 || scale > 16.0 {
         return Err(format!("非法缩放系数: {scale}"));
     }
 
-    let key = crate::markdown::math_hash(latex, display, scale.to_bits());
+    // 主题进哈希键：同一公式在明暗两套配色下是两张不同的位图。
+    let key = cache_key(crate::markdown::math_hash(latex, display, scale.to_bits()), is_dark);
 
     // 先查缓存，命中即返回（锁在作用域结束自动释放，不阻塞渲染）。
     {
@@ -145,7 +159,7 @@ pub fn render_formula(
 
     let typst_math = mitex::convert_math(latex, None)
         .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"))?;
-    let source = build_source(&typst_math, display);
+    let source = build_source(&typst_math, display, is_dark);
 
     // 高分屏超采样：外部 scale 再乘 2。
     let rendered = render_typst(&source, scale * 2.0)?;
@@ -161,10 +175,16 @@ pub fn render_formula(
 ///
 /// Typst 的规则：`$ x $`（美元符号内侧有空白）是块级公式，
 /// `$x$`（紧贴）是行内公式。因此块级加空格、行内不加。
-fn build_source(typst_math: &str, display: bool) -> String {
+fn build_source(typst_math: &str, display: bool, is_dark: bool) -> String {
     let body = typst_math.trim();
-    let mut source = String::with_capacity(body.len() + 96);
+    let mut source = String::with_capacity(body.len() + 128);
     source.push_str("#set page(width: auto, height: auto, margin: 2pt, fill: none)\n");
+    // 主题感知：暗色底必须把字形改成浅色，否则「黑字黑底」直接隐身。
+    source.push_str(if is_dark {
+        "#set text(fill: rgb(\"#E2E8F0\"))\n"
+    } else {
+        "#set text(fill: rgb(\"#1E293B\"))\n"
+    });
     if display {
         source.push_str("$ ");
         source.push_str(body);
@@ -277,7 +297,7 @@ mod tests {
             "^_^",
             "",
         ] {
-            match render_formula(bad, true, 1.0) {
+            match render_formula(bad, true, 1.0, true) {
                 Ok(image) => assert!(
                     image.width > 0 && image.height > 0,
                     "渲染成功时尺寸必须非零: {bad:?}"
@@ -290,8 +310,8 @@ mod tests {
     /// 同一公式第二次走缓存，结果尺寸一致。
     #[test]
     fn cache_hit_returns_same_dimensions() {
-        let first = render_formula("x^2 + y^2", false, 1.0).expect("首次渲染应成功");
-        let second = render_formula("x^2 + y^2", false, 1.0).expect("缓存命中应成功");
+        let first = render_formula("x^2 + y^2", false, 1.0, true).expect("首次渲染应成功");
+        let second = render_formula("x^2 + y^2", false, 1.0, true).expect("缓存命中应成功");
         assert_eq!(first.width, second.width);
         assert_eq!(first.height, second.height);
         assert_eq!(first.bgra.len(), second.bgra.len());
@@ -301,7 +321,7 @@ mod tests {
     /// 块级公式能成功渲染且尺寸非零。
     #[test]
     fn display_formula_renders() {
-        let image = render_formula("\\sum_{n=0}^\\infty \\frac{x^n}{n!}", true, 1.0)
+        let image = render_formula("\\sum_{n=0}^\\infty \\frac{x^n}{n!}", true, 1.0, true)
             .expect("块级求和公式应渲染成功");
         assert!(image.width > 0, "宽度应大于 0");
         assert!(image.height > 0, "高度应大于 0");

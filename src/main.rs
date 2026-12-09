@@ -5,6 +5,10 @@
 //! - `--gen-stress <out>`：生成 50MB 压力测试文档
 //! - `--headless-bench <file>`：云端无头验收（CI 硬门禁）
 
+// 发布版在 Windows 上隐藏黑色控制台窗口。CI 里 stdout 被重定向到管道，
+// 因此 `--gen-stress` / `--headless-bench` 的输出依然可见。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod document;
 mod editor_view;
 mod markdown;

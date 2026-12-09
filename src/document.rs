@@ -7,9 +7,9 @@
 //!
 //! 不变式：`blocks` 首尾相接、无空洞、无重叠，且 `end` 永远落在 UTF-8 字符边界上。
 
-use std::fs::File;
-use std::io;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use memmap2::Mmap;
@@ -23,6 +23,9 @@ pub const MAX_BLOCK_BYTES: usize = 4096;
 /// `Vec::collect` 按精确长度分配容量，若不留余量，编辑时第一次 `resize`
 /// 就会重新分配并整表拷贝（12MB 量级），把单次写回从 0.8ms 推到 1.8ms。
 const EDIT_HEADROOM: usize = 8192;
+
+/// 撤销栈上限。每步只存一块的文本，1000 步也不过百 KB 量级。
+const HISTORY_LIMIT: usize = 1000;
 
 /// 单行渲染时单块最多展示的字符数（Day 1 纯文本模式）。
 const ROW_MAX_CHARS: usize = 200;
@@ -93,6 +96,60 @@ impl BlockInfo {
 ///
 /// 注意：`mmap` 只在加载期用于扫描与构建 `Rope`，构建完成后立即释放映射，
 /// 因此常驻内存约为 `正文 + 索引`，不额外多占一份 50MB 的映射页。
+/// 一次块级编辑的历史记录。
+#[derive(Debug, Clone)]
+pub struct EditRecord {
+    /// 编辑起点块索引。
+    pub index: usize,
+    /// 编辑前的块文本（可能跨多块）。
+    pub old_text: String,
+    /// 编辑后的块文本。
+    pub new_text: String,
+    /// 编辑前占据的块数。
+    pub old_count: usize,
+    /// 编辑后切出的块数。
+    pub new_count: usize,
+}
+
+/// 轻量级块级撤销栈。只记块文本，不存整棵 Rope 快照。
+#[derive(Debug)]
+pub struct EditHistory {
+    undo: Vec<EditRecord>,
+    redo: Vec<EditRecord>,
+}
+
+impl Default for EditHistory {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+}
+
+impl EditHistory {
+    fn push(&mut self, record: EditRecord) {
+        self.undo.push(record);
+        self.redo.clear();
+        if self.undo.len() > HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+    }
+
+    /// 已记录的撤销步数，供状态栏展示。
+    pub fn depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Document {
     pub rope: Rope,
@@ -100,6 +157,12 @@ pub struct Document {
     /// 与 `blocks` 等长的硬切标记（诊断用，不参与平移热路径）。
     pub hard_splits: Vec<bool>,
     pub stats: LoadStats,
+    /// 关联的文件路径；`None` 表示尚未落盘。
+    pub path: Option<PathBuf>,
+    /// 是否有未保存修改。
+    pub is_dirty: bool,
+    /// 块级撤销 / 重做栈。
+    pub history: EditHistory,
 }
 
 /// 一次块级写回的结果。
@@ -120,13 +183,17 @@ impl Document {
     /// 打开文件并建立索引。空文件单独回退到空 `Rope`（`mmap` 零长映射会失败）。
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let t0 = Instant::now();
-        let file = File::open(path.as_ref())?;
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
         let len = file.metadata()?.len();
         if len == 0 {
             return Ok(Self {
                 rope: Rope::new(),
                 blocks: Vec::new(),
                 hard_splits: Vec::new(),
+                path: Some(path_buf),
+                is_dirty: false,
+                history: EditHistory::default(),
                 stats: LoadStats {
                     file_bytes: 0,
                     ..LoadStats::default()
@@ -186,6 +253,9 @@ impl Document {
             rope,
             blocks,
             hard_splits,
+            path: Some(path_buf),
+            is_dirty: false,
+            history: EditHistory::default(),
             stats: LoadStats {
                 file_bytes: len,
                 mmap_ms,
@@ -225,6 +295,9 @@ impl Document {
             rope,
             blocks,
             hard_splits,
+            path: None,
+            is_dirty: false,
+            history: EditHistory::default(),
             stats: LoadStats {
                 file_bytes: bytes.len() as u64,
                 mmap_ms: 0.0,
@@ -233,6 +306,134 @@ impl Document {
                 total_ms: ms(t0),
             },
         }
+    }
+
+    /// 关联的文件路径。
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 是否有未保存修改。
+    pub fn is_dirty(&self) -> bool {
+        self.is_dirty
+    }
+
+    /// 原子保存到当前路径。未关联文件时返回错误，调用方应改用 [`Self::save_as`]。
+    pub fn save(&mut self) -> io::Result<()> {
+        let path = self.path.clone().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "文档尚未关联文件，请使用另存为")
+        })?;
+        self.save_as(path)
+    }
+
+    /// 原子保存到指定路径。
+    ///
+    /// 流式写同目录 `.tmp` → `sync_all()` → `rename` 替换。同目录是必须的：
+    /// 跨盘 `rename` 会退化成复制，失去原子性。这样崩溃时要么是旧文件、
+    /// 要么是新文件，绝不会留下半个文件。
+    pub fn save_as(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("velo-md.md");
+        let tmp = dir.join(format!(".{name}.tmp"));
+
+        let file = fs::File::create(&tmp)?;
+        {
+            let mut writer = io::BufWriter::new(&file);
+            for chunk in self.rope.chunks() {
+                writer.write_all(chunk.as_bytes())?;
+            }
+            writer.flush()?;
+        }
+        file.sync_all()?;
+
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+
+        self.path = Some(path.to_path_buf());
+        self.is_dirty = false;
+        Ok(())
+    }
+
+    /// 撤销上一步块级编辑。返回是否真的撤销了。
+    pub fn undo(&mut self) -> bool {
+        let Some(record) = self.history.undo.pop() else {
+            return false;
+        };
+        // 一次编辑可能把一块拆成多块，撤销要把这些块一起换回旧文本。
+        self.replace_span(record.index, record.new_count, &record.old_text);
+        self.history.redo.push(record);
+        self.is_dirty = true;
+        true
+    }
+
+    /// 重做上一步被撤销的编辑。
+    pub fn redo(&mut self) -> bool {
+        let Some(record) = self.history.redo.pop() else {
+            return false;
+        };
+        self.replace_span(record.index, record.old_count, &record.new_text);
+        self.history.undo.push(record);
+        self.is_dirty = true;
+        true
+    }
+
+    /// 用 `new_text` 替换 `[ix, ix + count)` 这段块，并就地修正索引。
+    ///
+    /// 撤销 / 重做专用：一次编辑可能把一块拆成多块，必须能成组换回。
+    /// 这里用 `splice`（两次 memmove）——撤销不是热路径，优先代码简单。
+    pub fn replace_span(&mut self, ix: usize, count: usize, new_text: &str) -> Option<BlockEdit> {
+        if count == 0 {
+            return None;
+        }
+        let first = *self.blocks.get(ix)?;
+        let last = *self.blocks.get(ix + count - 1)?;
+        let start = first.start;
+        let old_len = last.end - start;
+        let new_len = new_text.len();
+
+        let char_start = self.rope.byte_to_char(start);
+        let char_end = self.rope.byte_to_char(last.end);
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
+        }
+        if new_len > 0 {
+            self.rope.insert(char_start, new_text);
+        }
+
+        let sub = index_blocks(new_text.as_bytes());
+        let new_count = sub.len();
+        let replacement: Vec<BlockRange> = sub
+            .iter()
+            .map(|b| BlockRange {
+                start: start + b.start,
+                end: start + b.end,
+            })
+            .collect();
+        let replacement_hard: Vec<bool> = sub.iter().map(|b| b.hard_split).collect();
+
+        self.blocks.splice(ix..ix + count, replacement);
+        self.hard_splits.splice(ix..ix + count, replacement_hard);
+
+        let delta = new_len as isize - old_len as isize;
+        shift_blocks(&mut self.blocks[ix + new_count..], delta);
+
+        self.is_dirty = true;
+        Some(BlockEdit {
+            index: ix,
+            new_blocks: new_count,
+            delta,
+            rope_us: 0,
+            splice_us: 0,
+        })
     }
 
     #[inline]
@@ -296,6 +497,8 @@ impl Document {
         let old = *self.blocks.get(ix)?;
         let old_len = old.len();
         let new_len = new_text.len();
+        // 记录编辑前的文本，供撤销使用。
+        let old_text = self.block_text(ix);
 
         // 1) 字节区间 -> 字符索引
         let char_start = self.rope.byte_to_char(old.start);
@@ -333,6 +536,17 @@ impl Document {
             delta,
         );
         let splice_us = t_splice.elapsed().as_micros() as u32;
+
+        self.is_dirty = true;
+        if old_text != new_text {
+            self.history.push(EditRecord {
+                index: ix,
+                old_text,
+                new_text: new_text.to_string(),
+                old_count: 1,
+                new_count,
+            });
+        }
 
         Some(BlockEdit {
             index: ix,
