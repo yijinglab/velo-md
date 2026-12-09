@@ -42,12 +42,29 @@ jobs:
       - name: Step 4 - Headless 50MB Benchmark Gate
         shell: bash
         run: |
-          set -euo pipefail
+          set -o pipefail
+          : > bench.log
           BIN=./target/release/velo-md
           if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
-          "$BIN" --gen-stress 50MB_stress.md
-          ls -l 50MB_stress.md
-          "$BIN" --headless-bench 50MB_stress.md
+
+          "$BIN" --gen-stress 50MB_stress.md 2>&1 | tee -a bench.log
+          gen_rc=${PIPESTATUS[0]}
+          ls -l 50MB_stress.md 2>&1 | tee -a bench.log
+
+          "$BIN" --headless-bench 50MB_stress.md 2>&1 | tee -a bench.log
+          bench_rc=${PIPESTATUS[0]}
+
+          # 把基准输出写进 Job Summary：无需 token 即可从 check-run API 读到，
+          # 便于在无法访问 Actions 日志时定位门禁失败的具体数值。
+          {
+            echo "### Headless bench (${{ matrix.os }})"
+            echo '```'
+            cat bench.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$gen_rc" -ne 0 ]; then exit "$gen_rc"; fi
+          exit "$bench_rc"
 
       - name: Upload Runnable Binary Artifact
         uses: actions/upload-artifact@v4

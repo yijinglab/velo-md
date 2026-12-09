@@ -88,26 +88,24 @@ impl Document {
         let (blocks, rope, index_ms, rope_ms) = {
             let bytes: &[u8] = &mmap;
 
+            // UTF-8 校验只做一遍：合法时复用同一个 `&str` 建索引与 Rope。
+            // 之前对 52MB 正文连续校验两次，是 Windows Runner 上的主要耗时项。
             let t_index = Instant::now();
-            // 合法 UTF-8 时直接对原始字节建索引，保证字节偏移与 Rope 完全一致；
-            // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上建索引，避免偏移错位。
-            let (blocks, text_len) = match std::str::from_utf8(bytes) {
-                Ok(_) => (index_blocks(bytes), bytes.len()),
-                Err(_) => {
-                    let lossy = String::from_utf8_lossy(bytes);
-                    (index_blocks(lossy.as_bytes()), lossy.len())
-                }
+            let parsed = std::str::from_utf8(bytes);
+            let blocks = match parsed {
+                Ok(s) => index_blocks(s.as_bytes()),
+                // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上建索引，避免偏移错位。
+                Err(_) => index_blocks(String::from_utf8_lossy(bytes).as_bytes()),
             };
             let index_ms = ms(t_index);
 
             let t_rope = Instant::now();
-            let rope = match std::str::from_utf8(bytes) {
+            let rope = match parsed {
                 Ok(s) => Rope::from_str(s),
                 Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
             };
             let rope_ms = ms(t_rope);
 
-            debug_assert_eq!(rope.len_bytes(), text_len);
             (blocks, rope, index_ms, rope_ms)
         };
         drop(mmap);
@@ -129,10 +127,14 @@ impl Document {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let t0 = Instant::now();
         let t_index = Instant::now();
-        let blocks = index_blocks(bytes);
+        let parsed = std::str::from_utf8(bytes);
+        let blocks = match parsed {
+            Ok(s) => index_blocks(s.as_bytes()),
+            Err(_) => index_blocks(String::from_utf8_lossy(bytes).as_bytes()),
+        };
         let index_ms = ms(t_index);
         let t_rope = Instant::now();
-        let rope = match std::str::from_utf8(bytes) {
+        let rope = match parsed {
             Ok(s) => Rope::from_str(s),
             Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
         };
