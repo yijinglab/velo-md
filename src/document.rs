@@ -179,6 +179,52 @@ pub struct BlockEdit {
     pub splice_us: u32,
 }
 
+/// 大纲条目：块索引 + 标题层级 + 标题文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadingEntry {
+    pub block: usize,
+    pub level: u8,
+    pub title: String,
+}
+
+impl Document {
+    /// 扫描 `#`~`######` 标题块，生成大纲。
+    ///
+    /// 用 `rope.byte()` 做首字节预筛，只有候选块才真正取文本，
+    /// 避免为 50 万块各分配一个 String。
+    pub fn headings(&self, limit: usize) -> Vec<HeadingEntry> {
+        let mut out = Vec::new();
+        for (ix, b) in self.blocks.iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            if b.start >= b.end || self.rope.byte(b.start) != b'#' {
+                continue;
+            }
+            let text = self.rope.byte_slice(b.start..b.end).to_string();
+            let level = text.bytes().take_while(|c| *c == b'#').count();
+            if level == 0 || level > 6 {
+                continue;
+            }
+            let title: String = text
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(40)
+                .collect();
+            if title.is_empty() {
+                continue;
+            }
+            out.push(HeadingEntry {
+                block: ix,
+                level: level as u8,
+                title,
+            });
+        }
+        out
+    }
+}
+
 impl Document {
     /// 打开文件并建立索引。空文件单独回退到空 `Rope`（`mmap` 零长映射会失败）。
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {

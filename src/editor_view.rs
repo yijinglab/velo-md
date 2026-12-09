@@ -10,11 +10,11 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::v_virtual_list;
+use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::*;
 
-use crate::document::Document;
+use crate::document::{Document, HeadingEntry};
 use crate::markdown::{self, Segment, SpanStyle};
 use crate::theme::Theme;
 use crate::typst_engine::{self, RenderedFormula};
@@ -54,6 +54,20 @@ pub struct EditorView {
     welcome: bool,
     /// 根节点焦点句柄，用于承接全局快捷键。
     focus_handle: FocusHandle,
+    /// 虚拟列表滚动句柄，供大纲跳转与搜索结果定位使用。
+    scroll_handle: VirtualListScrollHandle,
+    /// 标题大纲（打开文档时扫一次）。
+    headings: Vec<HeadingEntry>,
+    /// 全文搜索输入框。
+    search_input: Entity<TextareaState>,
+    /// 搜索条是否展开。
+    search_open: bool,
+    /// 命中块索引（去重后）。
+    matches: Vec<usize>,
+    /// 当前定位到第几个命中。
+    match_cursor: usize,
+    /// 上一次的查询串，用于判断是否需要重跑搜索。
+    last_query: String,
 }
 
 impl EditorView {
@@ -62,6 +76,8 @@ impl EditorView {
         let doc = doc.unwrap_or_else(|| Document::from_bytes(b"\n\n"));
         let input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑当前块，按 Esc 写回"));
+        let search_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("全文搜索…"));
         let focus_handle = cx.focus_handle();
 
         let mut view = Self {
@@ -78,7 +94,16 @@ impl EditorView {
             last_visible: (usize::MAX, usize::MAX),
             welcome,
             focus_handle,
+            scroll_handle: VirtualListScrollHandle::new(),
+            headings: Vec::new(),
+            search_input,
+            search_open: false,
+            matches: Vec::new(),
+            match_cursor: 0,
+            last_query: String::new(),
         };
+        let headings = view.doc.headings(512);
+        view.headings = headings;
         view.rebuild_sizes();
         view
     }
@@ -108,6 +133,8 @@ impl EditorView {
         self.pending.clear();
         self.epoch = 0;
         self.last_visible = (usize::MAX, usize::MAX);
+        let headings = self.doc.headings(512);
+        self.headings = headings;
         self.rebuild_sizes();
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -158,6 +185,108 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 全文搜索：整篇 Rope 转成字节串后用 `memmem` 扫，命中偏移二分定位到块。
+    ///
+    /// 50MB 文档一次 `to_string()` + 扫描在百毫秒量级，属于可接受的交互延迟；
+    /// 命中块去重后最多保留 5000 条，避免极端输入把内存撑爆。
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().to_string();
+        self.matches.clear();
+        self.match_cursor = 0;
+        if query.is_empty() || self.doc.block_count() == 0 {
+            return;
+        }
+
+        let text = self.doc.rope.to_string();
+        for off in memchr::memmem::find_iter(text.as_bytes(), query.as_bytes()) {
+            let found = self.doc.blocks.binary_search_by(|b| {
+                if b.end <= off {
+                    std::cmp::Ordering::Less
+                } else if b.start > off {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            });
+            if let Ok(ix) = found {
+                if self.matches.last() != Some(&ix) {
+                    self.matches.push(ix);
+                }
+            }
+            if self.matches.len() >= 5000 {
+                break;
+            }
+        }
+    }
+
+    /// 跳到第 `n` 个命中（环绕）。
+    fn goto_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let len = self.matches.len() as isize;
+        let next = ((self.match_cursor as isize + delta) % len + len) % len;
+        self.match_cursor = next as usize;
+        let block = self.matches[self.match_cursor];
+        self.scroll_handle.scroll_to_item(block, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let total = self.matches.len();
+        let current = if total == 0 { 0 } else { self.match_cursor + 1 };
+
+        div()
+            .h(px(36.0))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .bg(rgb(t.bg_sidebar))
+            .child(
+                div()
+                    .flex_1()
+                    .child(Textarea::new(&self.search_input).h(px(28.0))),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(t.text_muted))
+                    .child(format!("{current} / {total} matches")),
+            )
+            .child(self.nav_button("↑", -1, t, cx))
+            .child(self.nav_button("↓", 1, t, cx))
+    }
+
+    fn nav_button(
+        &self,
+        label: &'static str,
+        delta: isize,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let which = usize::from(delta > 0);
+        div()
+            .id(("search-nav", which))
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_size(px(11.0))
+            .text_color(rgb(t.text_secondary))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.bg_hover)))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.goto_match(delta, cx);
+            }))
+            .child(label)
+    }
+
     /// 全局快捷键。
     fn handle_shortcut(
         &mut self,
@@ -165,13 +294,21 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = ev.keystroke.key.as_str();
+
+        // Esc 关搜索条（无修饰键，必须放在 cmd 判断之前）。
+        if key == "escape" && self.search_open {
+            self.search_open = false;
+            cx.notify();
+            return;
+        }
+
         let m = &ev.keystroke.modifiers;
         // macOS 用 Cmd（platform），Windows/Linux 用 Ctrl。
         let cmd = m.control || m.platform;
         if !cmd {
             return;
         }
-        let key = ev.keystroke.key.as_str();
 
         match (key, m.shift) {
             ("s", false) => self.save(window, cx),
@@ -198,6 +335,12 @@ impl EditorView {
             }
             ("\\", _) => {
                 self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            ("f", _) => {
+                self.search_open = true;
+                let handle = self.search_input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
                 cx.notify();
             }
             _ => {}
@@ -615,24 +758,39 @@ impl EditorView {
 
         let mut list = div().flex().flex_col().gap(px(2.0)).px(px(10.0)).pt(px(8.0));
         if tab == 0 {
-            // 大纲预览：Day 3 接入 markdown 解析后替换为真实标题层级。
-            for ix in 0..14.min(self.doc.block_count()) {
+            if self.headings.is_empty() {
                 list = list.child(
                     div()
+                        .px(px(4.0))
+                        .py(px(8.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(t.text_muted))
+                        .child("（文档里还没有 # 标题）"),
+                );
+            }
+            for (n, heading) in self.headings.iter().enumerate().take(200) {
+                let indent = f32::from(heading.level.saturating_sub(1)) * 10.0;
+                let block = heading.block;
+                let title = truncate(&heading.title, 26);
+                list = list.child(
+                    div()
+                        .id(("toc", n))
                         .h(px(22.0))
+                        .pl(px(indent))
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .rounded(px(4.0))
                         .text_size(px(11.5))
                         .text_color(rgb(t.text_secondary))
-                        .child(
-                            div()
-                                .w(px(28.0))
-                                .text_size(px(10.0))
-                                .text_color(rgb(t.text_muted))
-                                .child(format!("{ix}")),
-                        )
-                        .child(truncate(&self.doc.row_text(ix), 22)),
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                            this.scroll_handle
+                                .scroll_to_item(block, ScrollStrategy::Top);
+                            this.active_block = None;
+                            cx.notify();
+                        }))
+                        .child(title),
                 );
             }
         } else {
@@ -865,7 +1023,8 @@ impl EditorView {
                         })
                         .collect::<Vec<_>>()
                 },
-            ))
+            )
+            .track_scroll(&self.scroll_handle))
     }
 
     // ---------------------------------------------------------------- 状态栏
@@ -938,6 +1097,15 @@ impl Render for EditorView {
         let t = self.theme();
         let sidebar_open = self.sidebar_open;
 
+        // 查询串变了就重跑搜索（用状态比对代替订阅回调，减少同步点）。
+        if self.search_open {
+            let query = self.search_input.read(cx).value().to_string();
+            if query != self.last_query {
+                self.last_query = query;
+                self.run_search(cx);
+            }
+        }
+
         // 根节点持有焦点，全局快捷键（保存/打开/撤销/主题）才能收到事件。
         let root = div()
             .size_full()
@@ -972,6 +1140,11 @@ impl Render for EditorView {
 
         root.child(self.titlebar(cx))
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+            .child(if self.search_open {
+                self.search_bar(cx).into_any_element()
+            } else {
+                div().into_any_element()
+            })
             .child(main)
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             .child(self.statusbar(cx))
