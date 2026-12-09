@@ -75,7 +75,6 @@ pub struct BlockEdit {
     /// 分段耗时（微秒），用于定位写回热点。
     pub rope_us: u32,
     pub splice_us: u32,
-    pub shift_us: u32,
 }
 
 impl Document {
@@ -254,40 +253,21 @@ impl Document {
         }
         let rope_us = t_rope.elapsed().as_micros() as u32;
 
-        // 3) 只重切被编辑的区域
+        // 3) 只重切被编辑的区域，并一次性完成「替换 + 尾部搬移 + 偏移平移」
         let t_splice = Instant::now();
         let sub = index_blocks(new_text.as_bytes());
         let new_count = sub.len();
-        match new_count {
-            0 => {
-                self.blocks.remove(ix);
-            }
-            1 => {
-                self.blocks[ix] = BlockRange {
-                    start: old.start,
-                    end: old.start + sub[0].len(),
-                    hard_split: sub[0].hard_split,
-                };
-            }
-            _ => {
-                let replacement: Vec<BlockRange> = sub
-                    .iter()
-                    .map(|b| BlockRange {
-                        start: old.start + b.start,
-                        end: old.start + b.end,
-                        hard_split: b.hard_split,
-                    })
-                    .collect();
-                self.blocks.splice(ix..ix + 1, replacement);
-            }
-        }
-        let splice_us = t_splice.elapsed().as_micros() as u32;
-
-        // 4) 平移后续块
+        let replacement: Vec<BlockRange> = sub
+            .iter()
+            .map(|b| BlockRange {
+                start: old.start + b.start,
+                end: old.start + b.end,
+                hard_split: b.hard_split,
+            })
+            .collect();
         let delta = new_len as isize - old_len as isize;
-        let t_shift = Instant::now();
-        shift_blocks(&mut self.blocks[ix + new_count..], delta);
-        let shift_us = t_shift.elapsed().as_micros() as u32;
+        rewrite_tail(&mut self.blocks, ix, &replacement, delta);
+        let splice_us = t_splice.elapsed().as_micros() as u32;
 
         Some(BlockEdit {
             index: ix,
@@ -295,7 +275,6 @@ impl Document {
             delta,
             rope_us,
             splice_us,
-            shift_us,
         })
     }
 }
@@ -303,6 +282,61 @@ impl Document {
 #[inline]
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// 用 `replacement` 替换第 `ix` 块，并把其后所有块搬移 `new_count - 1` 个槽位、
+/// 同时把偏移加上 `delta` —— **单趟**完成。
+///
+/// 不用 `Vec::splice`：它内部先把尾部左移、再把尾部右移插入新元素，等于把
+/// 22 万块（约 5.3MB）搬两遍，实测 926µs，直接顶穿 Day 2 的 1ms 门禁。
+fn rewrite_tail(blocks: &mut Vec<BlockRange>, ix: usize, replacement: &[BlockRange], delta: isize) {
+    let old_len = blocks.len();
+    let new_count = replacement.len();
+    let tail_start = ix + 1;
+
+    match new_count {
+        // 槽位不变：原地更新这一块，尾部交给并行平移。
+        1 => {
+            blocks[ix] = replacement[0];
+            shift_blocks(&mut blocks[tail_start..], delta);
+        }
+        // 整块被清空：尾部左移一个槽位，单趟向前搬。
+        0 => {
+            // SAFETY: `BlockRange: Copy` 且无 Drop；向前搬时写入下标恒小于尚未
+            // 读取的下标，读写区间不重叠。
+            unsafe {
+                let base = blocks.as_mut_ptr();
+                for i in tail_start..old_len {
+                    let mut b = std::ptr::read(base.add(i));
+                    b.start = b.start.wrapping_add_signed(delta);
+                    b.end = b.end.wrapping_add_signed(delta);
+                    std::ptr::write(base.add(i - 1), b);
+                }
+                blocks.set_len(old_len - 1);
+            }
+        }
+        // 二次切分：尾部右移 (new_count - 1) 个槽位，从后往前单趟搬。
+        _ => {
+            let extra = new_count - 1;
+            blocks.reserve(extra);
+            // SAFETY: 已 reserve(extra)，容量足够；从后往前搬，写入下标恒大于
+            // 尚未读取的下标，读写区间不重叠；搬移区间与新块区间不相交；
+            // `set_len` 放在所有槽位都写完之后，避免短暂出现未初始化元素。
+            unsafe {
+                let base = blocks.as_mut_ptr();
+                for i in (tail_start..old_len).rev() {
+                    let mut b = std::ptr::read(base.add(i));
+                    b.start = b.start.wrapping_add_signed(delta);
+                    b.end = b.end.wrapping_add_signed(delta);
+                    std::ptr::write(base.add(i + extra), b);
+                }
+                for (k, b) in replacement.iter().enumerate() {
+                    std::ptr::write(base.add(ix + k), *b);
+                }
+                blocks.set_len(old_len + extra);
+            }
+        }
+    }
 }
 
 /// 把 `blocks` 里所有偏移整体平移 `delta`。
@@ -773,12 +807,11 @@ mod tests {
 
             assert!(
                 ms < 1.0,
-                "第 {round} 轮写回耗时 {ms:.3}ms 超过 1ms（delta={}，块数={}，rope={}µs splice={}µs shift={}µs）",
+                "第 {round} 轮写回耗时 {ms:.3}ms 超过 1ms（delta={}，块数={}，rope={}µs 替换+搬移={}µs）",
                 edit.delta,
                 doc.block_count(),
                 edit.rope_us,
                 edit.splice_us,
-                edit.shift_us,
             );
         }
         println!("[test] 第 30 万块 1000 次写回，最慢 {worst_ms:.3} ms");
