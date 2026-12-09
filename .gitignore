@@ -1,0 +1,4 @@
+/target
+/50MB_stress.md
+*.md.bak
+.DS_Store

@@ -1,0 +1,39 @@
+[package]
+name = "velo-md"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# UI 框架与虚拟列表/输入框（gpui-kit 内部已对齐 gpui-pre 与 gpui-component）
+gpui-kit = "0.13"
+
+# 50MB 文本底座与极速分块
+ropey = "1.6"
+memmap2 = "0.9"
+memchr = "2.7"
+pulldown-cmark = { version = "0.12", default-features = false }
+
+# Typst 内存公式渲染管线（统一锁定同版本族）
+typst = "0.13"
+typst-render = "0.13"
+typst-assets = { version = "0.13", features = ["fonts"] }
+mitex = "0.2"
+comemo = "0.4"
+
+# 图像帧封装、LRU 缓存与工具库
+lru = "0.12"
+image = { version = "0.25", default-features = false }
+smallvec = "1.13"
+parking_lot = "0.12"
+ahash = "0.8"
+anyhow = "1.0"
+
+# 提升云端编译速度与运行帧率：依赖包开启高优优化，主包在 CI check 时免去重度 LTO
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

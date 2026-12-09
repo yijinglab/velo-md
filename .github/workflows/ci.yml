@@ -1,0 +1,59 @@
+name: Cloud Build & Red-Team Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-and-verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Registry & Build Artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "gpui-typst-v1"
+
+      - name: Step 1 - Fast Type & Borrow Check
+        run: cargo check --release
+
+      - name: Step 2 - Red-Team Unit Tests (4096B Cap, UTF-8 Boundary, Rope Diff)
+        run: cargo test --release -- --nocapture
+
+      - name: Step 3 - Build Release Binary
+        run: cargo build --release
+
+      - name: Step 4 - Headless 50MB Benchmark Gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=./target/release/velo-md
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          "$BIN" --gen-stress 50MB_stress.md
+          ls -l 50MB_stress.md
+          "$BIN" --headless-bench 50MB_stress.md
+
+      - name: Upload Runnable Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velo-md-${{ matrix.os }}
+          path: |
+            target/release/velo-md
+            target/release/velo-md.exe
+          if-no-files-found: ignore

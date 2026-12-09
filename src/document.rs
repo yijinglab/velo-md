@@ -1,0 +1,447 @@
+//! 50MB 文本底座：`memmap2` 零拷贝加载 + Ropey + `memchr` 分块索引。
+//!
+//! 分块规则（对应 `AGENTS.md` 红队铁律 2）：
+//! 1. 优先按空行切段（`\n\n`，兼容 `\r\n\r\n`）；
+//! 2. 单块超过 [`MAX_BLOCK_BYTES`] 时，在窗口内最近 `\n` 处硬截断；
+//! 3. 窗口内没有换行（如超长 Base64）时，回退到最近合法 UTF-8 字符边界。
+//!
+//! 不变式：`blocks` 首尾相接、无空洞、无重叠，且 `end` 永远落在 UTF-8 字符边界上。
+
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::time::Instant;
+
+use memmap2::Mmap;
+use ropey::Rope;
+
+/// 单块字节硬上限。任何超过该值的块都必须被强制切分。
+pub const MAX_BLOCK_BYTES: usize = 4096;
+
+/// 单行渲染时单块最多展示的字符数（Day 1 纯文本模式）。
+const ROW_MAX_CHARS: usize = 200;
+
+/// 一次加载的分阶段耗时，供 `--headless-bench` 与后续 HUD 使用。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoadStats {
+    pub file_bytes: u64,
+    pub mmap_ms: f64,
+    pub index_ms: f64,
+    pub rope_ms: f64,
+    pub total_ms: f64,
+}
+
+/// 一个块在**字节**坐标系中的区间。`start`/`end` 均为 UTF-8 字符边界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockRange {
+    pub start: usize,
+    pub end: usize,
+    /// 是否由 4096B 硬上限（或超长行）强制切出，而非自然空行分隔。
+    pub hard_split: bool,
+}
+
+impl BlockRange {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.end == self.start
+    }
+}
+
+/// 文档：`Rope` 持有正文，`blocks` 持有块索引。
+///
+/// 注意：`mmap` 只在加载期用于扫描与构建 `Rope`，构建完成后立即释放映射，
+/// 因此常驻内存约为 `正文 + 索引`，不额外多占一份 50MB 的映射页。
+#[derive(Debug, Default)]
+pub struct Document {
+    pub rope: Rope,
+    pub blocks: Vec<BlockRange>,
+    pub stats: LoadStats,
+}
+
+impl Document {
+    /// 打开文件并建立索引。空文件单独回退到空 `Rope`（`mmap` 零长映射会失败）。
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let t0 = Instant::now();
+        let file = File::open(path.as_ref())?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(Self {
+                rope: Rope::new(),
+                blocks: Vec::new(),
+                stats: LoadStats {
+                    file_bytes: 0,
+                    ..LoadStats::default()
+                },
+            });
+        }
+
+        let t_mmap = Instant::now();
+        // SAFETY: 只读映射；调用方保证加载期间不并发改写该文件。
+        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap_ms = ms(t_mmap);
+
+        let (blocks, rope, index_ms, rope_ms) = {
+            let bytes: &[u8] = &mmap;
+
+            let t_index = Instant::now();
+            // 合法 UTF-8 时直接对原始字节建索引，保证字节偏移与 Rope 完全一致；
+            // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上建索引，避免偏移错位。
+            let (blocks, text_len) = match std::str::from_utf8(bytes) {
+                Ok(_) => (index_blocks(bytes), bytes.len()),
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(bytes);
+                    (index_blocks(lossy.as_bytes()), lossy.len())
+                }
+            };
+            let index_ms = ms(t_index);
+
+            let t_rope = Instant::now();
+            let rope = match std::str::from_utf8(bytes) {
+                Ok(s) => Rope::from_str(s),
+                Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
+            };
+            let rope_ms = ms(t_rope);
+
+            debug_assert_eq!(rope.len_bytes(), text_len);
+            (blocks, rope, index_ms, rope_ms)
+        };
+        drop(mmap);
+
+        Ok(Self {
+            rope,
+            blocks,
+            stats: LoadStats {
+                file_bytes: len,
+                mmap_ms,
+                index_ms,
+                rope_ms,
+                total_ms: ms(t0),
+            },
+        })
+    }
+
+    /// 从内存字节构建（GUI 演示与单测用）。
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let t0 = Instant::now();
+        let t_index = Instant::now();
+        let blocks = index_blocks(bytes);
+        let index_ms = ms(t_index);
+        let t_rope = Instant::now();
+        let rope = match std::str::from_utf8(bytes) {
+            Ok(s) => Rope::from_str(s),
+            Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
+        };
+        let rope_ms = ms(t_rope);
+        Self {
+            rope,
+            blocks,
+            stats: LoadStats {
+                file_bytes: bytes.len() as u64,
+                mmap_ms: 0.0,
+                index_ms,
+                rope_ms,
+                total_ms: ms(t0),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// 取单块的展示文本：压平内部换行、截断到 `ROW_MAX_CHARS` 个字符。
+    pub fn row_text(&self, ix: usize) -> String {
+        let Some(block) = self.blocks.get(ix) else {
+            return String::new();
+        };
+        let mut out = String::with_capacity(block.len().min(1024));
+        let mut chars = 0usize;
+        for ch in self.rope.byte_slice(block.start..block.end).chars() {
+            if ch == '\n' || ch == '\r' {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                continue;
+            }
+            if chars >= ROW_MAX_CHARS {
+                out.push('…');
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        let keep = out.trim_end().len();
+        out.truncate(keep);
+        out
+    }
+
+    /// 取单块原始文本（保留换行，单测与写回用）。
+    pub fn block_text(&self, ix: usize) -> String {
+        match self.blocks.get(ix) {
+            Some(block) => self.rope.byte_slice(block.start..block.end).to_string(),
+            None => String::new(),
+        }
+    }
+}
+
+#[inline]
+fn ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// 建立块索引。纯函数，便于单测直接喂字节。
+pub fn index_blocks(bytes: &[u8]) -> Vec<BlockRange> {
+    let len = bytes.len();
+    let mut blocks: Vec<BlockRange> = Vec::with_capacity(len / 128 + 1);
+    let mut pos = 0usize;
+
+    while pos < len {
+        let hard_limit = (pos + MAX_BLOCK_BYTES).min(len);
+
+        // 1) 自然段落分隔：窗口内出现 `\n\n` 或 `\r\n\r\n`
+        if let Some(end) = find_paragraph_end(bytes, pos, hard_limit) {
+            blocks.push(BlockRange {
+                start: pos,
+                end,
+                hard_split: false,
+            });
+            pos = end;
+            continue;
+        }
+
+        // 2) 已到文件尾：剩余部分整块收下（可能不足 4096B）
+        if hard_limit == len {
+            blocks.push(BlockRange {
+                start: pos,
+                end: len,
+                hard_split: false,
+            });
+            break;
+        }
+
+        // 3) 硬上限：优先在窗口内最近的 `\n` 处截断
+        if let Some(rel) = memchr::memrchr(b'\n', &bytes[pos..hard_limit]) {
+            let end = pos + rel + 1;
+            blocks.push(BlockRange {
+                start: pos,
+                end,
+                hard_split: true,
+            });
+            pos = end;
+            continue;
+        }
+
+        // 4) 窗口内无换行（超长 Base64）：回退到最近合法 UTF-8 字符边界
+        let mut end = hard_limit;
+        let mut back = 0usize;
+        while end > pos && (bytes[end] & 0xC0) == 0x80 && back < 3 {
+            end -= 1;
+            back += 1;
+        }
+        // 理论上不可达（MAX_BLOCK_BYTES 远大于 UTF-8 最大序列长度 4）
+        if end == pos {
+            end = hard_limit;
+        }
+        blocks.push(BlockRange {
+            start: pos,
+            end,
+            hard_split: true,
+        });
+        pos = end;
+    }
+
+    blocks
+}
+
+/// 在 `bytes[pos..hard_limit]` 内寻找段落结束位置（返回下一个块的起始字节偏移）。
+fn find_paragraph_end(bytes: &[u8], pos: usize, hard_limit: usize) -> Option<usize> {
+    for rel in memchr::memchr_iter(b'\n', &bytes[pos..hard_limit]) {
+        let abs = pos + rel;
+        let rest = &bytes[abs + 1..];
+        if rest.starts_with(b"\n") {
+            return Some(abs + 2);
+        }
+        if rest.starts_with(b"\r\n") {
+            return Some(abs + 3);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn base64_payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ALPHABET[i % ALPHABET.len()]).collect()
+    }
+
+    fn assert_contiguous(bytes: &[u8], blocks: &[BlockRange]) {
+        assert!(!blocks.is_empty(), "索引不得为空");
+        assert_eq!(blocks[0].start, 0, "首块必须从 0 开始");
+        assert_eq!(
+            blocks.last().unwrap().end,
+            bytes.len(),
+            "末块必须覆盖到文件末尾"
+        );
+        for w in blocks.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "块之间不得有空洞或重叠");
+        }
+        for b in blocks {
+            assert!(!b.is_empty(), "不得产生空块");
+            assert!(
+                b.len() <= MAX_BLOCK_BYTES,
+                "块长度 {} 超过 4096B 硬上限",
+                b.len()
+            );
+        }
+    }
+
+    /// 铁律 2 主断言：5MB 无换行 Base64 必须被均匀切成 <= 4096B 的块，无单块退化。
+    #[test]
+    fn base64_without_newlines_splits_into_uniform_blocks() {
+        for len in [5 * 1024 * 1024, 5 * 1024 * 1024 - 7] {
+            let payload = base64_payload(len);
+            let blocks = index_blocks(&payload);
+            assert_contiguous(&payload, &blocks);
+
+            // 无单块退化：除最后一块外，每块都必须打满 4096B 且标记为硬切。
+            let n = blocks.len();
+            let expected = len.div_ceil(MAX_BLOCK_BYTES);
+            assert_eq!(n, expected, "块数应为 ceil(len / 4096)");
+            for b in &blocks[..n - 1] {
+                assert_eq!(b.len(), MAX_BLOCK_BYTES, "非末块必须打满 4096B");
+                assert!(b.hard_split, "非末块必须是硬切");
+            }
+            let tail = len % MAX_BLOCK_BYTES;
+            let last = blocks.last().unwrap();
+            if tail == 0 {
+                assert_eq!(last.len(), MAX_BLOCK_BYTES);
+            } else {
+                assert_eq!(last.len(), tail, "末块应为剩余字节");
+            }
+
+            for b in &blocks {
+                assert!(
+                    std::str::from_utf8(&payload[b.start..b.end]).is_ok(),
+                    "块必须落在合法 UTF-8 边界"
+                );
+            }
+        }
+    }
+
+    /// 中文（3 字节/字）无换行：块边界必须回退到字符起点，绝不允许切在字符中间。
+    #[test]
+    fn cjk_hard_split_never_breaks_a_char() {
+        let mut s = String::new();
+        while s.len() < 5 * 1024 * 1024 {
+            s.push('中');
+        }
+        let bytes = s.as_bytes();
+        let blocks = index_blocks(bytes);
+        assert_contiguous(bytes, &blocks);
+        for b in &blocks {
+            assert!(
+                std::str::from_utf8(&bytes[b.start..b.end]).is_ok(),
+                "块 {}..{} 切在了 UTF-8 字符中间",
+                b.start,
+                b.end
+            );
+        }
+    }
+
+    /// Emoji（4 字节）边界同样不得被切开。
+    #[test]
+    fn four_byte_chars_never_split() {
+        let s = "🚀".repeat(200_000); // 800,000 字节，无换行
+        let bytes = s.as_bytes();
+        let blocks = index_blocks(bytes);
+        assert_contiguous(bytes, &blocks);
+        for b in &blocks {
+            assert!(std::str::from_utf8(&bytes[b.start..b.end]).is_ok());
+        }
+    }
+
+    #[test]
+    fn paragraph_break_on_lf_and_crlf() {
+        let src = b"aaa\n\nbbb\r\n\r\nccc\n\n";
+        let blocks = index_blocks(src);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(&src[blocks[0].start..blocks[0].end], b"aaa\n\n");
+        assert_eq!(&src[blocks[1].start..blocks[1].end], b"bbb\r\n\r\n");
+        assert_eq!(&src[blocks[2].start..blocks[2].end], b"ccc\n\n");
+        assert!(blocks.iter().all(|b| !b.hard_split));
+    }
+
+    /// 超长行（每 100B 一个换行、无空行）：必须在窗口内最近的 `\n` 处切，而不是硬切字符。
+    #[test]
+    fn long_line_without_blank_line_splits_at_last_newline() {
+        let mut src = Vec::new();
+        for i in 0..20_000 {
+            if i % 100 == 99 {
+                src.push(b'\n');
+            } else {
+                src.push(b'z');
+            }
+        }
+        let blocks = index_blocks(&src);
+        assert_contiguous(&src, &blocks);
+        // 除最后一块（自然抵达 EOF）外，其余都必须在窗口内最近的 `\n` 处硬切。
+        for b in &blocks[..blocks.len() - 1] {
+            assert!(b.hard_split, "无空行的长块应被标记为硬切");
+            assert_eq!(src[b.end - 1], b'\n', "硬切必须落在换行符之后");
+        }
+        assert!(!blocks.last().unwrap().hard_split, "EOF 处属于自然结束");
+    }
+
+    /// 块拼接必须与原始字节完全一致（Day 2 局部写回的一致性基线）。
+    #[test]
+    fn blocks_round_trip_to_original_bytes() {
+        let mut src = String::new();
+        for i in 0..5_000 {
+            src.push_str(&format!("## 第 {i} 段\n\n中文正文 mixed content {i}\n\n"));
+            if i % 50 == 0 {
+                src.push_str("$$\n\\sum_{k=1}^{n} \\frac{1}{x^{2}+1}\n$$\n\n");
+            }
+        }
+        src.push_str(&"Q".repeat(10_000)); // 尾部超长无换行
+        let bytes = src.as_bytes();
+        let blocks = index_blocks(bytes);
+        assert_contiguous(bytes, &blocks);
+
+        let mut rebuilt = Vec::with_capacity(bytes.len());
+        for b in &blocks {
+            rebuilt.extend_from_slice(&bytes[b.start..b.end]);
+        }
+        assert_eq!(rebuilt, bytes, "块拼接必须 100% 还原原始字节");
+    }
+
+    #[test]
+    fn empty_input_yields_no_blocks() {
+        assert!(index_blocks(b"").is_empty());
+    }
+
+    #[test]
+    fn document_from_bytes_exposes_consistent_offsets() {
+        let src = "第一段\n\n第二段 with ascii\n\n第三段 🚀\n\n";
+        let doc = Document::from_bytes(src.as_bytes());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.byte_len(), src.len());
+        assert_eq!(doc.block_text(0), "第一段\n\n");
+        assert_eq!(doc.block_text(1), "第二段 with ascii\n\n");
+        assert_eq!(doc.row_text(0), "第一段");
+    }
+}
