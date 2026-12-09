@@ -8,6 +8,7 @@
 mod document;
 mod editor_view;
 mod stress_gen;
+mod theme;
 
 use std::path::PathBuf;
 use std::time::Instant;

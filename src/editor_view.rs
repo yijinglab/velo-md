@@ -1,9 +1,9 @@
-//! 虚拟列表 + 块级无缝切换。
+//! 桌面界面：标题栏 HUD + 可折叠侧栏 + 虚拟列表画布 + 状态栏。
 //!
-//! Day 1 只做纯文本虚拟滚动；Day 2 增加 `active_block` 与多行输入框：
-//! - 点击任意块 -> 切成 `Textarea` 并聚焦（原生承接中日韩 IME 候选框）；
-//! - 按 `Esc` 或点击其他块 -> 用 `rope.byte_to_char` 做局部写回
-//!   （见 `Document::replace_block`），写回后按需二次切分。
+//! 视觉规格来自 `docs/ui-reference.html`（暗黑极客 / 暖白纸感双主题）。
+//! 交互核心是块级无缝切换：
+//! - 点击任意块 -> 原地变为带 Indigo 描边与左侧 3px 指示条的源码卡片；
+//! - 按 `Esc` 或点击其他块 -> 写回 `Rope` 并重新渲染（见 `Document::replace_block`）。
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,17 +13,23 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::*;
 
 use crate::document::Document;
+use crate::theme::Theme;
 
-/// 普通块行高。
-const ROW_HEIGHT: f32 = 22.0;
-/// 激活块（输入框）行高。
-const ACTIVE_ROW_HEIGHT: f32 = 76.0;
+const TITLEBAR_HEIGHT: f32 = 38.0;
+const STATUSBAR_HEIGHT: f32 = 26.0;
+const SIDEBAR_WIDTH: f32 = 248.0;
+const COLUMN_WIDTH: f32 = 780.0;
+const ROW_HEIGHT: f32 = 24.0;
+const ACTIVE_ROW_HEIGHT: f32 = 96.0;
 
 pub struct EditorView {
     doc: Document,
     item_sizes: Rc<Vec<Size<Pixels>>>,
     active_block: Option<usize>,
     input: Entity<TextareaState>,
+    dark: bool,
+    sidebar_tab: usize,
+    sidebar_open: bool,
 }
 
 impl EditorView {
@@ -36,12 +42,22 @@ impl EditorView {
             item_sizes: Rc::new(Vec::new()),
             active_block: None,
             input,
+            dark: true,
+            sidebar_tab: 0,
+            sidebar_open: true,
         };
         view.rebuild_sizes();
         view
     }
 
-    /// 重建每个块的行高：激活块更高，其余为单行高度。
+    fn theme(&self) -> Theme {
+        if self.dark {
+            Theme::dark()
+        } else {
+            Theme::light()
+        }
+    }
+
     fn rebuild_sizes(&mut self) {
         let active = self.active_block;
         self.item_sizes = Rc::new(
@@ -65,25 +81,22 @@ impl EditorView {
         if self.active_block == Some(ix) || ix >= self.doc.block_count() {
             return;
         }
-        // 切换前先把上一个块写回。
         self.commit_active_block(cx);
 
         let text = self.doc.edit_text(ix);
-        // 用 `&mut *window` 重借用：否则 `&mut Window` 会被闭包移走，
-        // 后面的 `focus(window, cx)` 就没得用了。
+        // 用 `&mut *window` 重借用，否则 `&mut Window` 会被闭包移走。
         self.input
             .update(cx, |state, cx| state.set_value(text, &mut *window, cx));
 
         self.active_block = Some(ix);
         self.rebuild_sizes();
-        // 先取出 owned 的 FocusHandle，避免 `read(cx)` 的临时借用
-        // 与 `focus(window, cx)` 需要的 `&mut App` 打架。
+        // 先取 owned 的 FocusHandle，避免 `read(cx)` 的临时借用与 `&mut App` 打架。
         let handle = self.input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
     }
 
-    /// 把输入框内容写回当前激活块，保留该块原有的空行分隔符。
+    /// 写回当前激活块，保留该块原有的空行分隔符。
     fn commit_active_block(&mut self, cx: &mut Context<Self>) {
         let Some(ix) = self.active_block.take() else {
             return;
@@ -94,27 +107,254 @@ impl EditorView {
         let body = raw.trim_end_matches(&['\n', '\r'][..]);
         let separator = &raw[body.len()..];
         let new_text = if separator.is_empty() {
-            // 末尾块原本没有分隔符，补一个，避免与后文粘连。
             format!("{value}\n\n")
         } else {
             format!("{value}{separator}")
         };
 
-        // 写回可能改变块数（超 4096B 二次切分），行高表需要重建。
         let _ = self.doc.replace_block(ix, &new_text);
         self.rebuild_sizes();
         cx.notify();
     }
-}
 
-impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    // ---------------------------------------------------------------- 标题栏
+
+    fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let stats = self.doc.stats;
+
+        div()
+            .h(px(TITLEBAR_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .bg(rgb(t.bg_frame))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(7.0))
+                    .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(rgb(0xFF5F57)))
+                    .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(rgb(0xFEBC2E)))
+                    .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(rgb(0x28C840))),
+            )
+            .child(
+                div()
+                    .ml(px(4.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text_primary))
+                    .child("VELO-MD"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.text_muted))
+                    .child(format!("{} 块 · 50MB 压力文档", self.doc.block_count())),
+            )
+            .child(div().flex_1())
+            // 实时性能探针 HUD
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(22.0))
+                    .px(px(10.0))
+                    .rounded(px(11.0))
+                    .bg(rgb(t.bg_elevated))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.text_muted))
+                            .child("索引"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_primary))
+                            .child(format!("{:.1}ms", stats.index_ms)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.text_muted))
+                            .child("Rope"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child(format!("{:.1}ms", stats.rope_ms)),
+                    ),
+            )
+            // 主题切换
+            .child(
+                div()
+                    .h(px(22.0))
+                    .px(px(9.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .bg(rgb(t.bg_elevated))
+                    .text_size(px(11.0))
+                    .text_color(rgb(t.text_secondary))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(t.bg_hover)))
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                        this.dark = !this.dark;
+                        cx.notify();
+                    }))
+                    .child(if self.dark { "暖白" } else { "暗黑" }),
+            )
+    }
+
+    // ------------------------------------------------------------------ 侧栏
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let tab = self.sidebar_tab;
+
+        let tab_button = |label: &'static str, index: usize, t: Theme, cx: &mut Context<Self>| {
+            let selected = tab == index;
+            div()
+                .flex_1()
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .text_size(px(11.0))
+                .text_color(rgb(if selected { t.text_primary } else { t.text_muted }))
+                .bg(if selected { rgb(t.bg_elevated) } else { rgb(t.bg_sidebar) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                    this.sidebar_tab = index;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let mut list = div().flex().flex_col().gap(px(2.0)).px(px(10.0)).pt(px(8.0));
+        if tab == 0 {
+            // 大纲预览：Day 3 接入 markdown 解析后替换为真实标题层级。
+            for ix in 0..14.min(self.doc.block_count()) {
+                list = list.child(
+                    div()
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.text_secondary))
+                        .child(
+                            div()
+                                .w(px(28.0))
+                                .text_size(px(10.0))
+                                .text_color(rgb(t.text_muted))
+                                .child(format!("{ix}")),
+                        )
+                        .child(truncate(&self.doc.row_text(ix), 22)),
+                );
+            }
+        } else {
+            let stats = self.doc.stats;
+            let hard = self.doc.blocks.iter().filter(|b| b.hard_split).count();
+            for (k, v) in [
+                ("文件大小", format!("{:.2} MiB", stats.file_bytes as f64 / 1048576.0)),
+                ("块数", format!("{}", self.doc.block_count())),
+                ("硬切块", format!("{hard}")),
+                ("mmap", format!("{:.1} ms", stats.mmap_ms)),
+                ("索引", format!("{:.1} ms", stats.index_ms)),
+                ("Rope", format!("{:.1} ms", stats.rope_ms)),
+                ("总加载", format!("{:.1} ms", stats.total_ms)),
+            ] {
+                list = list.child(
+                    div()
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .child(div().text_color(rgb(t.text_muted)).child(k))
+                        .child(div().text_color(rgb(t.text_primary)).child(v)),
+                );
+            }
+        }
+
+        div()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(t.bg_sidebar))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(3.0))
+                    .p(px(3.0))
+                    .m(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_hover))
+                    .child(tab_button("大纲", 0, t, cx))
+                    .child(tab_button("压测", 1, t, cx)),
+            )
+            .child(list)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .m(px(10.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(t.bg_elevated))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(t.text_muted))
+                            .child("ARCHITECTURE"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_primary))
+                            .child("gpui_component::v_virtual_list"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_primary))
+                            .child("Entity<TextareaState>"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.accent_bar))
+                            .child("Rope · memchr · 4096B"),
+                    ),
+            )
+    }
+
+    // ------------------------------------------------------------------ 画布
+
+    fn canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
         let entity = cx.entity();
         let item_sizes = self.item_sizes.clone();
 
         div()
-            .size_full()
-            .bg(rgb(0x1e1e1e))
+            .flex_1()
+            .h_full()
+            .bg(rgb(t.bg_canvas))
             .child(v_virtual_list(
                 entity,
                 "velo-md-blocks",
@@ -123,42 +363,206 @@ impl Render for EditorView {
                       range: Range<usize>,
                       _window: &mut Window,
                       cx: &mut Context<Self>| {
+                    let t = this.theme();
                     range
                         .map(|ix| {
-                            if this.active_block == Some(ix) {
+                            let active = this.active_block == Some(ix);
+                            let (start, end) = this
+                                .doc
+                                .blocks
+                                .get(ix)
+                                .map(|b| (b.start, b.end))
+                                .unwrap_or((0, 0));
+
+                            let inner = if active {
+                                // 编辑态：Indigo 描边 + 左侧 3px 指示条 + 字节区间
                                 div()
-                                    .h(px(ACTIVE_ROW_HEIGHT))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
                                     .w_full()
-                                    .px(px(8.0))
+                                    .h_full()
+                                    .p(px(8.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(rgb(t.accent))
+                                    .bg(rgb(t.bg_active_block))
                                     .child(
-                                        Textarea::new(&this.input).h(px(ACTIVE_ROW_HEIGHT - 6.0)),
+                                        div()
+                                            .w(px(3.0))
+                                            .h_full()
+                                            .rounded(px(2.0))
+                                            .bg(rgb(t.accent_bar)),
                                     )
-                                    .on_key_down(
-                                        cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.accent_bar))
+                                                    .child(format!(
+                                                        "#{ix} · bytes {start}..{end}"
+                                                    )),
+                                            )
+                                            .child(
+                                                Textarea::new(&this.input)
+                                                    .h(px(ACTIVE_ROW_HEIGHT - 44.0)),
+                                            ),
+                                    )
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &KeyDownEvent, _window, cx| {
                                             if ev.keystroke.key == "escape" {
                                                 this.commit_active_block(cx);
                                             }
-                                        }),
-                                    )
-                                    .into_any_element()
+                                        },
+                                    ))
                             } else {
+                                // 预览态：无边框，Hover 仅浮现极淡底色
                                 div()
-                                    .h(px(ROW_HEIGHT))
+                                    .h_full()
                                     .w_full()
                                     .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(rgb(t.bg_hover)))
+                                    .cursor_pointer()
                                     .text_size(px(13.0))
-                                    .text_color(rgb(0xd6d6d6))
+                                    .text_color(rgb(t.text_primary))
                                     .child(this.doc.row_text(ix))
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, window, cx| {
                                             this.activate_block(ix, window, cx);
                                         },
                                     ))
-                                    .into_any_element()
-                            }
+                            };
+
+                            let row_height = if active {
+                                ACTIVE_ROW_HEIGHT
+                            } else {
+                                ROW_HEIGHT
+                            };
+
+                            div()
+                                .h(px(row_height))
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(div().w(px(COLUMN_WIDTH)).child(inner))
+                                .into_any_element()
                         })
                         .collect::<Vec<_>>()
                 },
             ))
     }
+
+    // ---------------------------------------------------------------- 状态栏
+
+    fn statusbar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let (mode, color) = match self.active_block {
+            Some(_) => ("EDIT", t.amber),
+            None => ("PREVIEW", t.emerald),
+        };
+        let range = self
+            .active_block
+            .and_then(|ix| self.doc.blocks.get(ix).copied())
+            .map(|b| format!("bytes {}..{}", b.start, b.end))
+            .unwrap_or_else(|| "—".to_string());
+
+        div()
+            .h(px(STATUSBAR_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .bg(rgb(t.bg_frame))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(color))
+                    .child(mode),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(t.text_muted))
+                    .child(range),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(t.text_muted))
+                    .child(format!(
+                        "Block #{} / {}",
+                        self.active_block.unwrap_or(0),
+                        self.doc.block_count()
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(t.accent_bar))
+                    .child("LRU —/1024"),
+            )
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let sidebar_open = self.sidebar_open;
+
+        let main = if sidebar_open {
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(self.sidebar(cx))
+                .child(self.canvas(cx))
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(self.canvas(cx))
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(t.bg_canvas))
+            .child(self.titlebar(cx))
+            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+            .child(main)
+            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+            .child(self.statusbar(cx))
+    }
+}
+
+/// 按字符数截断，避免把 CJK 或 Emoji 切坏。
+fn truncate(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars * 3);
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }

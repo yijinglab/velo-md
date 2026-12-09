@@ -2,3 +2,6 @@
 /50MB_stress.md
 *.md.bak
 .DS_Store
+
+# WorkBuddy 本地工作区数据（记忆、缓存等），不随仓库发布
+/.workbuddy-ai/
