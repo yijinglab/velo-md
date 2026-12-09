@@ -285,56 +285,42 @@ fn ms(since: Instant) -> f64 {
 }
 
 /// 用 `replacement` 替换第 `ix` 块，并把其后所有块搬移 `new_count - 1` 个槽位、
-/// 同时把偏移加上 `delta` —— **单趟**完成。
+/// 同时把偏移加上 `delta`。
 ///
-/// 不用 `Vec::splice`：它内部先把尾部左移、再把尾部右移插入新元素，等于把
-/// 22 万块（约 5.3MB）搬两遍，实测 926µs，直接顶穿 Day 2 的 1ms 门禁。
+/// 不用 `Vec::splice`（内部左移 + 右移各一次 memmove，实测 926µs），也不用
+/// 手写标量循环（24 字节步长无法向量化，22 万块要 1.2ms）。这里拆成两段都很快的
+/// 操作：`copy_within` 走 `memmove`，加 delta 走并行分片。
 fn rewrite_tail(blocks: &mut Vec<BlockRange>, ix: usize, replacement: &[BlockRange], delta: isize) {
+    const EMPTY: BlockRange = BlockRange {
+        start: 0,
+        end: 0,
+        hard_split: false,
+    };
+
     let old_len = blocks.len();
     let new_count = replacement.len();
     let tail_start = ix + 1;
 
     match new_count {
-        // 槽位不变：原地更新这一块，尾部交给并行平移。
+        // 槽位不变：原地更新这一块，尾部只做加 delta。
         1 => {
             blocks[ix] = replacement[0];
             shift_blocks(&mut blocks[tail_start..], delta);
         }
-        // 整块被清空：尾部左移一个槽位，单趟向前搬。
+        // 整块被清空：`remove` 是一次 memmove 左移，再对尾部加 delta。
         0 => {
-            // SAFETY: `BlockRange: Copy` 且无 Drop；向前搬时写入下标恒小于尚未
-            // 读取的下标，读写区间不重叠。
-            unsafe {
-                let base = blocks.as_mut_ptr();
-                for i in tail_start..old_len {
-                    let mut b = std::ptr::read(base.add(i));
-                    b.start = b.start.wrapping_add_signed(delta);
-                    b.end = b.end.wrapping_add_signed(delta);
-                    std::ptr::write(base.add(i - 1), b);
-                }
-                blocks.set_len(old_len - 1);
-            }
+            blocks.remove(ix);
+            shift_blocks(&mut blocks[ix..], delta);
         }
-        // 二次切分：尾部右移 (new_count - 1) 个槽位，从后往前单趟搬。
+        // 二次切分：memmove 右移腾出槽位，再对尾部加 delta。
         _ => {
             let extra = new_count - 1;
-            blocks.reserve(extra);
-            // SAFETY: 已 reserve(extra)，容量足够；从后往前搬，写入下标恒大于
-            // 尚未读取的下标，读写区间不重叠；搬移区间与新块区间不相交；
-            // `set_len` 放在所有槽位都写完之后，避免短暂出现未初始化元素。
-            unsafe {
-                let base = blocks.as_mut_ptr();
-                for i in (tail_start..old_len).rev() {
-                    let mut b = std::ptr::read(base.add(i));
-                    b.start = b.start.wrapping_add_signed(delta);
-                    b.end = b.end.wrapping_add_signed(delta);
-                    std::ptr::write(base.add(i + extra), b);
-                }
-                for (k, b) in replacement.iter().enumerate() {
-                    std::ptr::write(base.add(ix + k), *b);
-                }
-                blocks.set_len(old_len + extra);
+            blocks.resize(old_len + extra, EMPTY);
+            blocks.copy_within(tail_start..old_len, tail_start + extra);
+            for (k, b) in replacement.iter().enumerate() {
+                blocks[ix + k] = *b;
             }
+            shift_blocks(&mut blocks[ix + new_count..], delta);
         }
     }
 }
