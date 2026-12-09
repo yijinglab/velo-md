@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
+// `App::new` 与 `Task::detach_and_log_err` 都是 trait 方法，必须显式引入。
+use gpui_kit::{AppContext, TaskExt};
 
 use document::Document;
 use editor_view::EditorView;
