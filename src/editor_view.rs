@@ -69,7 +69,9 @@ impl EditorView {
             return;
         }
 
-        let executor = cx.background_executor();
+        // `background_executor()` 返回的是引用，必须 clone 成 owned 才能被
+        // `'static` 的后台任务捕获。
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let rendered = executor
                 .spawn(async move { typst_engine::render_formula(&latex, display, 1.0) })
