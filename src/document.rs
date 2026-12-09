@@ -63,6 +63,17 @@ pub struct Document {
     pub stats: LoadStats,
 }
 
+/// 一次块级写回的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockEdit {
+    /// 被编辑的块索引。
+    pub index: usize,
+    /// 写回后该区域被切成了几个块（0 表示整块被清空）。
+    pub new_blocks: usize,
+    /// 字节增量（新长度 - 旧长度），可为负。
+    pub delta: isize,
+}
+
 impl Document {
     /// 打开文件并建立索引。空文件单独回退到空 `Rope`（`mmap` 零长映射会失败）。
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -205,6 +216,79 @@ impl Document {
             Some(block) => self.rope.byte_slice(block.start..block.end).to_string(),
             None => String::new(),
         }
+    }
+
+    /// 取单块的**可编辑正文**：去掉尾部的空行分隔符，供输入框回填。
+    pub fn edit_text(&self, ix: usize) -> String {
+        let raw = self.block_text(ix);
+        raw.trim_end_matches(&['\n', '\r'][..]).to_string()
+    }
+
+    /// 用 `new_text` 替换第 `ix` 块的字节区间，并就地修正索引。
+    ///
+    /// 铁律 7：`Rope::remove` / `insert` 收的是**字符索引**，
+    /// 必须先用 `byte_to_char` 把块区间换算过去；直接传字节偏移会让中文越界 panic。
+    ///
+    /// 写回后该区域会被重新切块：空行分隔照旧，单块超过 [`MAX_BLOCK_BYTES`]
+    /// 自动二次切分；后续块的偏移量按 `delta` 线性平移。
+    pub fn replace_block(&mut self, ix: usize, new_text: &str) -> Option<BlockEdit> {
+        let old = *self.blocks.get(ix)?;
+        let old_len = old.len();
+        let new_len = new_text.len();
+
+        // 1) 字节区间 -> 字符索引
+        let char_start = self.rope.byte_to_char(old.start);
+        let char_end = self.rope.byte_to_char(old.end);
+
+        // 2) 局部替换（只动这一块，不重建整棵 Rope）
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
+        }
+        if new_len > 0 {
+            self.rope.insert(char_start, new_text);
+        }
+
+        // 3) 只重切被编辑的区域
+        let sub = index_blocks(new_text.as_bytes());
+        let new_count = sub.len();
+        match new_count {
+            0 => {
+                self.blocks.remove(ix);
+            }
+            1 => {
+                self.blocks[ix] = BlockRange {
+                    start: old.start,
+                    end: old.start + sub[0].len(),
+                    hard_split: sub[0].hard_split,
+                };
+            }
+            _ => {
+                let replacement: Vec<BlockRange> = sub
+                    .iter()
+                    .map(|b| BlockRange {
+                        start: old.start + b.start,
+                        end: old.start + b.end,
+                        hard_split: b.hard_split,
+                    })
+                    .collect();
+                self.blocks.splice(ix..ix + 1, replacement);
+            }
+        }
+
+        // 4) 线性平移后续块（连续内存，编译器可向量化）
+        let delta = new_len as isize - old_len as isize;
+        if delta != 0 {
+            for b in &mut self.blocks[ix + new_count..] {
+                b.start = (b.start as isize + delta) as usize;
+                b.end = (b.end as isize + delta) as usize;
+            }
+        }
+
+        Some(BlockEdit {
+            index: ix,
+            new_blocks: new_count,
+            delta,
+        })
     }
 }
 
@@ -545,5 +629,128 @@ mod tests {
         assert_eq!(doc.block_text(0), "第一段\n\n");
         assert_eq!(doc.block_text(1), "第二段 with ascii\n\n");
         assert_eq!(doc.row_text(0), "第一段");
+        assert_eq!(doc.edit_text(0), "第一段");
+    }
+
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    }
+
+    /// 随机插入 / 删除中英文与 Emoji；每 50 轮追加一段超长中文，触发 4096B 二次切分。
+    fn mutate_block(rng: &mut SplitMix, base: &str, round: usize) -> String {
+        let mut s = base.to_string();
+
+        // 先把基础内容收在一个合理区间，避免 1000 轮后无限膨胀。
+        if s.len() > 3_000 {
+            let mut cut = (1_000 + (rng.next() as usize) % 2_000).min(s.len());
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            s.truncate(cut);
+        }
+
+        // 4500 字节中文，必定超过 4096B 硬上限。
+        if round % 50 == 0 {
+            s.push_str(&"长".repeat(1_500));
+        }
+
+        for _ in 0..((rng.next() % 3) + 1) {
+            let ch = match rng.next() % 5 {
+                0 => '中',
+                1 => '文',
+                2 => 'a',
+                3 => 'Z',
+                _ => '🚀',
+            };
+            let chars = s.chars().count();
+            match rng.next() % 3 {
+                0 if chars > 0 => {
+                    let at = (rng.next() as usize) % chars;
+                    let byte = s.char_indices().nth(at).map(|(i, _)| i).unwrap();
+                    s.remove(byte);
+                }
+                1 => {
+                    let at = (rng.next() as usize) % (chars + 1);
+                    let byte = s.char_indices().nth(at).map(|(i, _)| i).unwrap_or(s.len());
+                    s.insert(byte, ch);
+                }
+                _ => s.push(ch),
+            }
+        }
+
+        s
+    }
+
+    /// Day 2 铁证：第 300,000 块执行 1,000 次随机中英文/Emoji 改写后，
+    /// 块拼接必须与全量 Rope 字节 100% 一致，且单次写回 < 1ms。
+    #[test]
+    fn write_back_at_block_300k_is_consistent_and_fast() {
+        // 52 万块：让第 30 万块之后仍有 ~22 万块需要线性平移，
+        // 与真实 50MB 文档（506,281 块）同量级。
+        let mut src = String::with_capacity(24 << 20);
+        for i in 0..520_000usize {
+            src.push_str("第 ");
+            src.push_str(&i.to_string());
+            src.push_str(" 段 中文正文 mixed content 🚀\n\n");
+        }
+        let mut doc = Document::from_bytes(src.as_bytes());
+        assert!(doc.block_count() > 300_000, "块数不足: {}", doc.block_count());
+
+        let ix = 300_000usize;
+        let mut rng = SplitMix(0x5EED_1234_ABCD_0001);
+        let mut worst_ms = 0.0f64;
+
+        for round in 0..1_000usize {
+            let base = doc.block_text(ix);
+            let mutated = mutate_block(&mut rng, &base, round);
+
+            let t = Instant::now();
+            let edit = doc.replace_block(ix, &mutated).expect("第 30 万块必须存在");
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            worst_ms = worst_ms.max(ms);
+
+            assert!(
+                ms < 1.0,
+                "第 {round} 轮写回耗时 {ms:.3}ms 超过 1ms（delta={}，块数={}）",
+                edit.delta,
+                doc.block_count()
+            );
+        }
+        println!("[test] 第 30 万块 1000 次写回，最慢 {worst_ms:.3} ms");
+
+        // 一致性：块必须连续覆盖全文，拼接结果与 Rope 字节完全相同。
+        let whole = doc.rope.to_string();
+        let bytes = whole.as_bytes();
+        assert_eq!(doc.blocks.first().unwrap().start, 0, "首块必须从 0 开始");
+        assert_eq!(
+            doc.blocks.last().unwrap().end,
+            bytes.len(),
+            "末块必须覆盖到末尾"
+        );
+
+        let mut rebuilt = Vec::with_capacity(bytes.len());
+        for w in doc.blocks.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "块之间不得有空洞或重叠");
+        }
+        for b in &doc.blocks {
+            assert!(!b.is_empty(), "不得出现空块");
+            assert!(b.len() <= MAX_BLOCK_BYTES, "块 {} 超过 4096B", b.len());
+            assert!(
+                std::str::from_utf8(&bytes[b.start..b.end]).is_ok(),
+                "块边界 {}..{} 不在字符边界",
+                b.start,
+                b.end
+            );
+            rebuilt.extend_from_slice(&bytes[b.start..b.end]);
+        }
+        assert_eq!(rebuilt, bytes, "块拼接必须与全量 Rope 字节 100% 一致");
     }
 }

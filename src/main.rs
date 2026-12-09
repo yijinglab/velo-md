@@ -10,7 +10,6 @@ mod editor_view;
 mod stress_gen;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -178,10 +177,8 @@ fn pass_str(ok: bool) -> &'static str {
 
 fn gui(path: Option<PathBuf>) -> Result<()> {
     let doc = match path {
-        Some(p) => Arc::new(
-            Document::open(&p).with_context(|| format!("打开 {} 失败", p.display()))?,
-        ),
-        None => Arc::new(Document::from_bytes(demo_document().as_bytes())),
+        Some(p) => Document::open(&p).with_context(|| format!("打开 {} 失败", p.display()))?,
+        None => Document::from_bytes(demo_document().as_bytes()),
     };
     let stats = doc.stats;
     println!(
@@ -199,7 +196,7 @@ fn gui(path: Option<PathBuf>) -> Result<()> {
             gpui_kit::open_window(
                 gpui_kit::WindowOptions::default(),
                 cx,
-                move |_window, cx| cx.new(move |_| EditorView::new(doc)),
+                move |window, cx| cx.new(|cx| EditorView::new(doc, window, cx)),
             )
             .detach_and_log_err(cx);
         });
