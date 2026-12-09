@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::*;
 
 use crate::document::Document;
+use crate::markdown::{self, Segment, SpanStyle};
 use crate::theme::Theme;
 
 const TITLEBAR_HEIGHT: f32 = 38.0;
@@ -434,26 +435,28 @@ impl EditorView {
                                     ))
                                     .into_any_element()
                             } else {
-                                // 预览态：无边框，Hover 仅浮现极淡底色
-                                div()
+                                // 预览态：只解析视口内可见块，Markdown 控制符全部隐藏
+                                let segments = markdown::parse_block(&this.doc.block_text(ix));
+                                let mut row = div()
                                     .h_full()
                                     .w_full()
                                     .px(px(10.0))
                                     .flex()
                                     .items_center()
+                                    .overflow_hidden()
                                     .rounded(px(6.0))
                                     .hover(|s| s.bg(rgb(t.bg_hover)))
                                     .cursor_pointer()
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(t.text_primary))
-                                    .child(this.doc.row_text(ix))
                                     .id(("row", ix))
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, window, cx| {
                                             this.activate_block(ix, window, cx);
                                         },
-                                    ))
-                                    .into_any_element()
+                                    ));
+                                for seg in &segments {
+                                    row = row.child(render_segment(seg, t));
+                                }
+                                row.into_any_element()
                             };
 
                             let row_height = if active {
@@ -566,6 +569,54 @@ impl Render for EditorView {
             .child(main)
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             .child(self.statusbar(cx))
+    }
+}
+
+/// 把一个解析片段渲染成 gpui 元素。
+fn render_segment(seg: &Segment, t: Theme) -> AnyElement {
+    match seg {
+        Segment::Styled { text, style } => {
+            let (size, weight, color, chip) = match style {
+                SpanStyle::Heading(n) => (
+                    13.0 + f32::from(6u8.saturating_sub(*n)) * 1.2,
+                    FontWeight::BOLD,
+                    t.text_primary,
+                    false,
+                ),
+                SpanStyle::Bold => (13.0, FontWeight::BOLD, t.text_primary, false),
+                SpanStyle::Italic => (13.0, FontWeight::NORMAL, t.text_secondary, false),
+                SpanStyle::BoldItalic => (13.0, FontWeight::BOLD, t.text_secondary, false),
+                SpanStyle::Code => (12.0, FontWeight::NORMAL, t.accent_bar, true),
+                SpanStyle::CodeBlock => (12.0, FontWeight::NORMAL, t.text_secondary, true),
+                SpanStyle::Text => (13.0, FontWeight::NORMAL, t.text_primary, false),
+            };
+
+            let mut el = div()
+                .text_size(px(size))
+                .font_weight(weight)
+                .text_color(rgb(color));
+            if matches!(style, SpanStyle::Italic | SpanStyle::BoldItalic) {
+                el = el.italic();
+            }
+            if chip {
+                el = el.bg(rgb(t.bg_code_inline)).rounded(px(3.0)).px(px(3.0));
+            }
+            el.child(text.clone()).into_any_element()
+        }
+        Segment::Math {
+            latex, display, ..
+        } => div()
+            .px(px(5.0))
+            .rounded(px(4.0))
+            .bg(rgb(t.bg_math_card))
+            .text_size(px(12.0))
+            .text_color(rgb(t.accent_bar))
+            .child(if *display {
+                format!("∑ {latex}")
+            } else {
+                format!("${latex}$")
+            })
+            .into_any_element(),
     }
 }
 

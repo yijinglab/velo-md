@@ -7,6 +7,7 @@
 
 mod document;
 mod editor_view;
+mod markdown;
 mod stress_gen;
 mod theme;
 
