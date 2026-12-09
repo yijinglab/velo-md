@@ -19,6 +19,14 @@ use crate::markdown::{self, Segment, SpanStyle};
 use crate::theme::Theme;
 use crate::typst_engine::{self, RenderedFormula};
 
+/// 欢迎页三个入口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WelcomeAction {
+    Open,
+    New,
+    Stress,
+}
+
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const STATUSBAR_HEIGHT: f32 = 26.0;
 const SIDEBAR_WIDTH: f32 = 248.0;
@@ -42,12 +50,19 @@ pub struct EditorView {
     epoch: u64,
     /// 上一次渲染的可见块范围。
     last_visible: (usize, usize),
+    /// 是否停在欢迎页。
+    welcome: bool,
+    /// 根节点焦点句柄，用于承接全局快捷键。
+    focus_handle: FocusHandle,
 }
 
 impl EditorView {
-    pub fn new(doc: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(doc: Option<Document>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let welcome = doc.is_none();
+        let doc = doc.unwrap_or_else(|| Document::from_bytes(b"\n\n"));
         let input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑当前块，按 Esc 写回"));
+        let focus_handle = cx.focus_handle();
 
         let mut view = Self {
             doc,
@@ -61,9 +76,132 @@ impl EditorView {
             pending: HashSet::new(),
             epoch: 0,
             last_visible: (usize::MAX, usize::MAX),
+            welcome,
+            focus_handle,
         };
         view.rebuild_sizes();
         view
+    }
+
+    // ------------------------------------------------------------ 文件操作
+
+    /// 打开文件选择器并加载。
+    fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md", "markdown", "txt"])
+            .pick_file();
+        let Some(path) = picked else {
+            return;
+        };
+        match Document::open(&path) {
+            Ok(doc) => self.replace_document(doc, window, cx),
+            Err(err) => eprintln!("[velo-md] 打开失败: {err}"),
+        }
+    }
+
+    /// 用新文档替换当前文档，并重置所有派生状态。
+    fn replace_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+        self.doc = doc;
+        self.active_block = None;
+        self.welcome = false;
+        self.formulas.clear();
+        self.pending.clear();
+        self.epoch = 0;
+        self.last_visible = (usize::MAX, usize::MAX);
+        self.rebuild_sizes();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// 新建空白文稿。
+    fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_document(Document::from_bytes(b"\n\n"), window, cx);
+    }
+
+    /// 生成并加载 50MB 压测文档（内置体验）。
+    fn load_stress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::env::temp_dir().join("velo-md-50mb-stress.md");
+        if let Err(err) = crate::stress_gen::generate(&path) {
+            eprintln!("[velo-md] 生成压测文档失败: {err}");
+            return;
+        }
+        match Document::open(&path) {
+            Ok(doc) => self.replace_document(doc, window, cx),
+            Err(err) => eprintln!("[velo-md] 打开压测文档失败: {err}"),
+        }
+    }
+
+    /// 保存：有路径直接原子写回，没有路径走另存为。
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.path().is_none() {
+            self.save_as(window, cx);
+            return;
+        }
+        if let Err(err) = self.doc.save() {
+            eprintln!("[velo-md] 保存失败: {err}");
+        }
+        cx.notify();
+    }
+
+    /// 另存为。
+    fn save_as(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md", "markdown"])
+            .set_file_name("untitled.md")
+            .save_file();
+        let Some(path) = picked else {
+            return;
+        };
+        if let Err(err) = self.doc.save_as(&path) {
+            eprintln!("[velo-md] 另存为失败: {err}");
+        }
+        cx.notify();
+    }
+
+    /// 全局快捷键。
+    fn handle_shortcut(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &ev.keystroke.modifiers;
+        // macOS 用 Cmd（platform），Windows/Linux 用 Ctrl。
+        let cmd = m.control || m.platform;
+        if !cmd {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+
+        match (key, m.shift) {
+            ("s", false) => self.save(window, cx),
+            ("s", true) => self.save_as(window, cx),
+            ("o", _) => self.open_dialog(window, cx),
+            ("n", _) => self.new_document(window, cx),
+            ("z", false) => {
+                if self.doc.undo() {
+                    self.active_block = None;
+                    self.rebuild_sizes();
+                    cx.notify();
+                }
+            }
+            ("z", true) | ("y", false) => {
+                if self.doc.redo() {
+                    self.active_block = None;
+                    self.rebuild_sizes();
+                    cx.notify();
+                }
+            }
+            ("l", true) => {
+                self.dark = !self.dark;
+                cx.notify();
+            }
+            ("\\", _) => {
+                self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     /// 把一条公式丢到后台线程渲染，完成后回主线程更新。
@@ -180,11 +318,158 @@ impl EditorView {
         cx.notify();
     }
 
+    // ---------------------------------------------------------------- 欢迎页
+
+    fn welcome_button(
+        &self,
+        label: &'static str,
+        primary: bool,
+        action: WelcomeAction,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let key = match action {
+            WelcomeAction::Open => 0usize,
+            WelcomeAction::New => 1,
+            WelcomeAction::Stress => 2,
+        };
+        let (bg, fg) = if primary {
+            (t.accent, 0xFFFF_FFFF)
+        } else {
+            (t.bg_elevated, t.text_primary)
+        };
+
+        div()
+            .id(("welcome-btn", key))
+            .h(px(34.0))
+            .px(px(16.0))
+            .flex()
+            .items_center()
+            .rounded(px(7.0))
+            .bg(rgb(bg))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(fg))
+            .cursor_pointer()
+            .hover(move |s| {
+                if primary {
+                    s.bg(rgb(t.accent_bar))
+                } else {
+                    s.bg(rgb(t.bg_hover))
+                }
+            })
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| match action {
+                WelcomeAction::Open => this.open_dialog(window, cx),
+                WelcomeAction::New => this.new_document(window, cx),
+                WelcomeAction::Stress => this.load_stress(window, cx),
+            }))
+            .child(label)
+    }
+
+    fn welcome_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .bg(rgb(t.bg_canvas))
+            .child(
+                div()
+                    .text_size(px(30.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(t.text_primary))
+                    .child("velo-md"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(t.text_secondary))
+                    .child("Rust · GPUI · Rope · Typst"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(t.text_muted))
+                    .child("50MB / 50 万块 · 点击任意段落秒切源码 · 公式毫秒级渲染"),
+            )
+            .child(
+                div()
+                    .mt(px(22.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(self.welcome_button(
+                        "打开 Markdown 文件",
+                        true,
+                        WelcomeAction::Open,
+                        t,
+                        cx,
+                    ))
+                    .child(self.welcome_button(
+                        "新建空白文稿",
+                        false,
+                        WelcomeAction::New,
+                        t,
+                        cx,
+                    ))
+                    .child(self.welcome_button(
+                        "生成并加载 50MB 压测",
+                        false,
+                        WelcomeAction::Stress,
+                        t,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .mt(px(18.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(t.text_muted))
+                    .child("Ctrl/Cmd+O 打开 · Ctrl/Cmd+N 新建 · Ctrl/Cmd+S 保存"),
+            )
+    }
+
     // ---------------------------------------------------------------- 标题栏
+
+    fn bar_button(
+        &self,
+        label: &'static str,
+        which: usize,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(("bar-btn", which))
+            .h(px(22.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .rounded(px(5.0))
+            .text_size(px(11.0))
+            .text_color(rgb(t.text_secondary))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.bg_hover)))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| match which {
+                0 => this.open_dialog(window, cx),
+                1 => this.save(window, cx),
+                _ => this.new_document(window, cx),
+            }))
+            .child(label)
+    }
 
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let stats = self.doc.stats;
+        let file_label = self
+            .doc
+            .path()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "未命名文稿".to_string());
 
         div()
             .h(px(TITLEBAR_HEIGHT))
@@ -216,8 +501,20 @@ impl EditorView {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(t.text_muted))
-                    .child(format!("{} 块 · 50MB 压力文档", self.doc.block_count())),
+                    .child(file_label),
             )
+            .child(if self.doc.is_dirty() {
+                div()
+                    .text_size(px(9.0))
+                    .text_color(rgb(t.amber))
+                    .child("●")
+            } else {
+                div()
+            })
+            .child(div().w(px(8.0)))
+            .child(self.bar_button("打开", 0, t, cx))
+            .child(self.bar_button("保存", 1, t, cx))
+            .child(self.bar_button("新建", 2, t, cx))
             .child(div().flex_1())
             // 实时性能探针 HUD
             .child(
@@ -624,8 +921,14 @@ impl EditorView {
             .child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(rgb(t.accent_bar))
-                    .child("LRU —/1024"),
+                    .text_color(rgb(t.text_muted))
+                    .child(format!("撤销 {} 步", self.doc.history.depth())),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(if self.doc.is_dirty() { t.amber } else { t.emerald }))
+                    .child(if self.doc.is_dirty() { "未保存" } else { "已保存" }),
             )
     }
 }
@@ -634,6 +937,21 @@ impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let sidebar_open = self.sidebar_open;
+
+        // 根节点持有焦点，全局快捷键（保存/打开/撤销/主题）才能收到事件。
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(t.bg_canvas))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_shortcut(ev, window, cx);
+            }));
+
+        if self.welcome {
+            return root.child(self.welcome_view(cx));
+        }
 
         let main = if sidebar_open {
             div()
@@ -652,12 +970,7 @@ impl Render for EditorView {
                 .child(self.canvas(cx))
         };
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(t.bg_canvas))
-            .child(self.titlebar(cx))
+        root.child(self.titlebar(cx))
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             .child(main)
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))

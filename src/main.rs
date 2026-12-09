@@ -183,18 +183,21 @@ fn pass_str(ok: bool) -> &'static str {
 }
 
 fn gui(path: Option<PathBuf>) -> Result<()> {
+    // 没有文件参数时不塞演示文档，直接进欢迎页。
     let doc = match path {
-        Some(p) => Document::open(&p).with_context(|| format!("打开 {} 失败", p.display()))?,
-        None => Document::from_bytes(demo_document().as_bytes()),
+        Some(p) => Some(Document::open(&p).with_context(|| format!("打开 {} 失败", p.display()))?),
+        None => None,
     };
-    let stats = doc.stats;
-    println!(
-        "[gui] {} 块 | {:.2} MiB | 索引 {:.1} ms | Rope {:.1} ms",
-        with_commas(doc.block_count() as u64),
-        stats.file_bytes as f64 / (1024.0 * 1024.0),
-        stats.index_ms,
-        stats.rope_ms,
-    );
+    if let Some(doc) = &doc {
+        let stats = doc.stats;
+        println!(
+            "[gui] {} 块 | {:.2} MiB | 索引 {:.1} ms | Rope {:.1} ms",
+            with_commas(doc.block_count() as u64),
+            stats.file_bytes as f64 / (1024.0 * 1024.0),
+            stats.index_ms,
+            stats.rope_ms,
+        );
+    }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -212,6 +215,7 @@ fn gui(path: Option<PathBuf>) -> Result<()> {
 }
 
 /// 无文件参数时的内置演示文档（2 万段 → 4 万块），用于肉眼验证虚拟滚动。
+#[allow(dead_code)]
 fn demo_document() -> String {
     let mut s = String::with_capacity(4 << 20);
     for i in 0..20_000 {

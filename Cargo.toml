@@ -28,6 +28,9 @@ parking_lot = "0.12"
 ahash = "0.8"
 anyhow = "1.0"
 
+# 原生文件选择器（打开 / 另存为）
+rfd = "0.15"
+
 # 提升云端编译速度与运行帧率：依赖包开启高优优化，主包在 CI check 时免去重度 LTO
 [profile.dev.package."*"]
 opt-level = 3
