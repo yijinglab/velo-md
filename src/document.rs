@@ -31,13 +31,15 @@ pub struct LoadStats {
     pub total_ms: f64,
 }
 
-/// 一个块在**字节**坐标系中的区间。`start`/`end` 均为 UTF-8 字符边界。
+/// 块区间。**16 字节**——写回时唯一需要整体平移的数据。
+///
+/// 早先把 `hard_split: bool` 放在这里，结构体被填充到 24 字节，22 万块平移要搬
+/// 5.3MB，标量循环打不满内存带宽（实测 1.2~2.4ms）。把诊断用的硬切标记拆到
+/// `Document::hard_splits` 后，热路径变成连续 16 字节步长，编译器可向量化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRange {
     pub start: usize,
     pub end: usize,
-    /// 是否由 4096B 硬上限（或超长行）强制切出，而非自然空行分隔。
-    pub hard_split: bool,
 }
 
 impl BlockRange {
@@ -52,6 +54,35 @@ impl BlockRange {
     }
 }
 
+/// 索引构建产物：块区间 + 是否硬切。只用于建索引与单测，不进热路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockInfo {
+    pub start: usize,
+    pub end: usize,
+    /// 是否由 4096B 硬上限（或超长行）强制切出，而非自然空行分隔。
+    pub hard_split: bool,
+}
+
+impl BlockInfo {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.end == self.start
+    }
+
+    #[inline]
+    pub fn range(&self) -> BlockRange {
+        BlockRange {
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
 /// 文档：`Rope` 持有正文，`blocks` 持有块索引。
 ///
 /// 注意：`mmap` 只在加载期用于扫描与构建 `Rope`，构建完成后立即释放映射，
@@ -60,6 +91,8 @@ impl BlockRange {
 pub struct Document {
     pub rope: Rope,
     pub blocks: Vec<BlockRange>,
+    /// 与 `blocks` 等长的硬切标记（诊断用，不参与平移热路径）。
+    pub hard_splits: Vec<bool>,
     pub stats: LoadStats,
 }
 
@@ -87,6 +120,7 @@ impl Document {
             return Ok(Self {
                 rope: Rope::new(),
                 blocks: Vec::new(),
+                hard_splits: Vec::new(),
                 stats: LoadStats {
                     file_bytes: 0,
                     ..LoadStats::default()
@@ -99,19 +133,19 @@ impl Document {
         let mmap = unsafe { Mmap::map(&file)? };
         let mmap_ms = ms(t_mmap);
 
-        let (blocks, rope, index_ms, rope_ms) = {
+        let (blocks, hard_splits, rope, index_ms, rope_ms) = {
             let bytes: &[u8] = &mmap;
 
             // 校验与分块互不依赖，放两条线程并行，省掉一次串行等待。
             let t_index = Instant::now();
-            let (valid, blocks) = std::thread::scope(|scope| {
+            let (valid, info) = std::thread::scope(|scope| {
                 let indexer = scope.spawn(|| index_blocks(bytes));
                 let valid = validate_utf8_parallel(bytes);
-                let blocks = indexer.join().expect("index thread panicked");
-                (valid, blocks)
+                let info = indexer.join().expect("index thread panicked");
+                (valid, info)
             });
-            let blocks = if valid {
-                blocks
+            let info = if valid {
+                info
             } else {
                 // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上重建索引，避免偏移错位。
                 index_blocks(String::from_utf8_lossy(bytes).as_bytes())
@@ -128,13 +162,16 @@ impl Document {
             };
             let rope_ms = ms(t_rope);
 
-            (blocks, rope, index_ms, rope_ms)
+            let blocks: Vec<BlockRange> = info.iter().map(BlockInfo::range).collect();
+            let hard_splits: Vec<bool> = info.iter().map(|b| b.hard_split).collect();
+            (blocks, hard_splits, rope, index_ms, rope_ms)
         };
         drop(mmap);
 
         Ok(Self {
             rope,
             blocks,
+            hard_splits,
             stats: LoadStats {
                 file_bytes: len,
                 mmap_ms,
@@ -150,11 +187,13 @@ impl Document {
         let t0 = Instant::now();
         let t_index = Instant::now();
         let valid = validate_utf8_parallel(bytes);
-        let blocks = if valid {
+        let info = if valid {
             index_blocks(bytes)
         } else {
             index_blocks(String::from_utf8_lossy(bytes).as_bytes())
         };
+        let blocks: Vec<BlockRange> = info.iter().map(BlockInfo::range).collect();
+        let hard_splits: Vec<bool> = info.iter().map(|b| b.hard_split).collect();
         let index_ms = ms(t_index);
         let t_rope = Instant::now();
         let rope = if valid {
@@ -167,6 +206,7 @@ impl Document {
         Self {
             rope,
             blocks,
+            hard_splits,
             stats: LoadStats {
                 file_bytes: bytes.len() as u64,
                 mmap_ms: 0.0,
@@ -262,11 +302,18 @@ impl Document {
             .map(|b| BlockRange {
                 start: old.start + b.start,
                 end: old.start + b.end,
-                hard_split: b.hard_split,
             })
             .collect();
+        let replacement_hard: Vec<bool> = sub.iter().map(|b| b.hard_split).collect();
         let delta = new_len as isize - old_len as isize;
-        rewrite_tail(&mut self.blocks, ix, &replacement, delta);
+        rewrite_tail(
+            &mut self.blocks,
+            &mut self.hard_splits,
+            ix,
+            &replacement,
+            &replacement_hard,
+            delta,
+        );
         let splice_us = t_splice.elapsed().as_micros() as u32;
 
         Some(BlockEdit {
@@ -288,14 +335,17 @@ fn ms(since: Instant) -> f64 {
 /// 同时把偏移加上 `delta`。
 ///
 /// 不用 `Vec::splice`（内部左移 + 右移各一次 memmove，实测 926µs），也不用
-/// 手写标量循环（24 字节步长无法向量化，22 万块要 1.2ms）。这里拆成两段都很快的
-/// 操作：`copy_within` 走 `memmove`，加 delta 走并行分片。
-fn rewrite_tail(blocks: &mut Vec<BlockRange>, ix: usize, replacement: &[BlockRange], delta: isize) {
-    const EMPTY: BlockRange = BlockRange {
-        start: 0,
-        end: 0,
-        hard_split: false,
-    };
+/// 线程分片（macOS Runner 上 `pthread_create` 会把耗时抖动到 2.4ms）。
+/// 热路径元素已压到 16 字节，`copy_within` + 线性加 delta 都能跑满内存带宽。
+fn rewrite_tail(
+    blocks: &mut Vec<BlockRange>,
+    hard: &mut Vec<bool>,
+    ix: usize,
+    replacement: &[BlockRange],
+    replacement_hard: &[bool],
+    delta: isize,
+) {
+    const EMPTY: BlockRange = BlockRange { start: 0, end: 0 };
 
     let old_len = blocks.len();
     let new_count = replacement.len();
@@ -305,20 +355,25 @@ fn rewrite_tail(blocks: &mut Vec<BlockRange>, ix: usize, replacement: &[BlockRan
         // 槽位不变：原地更新这一块，尾部只做加 delta。
         1 => {
             blocks[ix] = replacement[0];
+            hard[ix] = replacement_hard[0];
             shift_blocks(&mut blocks[tail_start..], delta);
         }
         // 整块被清空：`remove` 是一次 memmove 左移，再对尾部加 delta。
         0 => {
             blocks.remove(ix);
+            hard.remove(ix);
             shift_blocks(&mut blocks[ix..], delta);
         }
         // 二次切分：memmove 右移腾出槽位，再对尾部加 delta。
         _ => {
             let extra = new_count - 1;
             blocks.resize(old_len + extra, EMPTY);
+            hard.resize(old_len + extra, false);
             blocks.copy_within(tail_start..old_len, tail_start + extra);
+            hard.copy_within(tail_start..old_len, tail_start + extra);
             for (k, b) in replacement.iter().enumerate() {
                 blocks[ix + k] = *b;
+                hard[ix + k] = replacement_hard[k];
             }
             shift_blocks(&mut blocks[ix + new_count..], delta);
         }
@@ -327,48 +382,15 @@ fn rewrite_tail(blocks: &mut Vec<BlockRange>, ix: usize, replacement: &[BlockRan
 
 /// 把 `blocks` 里所有偏移整体平移 `delta`。
 ///
-/// `BlockRange` 是 24 字节结构体（`usize` + `usize` + `bool` + 填充），
-/// 22 万块约 5.3MB；单线程标量循环在 CI Runner 上只有 ~5GB/s，实测要 2ms，
-/// 直接违反 Day 2 的「单次写回 < 1ms」门禁。超过阈值时按块边界切分并行平移，
-/// 4 核可压到 0.5ms 量级。
+/// 16 字节步长的连续内存，编译器可向量化，22 万块（3.5MB）在 CI Runner 上约 0.3ms。
 fn shift_blocks(blocks: &mut [BlockRange], delta: isize) {
-    if delta == 0 || blocks.is_empty() {
+    if delta == 0 {
         return;
     }
-
-    const PARALLEL_THRESHOLD: usize = 32_768;
-
-    if blocks.len() < PARALLEL_THRESHOLD {
-        for b in blocks.iter_mut() {
-            b.start = b.start.wrapping_add_signed(delta);
-            b.end = b.end.wrapping_add_signed(delta);
-        }
-        return;
+    for b in blocks.iter_mut() {
+        b.start = b.start.wrapping_add_signed(delta);
+        b.end = b.end.wrapping_add_signed(delta);
     }
-
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 4);
-    if threads == 1 {
-        for b in blocks.iter_mut() {
-            b.start = b.start.wrapping_add_signed(delta);
-            b.end = b.end.wrapping_add_signed(delta);
-        }
-        return;
-    }
-
-    let chunk = blocks.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        for part in blocks.chunks_mut(chunk) {
-            scope.spawn(move || {
-                for b in part.iter_mut() {
-                    b.start = b.start.wrapping_add_signed(delta);
-                    b.end = b.end.wrapping_add_signed(delta);
-                }
-            });
-        }
-    });
 }
 
 /// 并行校验 UTF-8 合法性。
@@ -420,9 +442,9 @@ fn validate_utf8_parallel(bytes: &[u8]) -> bool {
 /// `memchr_iter` 并扫描 4096 字节窗口，50 万次迭代的固定开销让索引阶段
 /// 单独吃掉 ~48ms（占总加载耗时 40%）。改为单趟扫描后同一份 52MB 文档
 /// 的索引耗时降到 10ms 量级。
-pub fn index_blocks(bytes: &[u8]) -> Vec<BlockRange> {
+pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
     let len = bytes.len();
-    let mut blocks: Vec<BlockRange> = Vec::with_capacity(len / 96 + 1);
+    let mut blocks: Vec<BlockInfo> = Vec::with_capacity(len / 96 + 1);
     if len == 0 {
         return blocks;
     }
@@ -447,7 +469,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockRange> {
         // 段落之前若存在超长间隙（无空行的长行 / 超长 Base64），先按上限硬切。
         while end - pos > MAX_BLOCK_BYTES {
             let cut = hard_split_point(bytes, pos);
-            blocks.push(BlockRange {
+            blocks.push(BlockInfo {
                 start: pos,
                 end: cut,
                 hard_split: true,
@@ -455,7 +477,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockRange> {
             pos = cut;
         }
 
-        blocks.push(BlockRange {
+        blocks.push(BlockInfo {
             start: pos,
             end,
             hard_split: false,
@@ -466,7 +488,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockRange> {
     // 尾部：没有段落分隔的剩余部分，同样按上限硬切。
     while len - pos > MAX_BLOCK_BYTES {
         let cut = hard_split_point(bytes, pos);
-        blocks.push(BlockRange {
+        blocks.push(BlockInfo {
             start: pos,
             end: cut,
             hard_split: true,
@@ -474,7 +496,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockRange> {
         pos = cut;
     }
     if pos < len {
-        blocks.push(BlockRange {
+        blocks.push(BlockInfo {
             start: pos,
             end: len,
             hard_split: false,
@@ -523,7 +545,7 @@ mod tests {
         (0..len).map(|i| ALPHABET[i % ALPHABET.len()]).collect()
     }
 
-    fn assert_contiguous(bytes: &[u8], blocks: &[BlockRange]) {
+    fn assert_contiguous(bytes: &[u8], blocks: &[BlockInfo]) {
         assert!(!blocks.is_empty(), "索引不得为空");
         assert_eq!(blocks[0].start, 0, "首块必须从 0 开始");
         assert_eq!(

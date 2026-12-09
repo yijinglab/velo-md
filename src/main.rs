@@ -97,7 +97,7 @@ fn headless_bench(path: &str) -> Result<()> {
     let first_screen_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let total_ms = load_ms + first_screen_ms;
 
-    let hard_splits = doc.blocks.iter().filter(|b| b.hard_split).count();
+    let hard_splits = doc.hard_splits.iter().filter(|h| **h).count();
     let mib = stats.file_bytes as f64 / (1024.0 * 1024.0);
 
     println!("[bench] file            = {path}");

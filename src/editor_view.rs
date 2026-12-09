@@ -278,7 +278,7 @@ impl EditorView {
             }
         } else {
             let stats = self.doc.stats;
-            let hard = self.doc.blocks.iter().filter(|b| b.hard_split).count();
+            let hard = self.doc.hard_splits.iter().filter(|h| **h).count();
             for (k, v) in [
                 ("文件大小", format!("{:.2} MiB", stats.file_bytes as f64 / 1048576.0)),
                 ("块数", format!("{}", self.doc.block_count())),
