@@ -545,7 +545,7 @@ impl EditorView {
                                                 t,
                                             )
                                         }
-                                        Segment::Styled { .. } => render_segment(seg, t),
+                                        _ => render_segment(seg, t),
                                     };
                                     row = row.child(element);
                                 }
