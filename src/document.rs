@@ -88,13 +88,18 @@ impl Document {
         let (blocks, rope, index_ms, rope_ms) = {
             let bytes: &[u8] = &mmap;
 
-            // 校验只做一遍，且按字符边界分片并行；合法时直接复用同一段字节建索引与 Rope。
+            // 校验与分块互不依赖，放两条线程并行，省掉一次串行等待。
             let t_index = Instant::now();
-            let valid = validate_utf8_parallel(bytes);
+            let (valid, blocks) = std::thread::scope(|scope| {
+                let indexer = scope.spawn(|| index_blocks(bytes));
+                let valid = validate_utf8_parallel(bytes);
+                let blocks = indexer.join().expect("index thread panicked");
+                (valid, blocks)
+            });
             let blocks = if valid {
-                index_blocks(bytes)
+                blocks
             } else {
-                // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上建索引，避免偏移错位。
+                // 非法 UTF-8 才走 lossy 路径，并在**转换后的字节**上重建索引，避免偏移错位。
                 index_blocks(String::from_utf8_lossy(bytes).as_bytes())
             };
             let index_ms = ms(t_index);
