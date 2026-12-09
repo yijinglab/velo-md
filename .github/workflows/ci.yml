@@ -80,3 +80,39 @@ jobs:
             target/release/velo-md
             target/release/velo-md.exe
           if-no-files-found: ignore
+
+  # 打 v* tag 时把两平台二进制打包发到 GitHub Releases。
+  # 用 runner 自带的 gh CLI，不引入第三方 action。
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          for dir in */; do
+            name="${dir%/}"
+            (cd "$name" && zip -r "../${name}.zip" .)
+          done
+          ls -l ./*.zip
+
+      - name: Publish to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "velo-md ${GITHUB_REF_NAME}" \
+            --generate-notes

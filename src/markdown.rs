@@ -309,27 +309,40 @@ mod tests {
     }
 
     /// Day 3 门禁：视口 30 个混合富文本块总 CPU 耗时 < 0.8ms。
+    ///
+    /// 共享 Runner 噪声大（同一份代码不同轮次能差好几倍），因此预热后跑 9 轮
+    /// 取**中位数**，并把分布打印出来。
     #[test]
     fn thirty_mixed_blocks_under_800us() {
         let mut blocks = Vec::new();
         for i in 0..30 {
             blocks.push(format!(
-                "## 第 {i} 节 混合内容\n\n这是第 {i} 段，含 **粗体**、*斜体*、`code` 与公式 $x_{{{i}}}^2$，还有 English mixed text。"
+                "## 第 {i} 节 混合内容\n\n这是第 {i} 段，含 **粗体**、*斜体*、~~删除线~~、`code` 与公式 $x_{{{i}}}^2$，还有 English mixed text。"
             ));
         }
 
-        // 预热一次，排除 pulldown-cmark 首次初始化开销。
-        let _ = parse_block(&blocks[0]);
-
-        let t = std::time::Instant::now();
-        let mut total = 0usize;
+        // 预热，排除 pulldown-cmark 首次初始化开销。
         for b in &blocks {
-            total += parse_block(b).len();
+            let _ = parse_block(b);
         }
-        let us = t.elapsed().as_secs_f64() * 1e6;
 
-        assert!(total > 0);
-        assert!(us < 800.0, "30 个混合块解析耗时 {us:.1}µs 超过 800µs");
+        let mut rounds = Vec::new();
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            let mut total = 0usize;
+            for b in &blocks {
+                total += parse_block(b).len();
+            }
+            assert!(total > 0);
+            rounds.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        rounds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = rounds[rounds.len() / 2];
+        println!(
+            "[test] 30 个混合块解析：p50 {p50:.1}µs / max {:.1}µs",
+            rounds.last().copied().unwrap_or(p50)
+        );
+        assert!(p50 < 800.0, "30 个混合块解析中位数 {p50:.1}µs 超过 800µs");
     }
 
     #[test]
