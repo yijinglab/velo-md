@@ -18,6 +18,12 @@ use ropey::Rope;
 /// 单块字节硬上限。任何超过该值的块都必须被强制切分。
 pub const MAX_BLOCK_BYTES: usize = 4096;
 
+/// 加载后为块表预留的槽位数。
+///
+/// `Vec::collect` 按精确长度分配容量，若不留余量，编辑时第一次 `resize`
+/// 就会重新分配并整表拷贝（12MB 量级），把单次写回从 0.8ms 推到 1.8ms。
+const EDIT_HEADROOM: usize = 8192;
+
 /// 单行渲染时单块最多展示的字符数（Day 1 纯文本模式）。
 const ROW_MAX_CHARS: usize = 200;
 
@@ -168,6 +174,14 @@ impl Document {
         };
         drop(mmap);
 
+        let mut blocks = blocks;
+        let mut hard_splits = hard_splits;
+        // `collect` 按精确长度分配容量，编辑时一次 `resize` 就会触发重新分配
+        // 并整表拷贝（12MB 量级，实测把写回从 0.8ms 推到 1.8ms）。
+        // 预留一段余量，让后续切分只做原地搬移。
+        blocks.reserve(EDIT_HEADROOM);
+        hard_splits.reserve(EDIT_HEADROOM);
+
         Ok(Self {
             rope,
             blocks,
@@ -203,6 +217,10 @@ impl Document {
             Rope::from_str(&String::from_utf8_lossy(bytes))
         };
         let rope_ms = ms(t_rope);
+        let mut blocks = blocks;
+        let mut hard_splits = hard_splits;
+        blocks.reserve(EDIT_HEADROOM);
+        hard_splits.reserve(EDIT_HEADROOM);
         Self {
             rope,
             blocks,
