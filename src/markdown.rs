@@ -9,7 +9,7 @@
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
 /// 单个文本段的样式。字重/字号由 UI 层按此映射到 gpui 样式链。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,19 +19,33 @@ pub enum SpanStyle {
     Bold,
     Italic,
     BoldItalic,
+    Strike,
+    Link,
+    Quote,
     Code,
     CodeBlock,
+    Task(bool),
 }
 
 /// 一个块的渲染片段。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Segment {
-    Styled { text: String, style: SpanStyle },
+    Styled {
+        text: String,
+        style: SpanStyle,
+    },
     Math {
         latex: String,
         display: bool,
         hash: u64,
     },
+    /// 围栏代码块：语言标签 + 代码正文。
+    CodeBlock {
+        lang: String,
+        code: String,
+    },
+    /// 水平分割线。
+    Rule,
 }
 
 impl Segment {
@@ -39,6 +53,8 @@ impl Segment {
         match self {
             Segment::Styled { text, .. } => text.as_str(),
             Segment::Math { latex, .. } => latex.as_str(),
+            Segment::CodeBlock { code, .. } => code.as_str(),
+            Segment::Rule => "",
         }
     }
 }
@@ -75,6 +91,9 @@ fn style_of(stack: &[Tag<'_>]) -> SpanStyle {
     let mut heading = None;
     let mut bold = false;
     let mut italic = false;
+    let mut strike = false;
+    let mut link = false;
+    let mut quote = false;
     let mut code_block = false;
 
     for tag in stack {
@@ -82,6 +101,9 @@ fn style_of(stack: &[Tag<'_>]) -> SpanStyle {
             Tag::Heading { level, .. } => heading = Some(heading_number(*level)),
             Tag::Strong => bold = true,
             Tag::Emphasis => italic = true,
+            Tag::Strikethrough => strike = true,
+            Tag::Link { .. } => link = true,
+            Tag::BlockQuote(_) => quote = true,
             Tag::CodeBlock(_) => code_block = true,
             _ => {}
         }
@@ -93,10 +115,17 @@ fn style_of(stack: &[Tag<'_>]) -> SpanStyle {
     if code_block {
         return SpanStyle::CodeBlock;
     }
+    if strike {
+        return SpanStyle::Strike;
+    }
+    if link {
+        return SpanStyle::Link;
+    }
     match (bold, italic) {
         (true, true) => SpanStyle::BoldItalic,
         (true, false) => SpanStyle::Bold,
         (false, true) => SpanStyle::Italic,
+        (false, false) if quote => SpanStyle::Quote,
         (false, false) => SpanStyle::Text,
     }
 }
@@ -131,15 +160,46 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
 
     let mut out: Vec<Segment> = Vec::new();
     let mut stack: Vec<Tag<'_>> = Vec::new();
+    // 围栏代码块需要把块内文本攒起来整体输出，而不是逐段染色。
+    let mut code: Option<(String, String)> = None;
 
     for ev in Parser::new_ext(text, opts) {
         match ev {
-            Event::Start(tag) => stack.push(tag),
+            Event::Start(tag) => {
+                if let Tag::CodeBlock(kind) = &tag {
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(lang) => lang.to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    code = Some((lang, String::new()));
+                }
+                stack.push(tag);
+            }
             Event::End(_) => {
                 stack.pop();
+                // 代码块闭合：栈里已无 CodeBlock，把攒到的正文整体吐出。
+                if code.is_some() && !stack.iter().any(|t| matches!(t, Tag::CodeBlock(_))) {
+                    if let Some((lang, body)) = code.take() {
+                        out.push(Segment::CodeBlock {
+                            lang,
+                            code: body.trim_end_matches('\n').to_string(),
+                        });
+                    }
+                }
             }
-            Event::Text(s) => push_styled(&mut out, &s, style_of(&stack)),
+            Event::Text(s) => {
+                if let Some((_, body)) = code.as_mut() {
+                    body.push_str(&s);
+                } else {
+                    push_styled(&mut out, &s, style_of(&stack));
+                }
+            }
             Event::Code(s) => push_styled(&mut out, &s, SpanStyle::Code),
+            Event::TaskListMarker(done) => push_styled(
+                &mut out,
+                if done { "☑ " } else { "☐ " },
+                SpanStyle::Task(done),
+            ),
             Event::InlineMath(s) => out.push(Segment::Math {
                 hash: math_hash(&s, false, 0),
                 latex: s.to_string(),
@@ -150,6 +210,7 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
                 latex: s.to_string(),
                 display: true,
             }),
+            Event::Rule => out.push(Segment::Rule),
             Event::SoftBreak | Event::HardBreak => push_styled(&mut out, " ", SpanStyle::Text),
             _ => {}
         }

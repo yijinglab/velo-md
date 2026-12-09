@@ -715,8 +715,17 @@ fn render_segment(seg: &Segment, t: Theme) -> AnyElement {
                 SpanStyle::Bold => (13.0, FontWeight::BOLD, t.text_primary, false),
                 SpanStyle::Italic => (13.0, FontWeight::NORMAL, t.text_secondary, false),
                 SpanStyle::BoldItalic => (13.0, FontWeight::BOLD, t.text_secondary, false),
+                SpanStyle::Strike => (13.0, FontWeight::NORMAL, t.text_muted, false),
+                SpanStyle::Link => (13.0, FontWeight::NORMAL, t.accent_bar, false),
+                SpanStyle::Quote => (13.0, FontWeight::NORMAL, t.text_secondary, false),
                 SpanStyle::Code => (12.0, FontWeight::NORMAL, t.accent_bar, true),
                 SpanStyle::CodeBlock => (12.0, FontWeight::NORMAL, t.text_secondary, true),
+                SpanStyle::Task(done) => (
+                    13.0,
+                    FontWeight::NORMAL,
+                    if *done { t.emerald } else { t.text_muted },
+                    false,
+                ),
                 SpanStyle::Text => (13.0, FontWeight::NORMAL, t.text_primary, false),
             };
 
@@ -726,6 +735,9 @@ fn render_segment(seg: &Segment, t: Theme) -> AnyElement {
                 .text_color(rgb(color));
             if matches!(style, SpanStyle::Italic | SpanStyle::BoldItalic) {
                 el = el.italic();
+            }
+            if matches!(style, SpanStyle::Strike) {
+                el = el.line_through();
             }
             if chip {
                 el = el.bg(rgb(t.bg_code_inline)).rounded(px(3.0)).px(px(3.0));
@@ -745,6 +757,24 @@ fn render_segment(seg: &Segment, t: Theme) -> AnyElement {
             } else {
                 format!("${latex}$")
             })
+            .into_any_element(),
+        // 围栏代码块：受固定行高限制，这里渲染成单行卡片（语言标签 + 首行）。
+        Segment::CodeBlock { lang, code } => {
+            let label = if lang.is_empty() { "code" } else { lang.as_str() };
+            let first = code.lines().next().unwrap_or("");
+            div()
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .bg(rgb(t.bg_code_inline))
+                .text_size(px(11.5))
+                .text_color(rgb(t.text_secondary))
+                .child(format!("⟨{label}⟩ {first}"))
+                .into_any_element()
+        }
+        Segment::Rule => div()
+            .h(px(1.0))
+            .w_full()
+            .bg(rgb(t.border_subtle))
             .into_any_element(),
     }
 }
