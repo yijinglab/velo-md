@@ -724,7 +724,7 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
                 level += 1;
             }
             if rest.get(level) == Some(&b' ') {
-                let base = match level {
+                let base: f32 = match level {
                     1 => 56.0,
                     2 => 50.0,
                     3 => 44.0,
@@ -732,7 +732,7 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
                     5 => 38.0,
                     _ => 36.0,
                 };
-                let extra = if rest.len() > 110 { 24.0 } else { 0.0 };
+                let extra: f32 = if rest.len() > 110 { 24.0 } else { 0.0 };
                 (base + extra).clamp(36.0, 120.0)
             } else {
                 38.0
