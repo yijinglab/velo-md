@@ -8,6 +8,7 @@
 //! - 按 `Ctrl/Cmd + Enter` -> 写回当前块并在下方无缝新建并聚焦下一块；
 //! - 双击公式或点 `2x` -> 打开 2x Retina BGRA 放大检验灯箱。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -139,6 +140,20 @@ struct ImageModalState {
     error: Option<String>,
 }
 
+/// 右侧主滚动条拖拽状态：
+/// - 用归一化抓握比例 `grab_ratio` 消除行高变化时的滑块跳动；
+/// - 记录真实指针坐标，彻底过滤 GPUI 重绘合成的 0 位移 `!ev.dragging()` 假事件；
+/// - 8ms (125Hz) 帧合并 + 代际尾部对齐定时器，消除 1000Hz 鼠标事件洪泛卡顿。
+#[derive(Clone, Copy)]
+struct ScrollbarDragState {
+    grab_ratio: f32,
+    last_x: f32,
+    last_y: f32,
+    last_notify: Instant,
+    trailing_scheduled: bool,
+    generation: u64,
+}
+
 pub struct EditorView {
     /// 零延迟预烘焙 256×256 BGRA 品牌图标纹理（欢迎页、顶栏、关于弹窗共享）。
     app_icon: Arc<RenderImage>,
@@ -229,8 +244,12 @@ pub struct EditorView {
     scroll_handle: VirtualListScrollHandle,
     /// 左侧边栏滚动句柄，供目录树与大纲滚轮/滚动条联动。
     sidebar_scroll: ScrollHandle,
-    /// 右侧主滚动条拖拽状态：记录按下时指针距滑块顶端的像素偏移。
-    scrollbar_drag_grab: Option<f32>,
+    /// 右侧主滚动条拖拽状态（窗口 Capture 级追踪，离窗/跨边框永不中断）。
+    scrollbar_drag: Option<ScrollbarDragState>,
+    /// 主线程零开销拖拽活跃标记，避免未拖拽时进入 `entity.update`，并确保按下同帧零延迟生效。
+    scrollbar_dragging_flag: Rc<Cell<bool>>,
+    /// 滚动条拖拽代数，用于取消过期尾部对齐定时器。
+    scrollbar_drag_gen: u64,
     /// 右侧主滚动条悬停态（高亮加宽滑块）。
     scrollbar_hovered: bool,
     /// 标题大纲。
@@ -322,7 +341,9 @@ impl EditorView {
             focus_handle,
             scroll_handle: VirtualListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
-            scrollbar_drag_grab: None,
+            scrollbar_drag: None,
+            scrollbar_dragging_flag: Rc::new(Cell::new(false)),
+            scrollbar_drag_gen: 0,
             scrollbar_hovered: false,
             headings: Vec::new(),
             search_input,
@@ -438,6 +459,7 @@ impl EditorView {
                 self.search_open = false;
                 self.replace_open = false;
                 self.open_menu = None;
+                self.clear_scrollbar_drag();
                 cx.notify();
             }
         }
@@ -748,6 +770,7 @@ impl EditorView {
         self.image_modal = None;
         self.pending_action = None;
         self.open_menu = None;
+        self.clear_scrollbar_drag();
         self.parsed_cache.clear();
         self.formulas.clear();
         self.formula_errors.clear();
@@ -1661,12 +1684,24 @@ impl EditorView {
                         self.insert_and_edit_after(anchor, window, cx);
                     }
                 }
+                ("home", false) => {
+                    if !self.welcome && self.active_block.is_none() {
+                        self.scroll_canvas_to_ratio(0.0);
+                        cx.notify();
+                    }
+                }
+                ("end", false) => {
+                    if !self.welcome && self.active_block.is_none() {
+                        self.scroll_canvas_to_ratio(1.0);
+                        cx.notify();
+                    }
+                }
                 _ => {}
             }
             return;
         }
 
-        // 3) 预览态方向键选块 + Enter 快速编辑。
+        // 3) 预览态方向键 / 翻页键导航 + Enter 快速编辑。
         if !self.welcome
             && self.active_block.is_none()
             && !self.search_open
@@ -1699,6 +1734,24 @@ impl EditorView {
                     self.selected_block = Some(prev);
                     self.scroll_handle
                         .scroll_to_item(prev, ScrollStrategy::Center);
+                    cx.notify();
+                }
+                "pagedown" => {
+                    let (_, view_h) = self.canvas_viewport_metrics(window);
+                    self.scroll_canvas_by_pixels(-(view_h * 0.85));
+                    cx.notify();
+                }
+                "pageup" => {
+                    let (_, view_h) = self.canvas_viewport_metrics(window);
+                    self.scroll_canvas_by_pixels(view_h * 0.85);
+                    cx.notify();
+                }
+                "home" => {
+                    self.scroll_canvas_to_ratio(0.0);
+                    cx.notify();
+                }
+                "end" => {
+                    self.scroll_canvas_to_ratio(1.0);
                     cx.notify();
                 }
                 "enter" => {
@@ -1743,8 +1796,8 @@ impl EditorView {
             }
         }
 
-        // 2) 并发上限保护，防止快速拖拽滚动条时打爆后台线程池。
-        if self.pending.len() >= MAX_IN_FLIGHT_FORMULAS {
+        // 2) 快速拖拽滚动条期间暂停派发新后台公式编译（已缓存公式仍 0ms 同步直出），松手立即补齐。
+        if self.scrollbar_drag.is_some() || self.pending.len() >= MAX_IN_FLIGHT_FORMULAS {
             return;
         }
         self.pending.insert(key);
@@ -1980,6 +2033,12 @@ impl EditorView {
             if let Some(Ok(meta)) = image_engine::lookup_meta(mkey) {
                 self.image_metas.insert(mkey, meta);
             }
+        }
+
+        // 快速拖拽滚动条期间暂停派发新后台图片解码（已缓存图片与头部元数据仍 0ms 同步命中），
+        // 彻底避免高速拖曳经过百张截图时打满磁盘与 CPU；松手瞬间立即加载目标视口 + Lookahead-3。
+        if self.scrollbar_drag.is_some() {
+            return;
         }
 
         // 并发上限保护：预加载最多占 3 路，当前视口可见图片额外享有 +1 优先通道，永不卡顿主线程。
@@ -4725,7 +4784,7 @@ impl EditorView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
-            .on_scroll_wheel(cx.listener(|_this, _ev, _window, cx| {
+            .on_scroll(cx.listener(|_this, _ev, _window, cx| {
                 cx.notify();
             }))
             .flex()
@@ -5302,7 +5361,7 @@ impl EditorView {
         }
 
         let content_h = track_h + effective_max;
-        let thumb_h = ((track_h / content_h) * rail_h).clamp(28.0, rail_h);
+        let thumb_h = ((track_h / content_h) * rail_h).clamp(36.0, rail_h);
         let ratio = if max_y > 0.5 {
             (cur_y / max_y).clamp(0.0, 1.0)
         } else {
@@ -5312,6 +5371,16 @@ impl EditorView {
         };
         let travel = (rail_h - thumb_h).max(0.0);
         (pad + ratio * travel, thumb_h, true)
+    }
+
+    /// 按像素增量平滑滚动主画布（供滚动条轨道滚轮转发与 PageUp/PageDown 复用）。
+    fn scroll_canvas_by_pixels(&mut self, delta_y: f32) {
+        let base = self.scroll_handle.base_handle();
+        let max_y = base.max_offset().y.as_f32().max(0.0);
+        if max_y > 0.5 {
+            let next_y = (base.offset().y.as_f32() + delta_y).clamp(-max_y, 0.0);
+            base.set_offset(Point::new(px(0.0), px(next_y)));
+        }
     }
 
     /// 按 `[0.0, 1.0]` 比例将画布滚动到目标位置（支持 50 万块极速拖拽与小文档亚像素平滑定位）。
@@ -5333,11 +5402,168 @@ impl EditorView {
         }
     }
 
+    /// 设置滚动条活跃拖拽状态并同步零开销主线程标志。
+    fn set_scrollbar_drag(&mut self, state: ScrollbarDragState) {
+        self.scrollbar_drag = Some(state);
+        self.scrollbar_dragging_flag.set(true);
+    }
+
+    /// 结束滚动条拖拽并递增代数使过期尾部对齐定时器自动失效。
+    fn clear_scrollbar_drag(&mut self) {
+        self.scrollbar_drag = None;
+        self.scrollbar_dragging_flag.set(false);
+        self.scrollbar_drag_gen = self.scrollbar_drag_gen.wrapping_add(1);
+    }
+
+    /// 按 8ms (125Hz) 合并高回报率鼠标拖拽的 `cx.notify()`，并挂载代际保护尾部对齐定时器，
+    /// 确保 1000Hz 鼠标绝不洪泛主线程且停手瞬间 0 延迟落在精确最终位置。
+    fn request_coalesced_drag_notify(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag.as_mut() else {
+            return;
+        };
+        const DRAG_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(drag.last_notify);
+        if elapsed >= DRAG_FRAME_INTERVAL {
+            drag.last_notify = now;
+            drag.trailing_scheduled = false;
+            cx.notify();
+            return;
+        }
+        if drag.trailing_scheduled {
+            return;
+        }
+        drag.trailing_scheduled = true;
+        let generation = drag.generation;
+        let delay = DRAG_FRAME_INTERVAL - elapsed;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(delay).await;
+            this.update(cx, |this, cx| {
+                let Some(d) = this.scrollbar_drag.as_mut() else {
+                    return;
+                };
+                if d.generation != generation || !d.trailing_scheduled {
+                    return;
+                }
+                d.trailing_scheduled = false;
+                d.last_notify = Instant::now();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 窗口 Capture 级拖拽监听：不受 `hitbox.is_hovered(window)` 限制，指针移出窗口右边框或跨过子编辑区
+    /// 依然 100% 持续跟手；同时过滤 GPUI 重绘合成的 0 位移 `!ev.dragging()` 事件，彻底消灭中途卡死。
+    fn scrollbar_drag_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity_move = cx.entity();
+        let entity_up = cx.entity();
+        let flag_move = self.scrollbar_dragging_flag.clone();
+        let flag_up = self.scrollbar_dragging_flag.clone();
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(0.0))
+            .h(px(0.0))
+            .child(gpui_kit::canvas(
+                |_, _, _| (),
+                move |_, (), window, _cx| {
+                    window.on_mouse_event({
+                        let entity = entity_move.clone();
+                        let dragging_flag = flag_move.clone();
+                        move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if !phase.capture() || !dragging_flag.get() {
+                                return;
+                            }
+                            let should_stop = entity.update(cx, |this, cx| {
+                                let Some(mut drag) = this.scrollbar_drag else {
+                                    this.scrollbar_dragging_flag.set(false);
+                                    return false;
+                                };
+                                let mx = ev.position.x.as_f32();
+                                let my = ev.position.y.as_f32();
+                                let moved = (mx - drag.last_x).abs() + (my - drag.last_y).abs();
+
+                                if ev.dragging() {
+                                    drag.last_x = mx;
+                                    drag.last_y = my;
+                                    let (canvas_top, track_h) =
+                                        this.canvas_viewport_metrics(window);
+                                    let (_, thumb_h, scrollable) =
+                                        this.scrollbar_thumb_metrics(track_h);
+                                    if scrollable {
+                                        let grab = drag.grab_ratio * thumb_h;
+                                        let local_y = my - canvas_top;
+                                        let travel = (track_h - 8.0 - thumb_h).max(1.0);
+                                        let ratio = (local_y - 4.0 - grab) / travel;
+                                        this.scroll_canvas_to_ratio(ratio);
+                                    }
+                                    this.scrollbar_drag = Some(drag);
+                                    this.request_coalesced_drag_notify(cx);
+                                    return true;
+                                }
+
+                                // 仅当用户在切窗等极端场景下外部松键后真正大幅移动未按下的指针（>=10px），
+                                // 才清理陈旧拖拽态；对 GPUI 重绘触发的 0 位移合成 MouseMoveEvent 一律免疫。
+                                if moved >= 10.0 && ev.pressed_button.is_none() {
+                                    this.clear_scrollbar_drag();
+                                    cx.notify();
+                                }
+                                false
+                            });
+                            if should_stop {
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+
+                    window.on_mouse_event({
+                        let entity = entity_up.clone();
+                        let dragging_flag = flag_up.clone();
+                        move |ev: &MouseUpEvent, phase, window, cx| {
+                            if !phase.capture()
+                                || ev.button != MouseButton::Left
+                                || !dragging_flag.get()
+                            {
+                                return;
+                            }
+                            let should_stop = entity.update(cx, |this, cx| {
+                                let Some(drag) = this.scrollbar_drag else {
+                                    this.scrollbar_dragging_flag.set(false);
+                                    return false;
+                                };
+                                this.clear_scrollbar_drag();
+                                let (canvas_top, track_h) = this.canvas_viewport_metrics(window);
+                                let (_, thumb_h, scrollable) =
+                                    this.scrollbar_thumb_metrics(track_h);
+                                if scrollable {
+                                    let grab = drag.grab_ratio * thumb_h;
+                                    let local_y = ev.position.y.as_f32() - canvas_top;
+                                    let travel = (track_h - 8.0 - thumb_h).max(1.0);
+                                    let ratio = (local_y - 4.0 - grab) / travel;
+                                    this.scroll_canvas_to_ratio(ratio);
+                                }
+                                cx.notify();
+                                true
+                            });
+                            if should_stop {
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                },
+            ))
+    }
+
     fn canvas_scrollbar(&self, track_h: f32, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let (thumb_top, thumb_h, scrollable) = self.scrollbar_thumb_metrics(track_h);
-        let dragging = self.scrollbar_drag_grab.is_some();
+        let dragging = self.scrollbar_drag.is_some();
         let active = dragging || self.scrollbar_hovered;
-        let thumb_w = if active { 8.0 } else { 6.0 };
+        let thumb_w = if active { 10.0 } else { 7.0 };
         let thumb_color = if !scrollable {
             t.border_hairline
         } else if dragging {
@@ -5350,7 +5576,7 @@ impl EditorView {
 
         div()
             .id("canvas-scrollbar-rail")
-            .w(px(14.0))
+            .w(px(16.0))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(t.bg_frame))
@@ -5363,6 +5589,11 @@ impl EditorView {
                     cx.notify();
                 }
             }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                let delta = ev.delta.pixel_delta(px(24.0));
+                this.scroll_canvas_by_pixels(delta.y.as_f32());
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -5374,16 +5605,30 @@ impl EditorView {
                         cx.notify();
                         return;
                     }
-                    let local_y = (ev.position.y.as_f32() - canvas_top).clamp(0.0, track_h);
-                    if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
-                        this.scrollbar_drag_grab = Some(local_y - thumb_top);
+                    let mx = ev.position.x.as_f32();
+                    let my = ev.position.y.as_f32();
+                    let local_y = (my - canvas_top).clamp(0.0, track_h);
+                    this.scrollbar_drag_gen = this.scrollbar_drag_gen.wrapping_add(1);
+                    let generation = this.scrollbar_drag_gen;
+
+                    let grab_ratio = if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
+                        ((local_y - thumb_top) / thumb_h.max(1.0)).clamp(0.0, 1.0)
                     } else {
                         let grab = thumb_h * 0.5;
-                        this.scrollbar_drag_grab = Some(grab);
                         let travel = (track_h - 8.0 - thumb_h).max(1.0);
                         let ratio = (local_y - 4.0 - grab) / travel;
                         this.scroll_canvas_to_ratio(ratio);
-                    }
+                        0.5
+                    };
+
+                    this.set_scrollbar_drag(ScrollbarDragState {
+                        grab_ratio,
+                        last_x: mx,
+                        last_y: my,
+                        last_notify: Instant::now(),
+                        trailing_scheduled: false,
+                        generation,
+                    });
                     cx.notify();
                 }),
             )
@@ -5398,10 +5643,10 @@ impl EditorView {
                         div()
                             .absolute()
                             .top(px(thumb_top))
-                            .left(px((13.0 - thumb_w) * 0.5))
+                            .left(px((15.0 - thumb_w) * 0.5))
                             .w(px(thumb_w))
                             .h(px(thumb_h))
-                            .rounded(px(4.0))
+                            .rounded(px(5.0))
                             .bg(rgb(thumb_color)),
                     ),
             )
@@ -5427,7 +5672,7 @@ impl EditorView {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
-                    .on_scroll_wheel(cx.listener(|_this, _ev, _window, cx| {
+                    .on_scroll(cx.listener(|_this, _ev, _window, cx| {
                         // 滚轮滚动时通知视图重绘，保证右侧滚动条滑块 120Hz 实时跟随。
                         cx.notify();
                     }))
@@ -5580,8 +5825,10 @@ impl EditorView {
                                 }
                             })
                             .collect::<Vec<_>>();
-                        // 仅提前预加载当前可视范围后续内的至多 3 张图片，避免全量加载导致卡顿。
-                        this.schedule_lookahead_images(prefetch_after, scale_factor, cx);
+                        // 拖拽滚动条高速掠过时暂停 Lookahead-3 预加载，松手立即预加载目标视口后续 3 张图。
+                        if this.scrollbar_drag.is_none() {
+                            this.schedule_lookahead_images(prefetch_after, scale_factor, cx);
+                        }
                         rows
                     },
                 )
@@ -6019,15 +6266,17 @@ impl EditorView {
                 .into_any_element();
         }
 
-        if block.nodes.len() == 1 {
-            if let Some(RichNode::CodeBlock { code, .. }) = block.nodes.first() {
-                if self.maybe_expand_code_block_height(ix, code) {
-                    cx.notify();
+        if self.scrollbar_drag.is_none() {
+            if block.nodes.len() == 1 {
+                if let Some(RichNode::CodeBlock { code, .. }) = block.nodes.first() {
+                    if self.maybe_expand_code_block_height(ix, code) {
+                        cx.notify();
+                    }
                 }
             }
-        }
-        if self.maybe_sync_image_block_height(ix, &block) {
-            cx.notify();
+            if self.maybe_sync_image_block_height(ix, &block) {
+                cx.notify();
+            }
         }
 
         let is_single_math =
@@ -7935,33 +8184,6 @@ impl Render for EditorView {
             .flex_col()
             .bg(rgb(t.bg_canvas))
             .track_focus(&self.focus_handle)
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if let Some(grab) = this.scrollbar_drag_grab {
-                    if !ev.dragging() {
-                        this.scrollbar_drag_grab = None;
-                        cx.notify();
-                        return;
-                    }
-                    let (canvas_top, track_h) = this.canvas_viewport_metrics(window);
-                    let (_, thumb_h, scrollable) = this.scrollbar_thumb_metrics(track_h);
-                    if scrollable {
-                        let local_y = ev.position.y.as_f32() - canvas_top;
-                        let travel = (track_h - 8.0 - thumb_h).max(1.0);
-                        let ratio = (local_y - 4.0 - grab) / travel;
-                        this.scroll_canvas_to_ratio(ratio);
-                    }
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
-                    if this.scrollbar_drag_grab.is_some() {
-                        this.scrollbar_drag_grab = None;
-                        cx.notify();
-                    }
-                }),
-            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_shortcut(ev, window, cx);
             }));
@@ -8039,6 +8261,10 @@ impl Render for EditorView {
             tree = tree.child(self.help_modal_overlay(cx));
         } else if self.about_open {
             tree = tree.child(self.about_modal_overlay(cx));
+        }
+
+        if !self.welcome {
+            tree = tree.child(self.scrollbar_drag_capture(cx));
         }
 
         self.record_frame_us(render_t0.elapsed().as_micros() as u32);
