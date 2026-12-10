@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,35 +19,65 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
 use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 use lru::LruCache;
 
 use crate::document::{Document, HeadingEntry};
+use crate::file_io::{self, FolderEntry};
+use crate::formatting::{self, BlockFormat, BlockOutcome, InlineFormat};
 use crate::markdown::{self, InlineItem, ListMarker, RichBlock, RichNode, SpanStyle};
 use crate::theme::Theme;
 use crate::typst_engine::{self, RenderedFormula};
 
-const TITLEBAR_HEIGHT: f32 = 40.0;
+const MENUBAR_HEIGHT: f32 = 38.0;
+const TOOLBAR_HEIGHT: f32 = 36.0;
 const STATUSBAR_HEIGHT: f32 = 27.0;
-const SIDEBAR_WIDTH: f32 = 252.0;
+const SIDEBAR_WIDTH: f32 = 256.0;
 const COLUMN_WIDTH: f32 = 780.0;
+const SOURCE_COLUMN_WIDTH: f32 = 820.0;
 const MAX_IN_FLIGHT_FORMULAS: usize = 8;
 const FORMULA_VIEW_CACHE_CAP: usize = 1024;
 const FRAME_RING_LEN: usize = 240;
 
-/// 欢迎页四个入口。
+/// 顶部一级桌面菜单标识（参考 Typora / VS Code 成熟软件体系）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuId {
+    File,
+    Edit,
+    Paragraph,
+    Format,
+    View,
+    Help,
+}
+
+/// 三态视图模式（对应顶栏 `[ ✎ 源码 | ◫ 分栏 | 👁 视图 ]` 分段胶囊）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    /// 纯源码块模式（适合查看原始 Markdown 标记）。
+    Source,
+    /// 左右分栏对照模式（左源码 / 右实时富文本与 Typst 公式，1:1 块级锁死同步）。
+    Split,
+    /// 流式实时预览模式（默认 Typora 风格：单击段落无缝切源码卡片）。
+    Live,
+}
+
+/// 欢迎页入口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WelcomeAction {
     Open,
+    OpenFolder,
     New,
     Showcase,
     Stress,
 }
 
 /// 当存在未保存改动时，暂存待用户确认的操作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingAction {
     Open,
+    OpenPath(PathBuf),
+    Import,
     New,
     GoWelcome,
 }
@@ -84,10 +115,28 @@ pub struct EditorView {
     selected_block: Option<usize>,
     input: Entity<TextareaState>,
     dark: bool,
+    /// 侧边栏当前页签：`0 = 文件树`、`1 = 文档大纲`、`2 = 跳行与指标`。
     sidebar_tab: usize,
     sidebar_open: bool,
     zen_mode: bool,
     help_open: bool,
+    about_open: bool,
+    /// 当前展开的一级下拉菜单（点击空白处或按 Esc 关闭，展开态悬停自动切换）。
+    open_menu: Option<MenuId>,
+    /// 当前视图模式：源码 / 分栏 / 流式视图。
+    view_mode: ViewMode,
+    /// 是否展示第二行「常见操作与 Markdown 快捷工具栏」。
+    toolbar_open: bool,
+    /// 鼠标悬停在工具栏按钮上时的实时操作说明与快捷键提示。
+    hovered_hint: Option<&'static str>,
+    /// 已打开的工作区根目录及展开状态与扁平文件树。
+    workspace_folder: Option<PathBuf>,
+    expanded_dirs: HashSet<PathBuf>,
+    folder_entries: Vec<FolderEntry>,
+    /// 最近打开的文件列表（供「文件(F) -> 最近打开」与文件树侧栏复用）。
+    recent_files: Vec<PathBuf>,
+    /// 导入外部文件后的建议保存文件名（如 `data.csv` -> `data.md`）。
+    suggested_save_name: Option<String>,
     /// 视口级 RichBlock AST 缓存（按 `(block_ix, doc.revision)` 命中，滚屏零重复解析）。
     parsed_cache: LruCache<(usize, usize), Arc<RichBlock>>,
     /// 公式缓存键 -> 已构造好的 `RenderImage` 与逻辑尺寸。
@@ -127,9 +176,11 @@ pub struct EditorView {
     scroll_handle: VirtualListScrollHandle,
     /// 标题大纲。
     headings: Vec<HeadingEntry>,
-    /// 全文搜索输入框。
+    /// 全文搜索与替换输入框。
     search_input: Entity<TextareaState>,
+    replace_input: Entity<TextareaState>,
     search_open: bool,
+    replace_open: bool,
     matches: Vec<usize>,
     match_set: HashSet<usize>,
     match_total_hits: usize,
@@ -149,8 +200,15 @@ impl EditorView {
         let search_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("全文搜索（支持忽略大小写，Enter 下一处 / Esc 关闭）")
         });
+        let replace_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("替换为…")
+        });
         let focus_handle = cx.focus_handle();
         let ast_cap = NonZeroUsize::new(128).unwrap_or(NonZeroUsize::MIN);
+        let mut recent_files = file_io::load_recent_files();
+        if let Some(p) = doc.path() {
+            file_io::push_recent_file(&mut recent_files, p);
+        }
 
         let mut view = Self {
             doc,
@@ -160,10 +218,20 @@ impl EditorView {
             selected_block: None,
             input,
             dark: true,
-            sidebar_tab: 0,
+            sidebar_tab: 1,
             sidebar_open: true,
             zen_mode: false,
             help_open: false,
+            about_open: false,
+            open_menu: None,
+            view_mode: ViewMode::Live,
+            toolbar_open: true,
+            hovered_hint: None,
+            workspace_folder: None,
+            expanded_dirs: HashSet::new(),
+            folder_entries: Vec::new(),
+            recent_files,
+            suggested_save_name: None,
             parsed_cache: LruCache::new(ast_cap),
             formulas: HashMap::new(),
             formula_errors: HashMap::new(),
@@ -186,7 +254,9 @@ impl EditorView {
             scroll_handle: VirtualListScrollHandle::new(),
             headings: Vec::new(),
             search_input,
+            replace_input,
             search_open: false,
+            replace_open: false,
             matches: Vec::new(),
             match_set: HashSet::new(),
             match_total_hits: 0,
@@ -258,10 +328,18 @@ impl EditorView {
         }
     }
 
-    // ------------------------------------------------------------ 文件操作与脏保护
+    // ------------------------------------------------------------ 文件操作、工作区与导入导出
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open_menu.is_some() {
+            self.open_menu = None;
+            cx.notify();
+        }
+    }
 
     /// 需要替换当前文档的操作统一走脏检查：未修改直接执行，已修改弹出顶部确认条。
     fn request_action(&mut self, action: PendingAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
         self.commit_active_block(Some(window), cx);
         if !self.welcome && self.doc.is_dirty() {
             self.pending_action = Some(action);
@@ -275,13 +353,18 @@ impl EditorView {
         self.pending_action = None;
         match action {
             PendingAction::Open => self.open_dialog_now(window, cx),
+            PendingAction::OpenPath(path) => self.open_path_now(path, window, cx),
+            PendingAction::Import => self.import_dialog_now(window, cx),
             PendingAction::New => self.new_document_now(window, cx),
             PendingAction::GoWelcome => {
                 self.welcome = true;
                 self.active_block = None;
                 self.formula_modal = None;
                 self.help_open = false;
+                self.about_open = false;
                 self.search_open = false;
+                self.replace_open = false;
+                self.open_menu = None;
                 cx.notify();
             }
         }
@@ -289,31 +372,297 @@ impl EditorView {
 
     fn open_dialog_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = rfd::FileDialog::new()
-            .add_filter("Markdown", &["md", "markdown", "txt"])
+            .set_title("打开 Markdown 文稿")
+            .add_filter("Markdown & 文本", &["md", "markdown", "mdown", "mkd", "txt"])
             .pick_file();
         let Some(path) = picked else {
             return;
         };
-        match Document::open(&path) {
-            Ok(doc) => {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("文档")
-                    .to_owned();
-                let ms = doc.stats.total_ms;
-                let blocks = doc.block_count();
+        self.open_path_now(path, window, cx);
+    }
+
+    fn open_path_now(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if file_io::is_native_markdown_file(&path) {
+            match Document::open(&path) {
+                Ok(doc) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("文档")
+                        .to_owned();
+                    let ms = doc.stats.total_ms;
+                    let blocks = doc.block_count();
+                    file_io::push_recent_file(&mut self.recent_files, &path);
+                    self.suggested_save_name = None;
+                    self.replace_document(doc, window, cx);
+                    self.show_toast(
+                        format!("已打开 {name}（{} 块 · {:.1}ms）", format_commas(blocks), ms),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.show_toast(format!("打开失败: {err}"), true);
+                    cx.notify();
+                }
+            }
+        } else {
+            self.import_path_now(path, window, cx);
+        }
+    }
+
+    /// 打开本地文件夹并在左侧「文件」页签展示目录树。
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let picked = rfd::FileDialog::new()
+            .set_title("打开工作区文件夹")
+            .pick_folder();
+        let Some(dir) = picked else {
+            return;
+        };
+        self.set_workspace_folder(dir, window, cx);
+    }
+
+    fn set_workspace_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let folder_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("工作区")
+            .to_owned();
+        self.expanded_dirs.clear();
+        self.folder_entries = file_io::scan_workspace_folder(&dir, &self.expanded_dirs, 2000);
+        self.workspace_folder = Some(dir);
+        self.sidebar_open = true;
+        self.sidebar_tab = 0;
+        self.zen_mode = false;
+
+        // 若停留在欢迎页，优先自动打开根目录首篇 Markdown，否则进入空白画布以便立刻浏览左侧文件树。
+        if self.welcome {
+            let first_md = self
+                .folder_entries
+                .iter()
+                .find(|e| !e.is_dir && file_io::is_native_markdown_file(&e.path))
+                .map(|e| e.path.clone());
+            if let Some(md_path) = first_md {
+                self.open_path_now(md_path, window, cx);
+            } else {
+                self.replace_document(Document::from_bytes(b"\n\n"), window, cx);
+            }
+        }
+        self.show_toast(
+            format!(
+                "已打开文件夹 {folder_name}（{} 项）",
+                format_commas(self.folder_entries.len())
+            ),
+            false,
+        );
+        cx.notify();
+    }
+
+    fn refresh_folder_tree(&mut self, cx: &mut Context<Self>) {
+        if let Some(root) = self.workspace_folder.clone() {
+            self.folder_entries = file_io::scan_workspace_folder(&root, &self.expanded_dirs, 2000);
+            cx.notify();
+        }
+    }
+
+    fn toggle_folder_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.expanded_dirs.remove(&dir) {
+            self.expanded_dirs.insert(dir);
+        }
+        self.refresh_folder_tree(cx);
+    }
+
+    /// 新建独立桌面窗口。
+    fn new_window(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        crate::spawn_editor_window(None, cx);
+        self.show_toast("✓ 已打开新的 Velo-MD 窗口", false);
+        cx.notify();
+    }
+
+    /// 导入外部文件（HTML / CSV / TSV / LaTeX / 源码 / 纯文本）为未保存的 Markdown 文稿。
+    fn import_dialog_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .set_title("导入文件为 Markdown")
+            .add_filter(
+                "支持导入格式 (HTML / CSV / TSV / LaTeX / 代码 / TXT)",
+                &[
+                    "html", "htm", "csv", "tsv", "tex", "txt", "rs", "py", "js", "ts", "json",
+                    "toml", "yaml", "yml", "c", "cpp", "go", "java", "sql", "sh",
+                ],
+            )
+            .pick_file();
+        let Some(path) = picked else {
+            return;
+        };
+        self.import_path_now(path, window, cx);
+    }
+
+    fn import_path_now(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match file_io::import_to_markdown(&path) {
+            Ok((md, suggested)) => {
+                let mut doc = Document::from_bytes(md.as_bytes());
+                // 标记为未保存新文稿，确保按 Ctrl+S 走另存为 .md 而不会误覆写原导入文件。
+                doc.revision = 1;
+                doc.saved_revision = 0;
+                self.suggested_save_name = Some(suggested.clone());
                 self.replace_document(doc, window, cx);
                 self.show_toast(
-                    format!("已打开 {name}（{} 块 · {:.1}ms）", format_commas(blocks), ms),
+                    format!("✓ 已导入并转换为 Markdown（建议另存为 {suggested}）"),
                     false,
                 );
             }
             Err(err) => {
-                self.show_toast(format!("打开失败: {err}"), true);
+                self.show_toast(format!("导入失败: {err}"), true);
                 cx.notify();
             }
         }
+    }
+
+    fn export_stem(&self) -> String {
+        if let Some(stem) = self
+            .doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+        {
+            return stem.to_owned();
+        }
+        if let Some(name) = &self.suggested_save_name {
+            return name.trim_end_matches(".md").to_owned();
+        }
+        "velo-md-document".to_owned()
+    }
+
+    fn export_html_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        self.commit_active_block(Some(window), cx);
+        let stem = self.export_stem();
+        let picked = rfd::FileDialog::new()
+            .set_title("导出为自包含 HTML（含离线 Typst 公式）")
+            .add_filter("HTML 网页", &["html", "htm"])
+            .set_file_name(format!("{stem}.html"))
+            .save_file();
+        let Some(out_path) = picked else {
+            return;
+        };
+        match file_io::export_html(&self.doc, &out_path, &stem, false) {
+            Ok(()) => {
+                let name = out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("export.html");
+                self.show_toast(format!("✓ 已导出 HTML 至 {name}"), false);
+            }
+            Err(err) => self.show_toast(format!("导出 HTML 失败: {err}"), true),
+        }
+        cx.notify();
+    }
+
+    fn export_typst_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        self.commit_active_block(Some(window), cx);
+        let stem = self.export_stem();
+        let picked = rfd::FileDialog::new()
+            .set_title("导出为 Typst 源码")
+            .add_filter("Typst 源码", &["typ"])
+            .set_file_name(format!("{stem}.typ"))
+            .save_file();
+        let Some(out_path) = picked else {
+            return;
+        };
+        match file_io::export_typst(&self.doc, &out_path) {
+            Ok(()) => {
+                let name = out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("export.typ");
+                self.show_toast(format!("✓ 已导出 Typst 源码至 {name}"), false);
+            }
+            Err(err) => self.show_toast(format!("导出 Typst 失败: {err}"), true),
+        }
+        cx.notify();
+    }
+
+    fn export_txt_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        self.commit_active_block(Some(window), cx);
+        let stem = self.export_stem();
+        let picked = rfd::FileDialog::new()
+            .set_title("导出为纯文本")
+            .add_filter("纯文本", &["txt"])
+            .set_file_name(format!("{stem}.txt"))
+            .save_file();
+        let Some(out_path) = picked else {
+            return;
+        };
+        match file_io::export_plain_text(&self.doc, &out_path) {
+            Ok(()) => {
+                let name = out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("export.txt");
+                self.show_toast(format!("✓ 已导出纯文本至 {name}"), false);
+            }
+            Err(err) => self.show_toast(format!("导出纯文本失败: {err}"), true),
+        }
+        cx.notify();
+    }
+
+    /// 生成带 A4 `@media print` 样式与离线 4x Typst 公式的打印预览页并调起系统打印 / 另存为 PDF。
+    fn print_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        self.commit_active_block(Some(window), cx);
+        let title = self.export_stem();
+        let preview_path = std::env::temp_dir().join("velo-md-print-preview.html");
+        match file_io::export_html(&self.doc, &preview_path, &title, true) {
+            Ok(()) => match file_io::launch_in_system_browser(&preview_path) {
+                Ok(()) => self.show_toast("✓ 已生成印刷级打印预览并调起系统打印（支持另存为 PDF）", false),
+                Err(err) => self.show_toast(format!("打印预览已生成，但无法自动打开浏览器: {err}"), true),
+            },
+            Err(err) => self.show_toast(format!("生成打印预览失败: {err}"), true),
+        }
+        cx.notify();
+    }
+
+    /// 选择本地图片并插入 Markdown 图片语法（优先相对路径）。
+    fn insert_image_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        let picked = rfd::FileDialog::new()
+            .set_title("选择要插入的图片")
+            .add_filter("图片文件", &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"])
+            .pick_file();
+        let Some(img_path) = picked else {
+            return;
+        };
+        let alt = img_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        let url_path = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .and_then(|base| img_path.strip_prefix(base).ok())
+            .unwrap_or(img_path.as_path());
+        let url = url_path.to_string_lossy().replace('\\', "/");
+        self.apply_inline_action(InlineFormat::Image { alt, url }, window, cx);
     }
 
     /// 用新文档替换当前文档，并重置所有派生状态。
@@ -324,6 +673,7 @@ impl EditorView {
         self.welcome = false;
         self.formula_modal = None;
         self.pending_action = None;
+        self.open_menu = None;
         self.parsed_cache.clear();
         self.formulas.clear();
         self.formula_errors.clear();
@@ -344,6 +694,7 @@ impl EditorView {
 
     /// 新建空白文稿并立即激活第 0 块，让用户开箱就能直接打字。
     fn new_document_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.suggested_save_name = None;
         self.replace_document(Document::from_bytes(b"\n\n"), window, cx);
         self.activate_block(0, window, cx);
         self.show_toast("已新建空白文稿 — 直接输入 Markdown，Esc 完成渲染", false);
@@ -351,6 +702,7 @@ impl EditorView {
 
     /// 打开内置交互功能演示文档。
     fn load_showcase_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.suggested_save_name = None;
         let doc = Document::showcase_document();
         self.replace_document(doc, window, cx);
         self.show_toast("已载入交互演示文稿 — 可点击任务框、复制代码或双击公式 2x 放大", false);
@@ -368,11 +720,12 @@ impl EditorView {
             Ok(doc) => {
                 let ms = doc.stats.total_ms;
                 let blocks = doc.block_count();
+                self.suggested_save_name = None;
                 self.replace_document(doc, window, cx);
-                self.sidebar_tab = 1;
+                self.sidebar_tab = 2;
                 self.show_toast(
                     format!(
-                        "50MB 压测已就绪：{} 块 · 加载 {:.1}ms（可切换右侧栏极速跳行）",
+                        "50MB 压测已就绪：{} 块 · 加载 {:.1}ms（可切换左侧栏「指标」极速跳行）",
                         format_commas(blocks),
                         ms
                     ),
@@ -388,6 +741,7 @@ impl EditorView {
 
     /// 保存：有路径直接原子写回，没有路径走另存为。返回是否成功落盘。
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open_menu = None;
         self.commit_active_block(Some(window), cx);
         if self.doc.path().is_none() {
             return self.save_as(window, cx);
@@ -415,22 +769,29 @@ impl EditorView {
 
     /// 另存为。返回是否成功落盘。
     fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open_menu = None;
         self.commit_active_block(Some(window), cx);
         let default_name = self
             .doc
             .path()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("untitled.md");
+            .map(str::to_owned)
+            .or_else(|| self.suggested_save_name.clone())
+            .unwrap_or_else(|| "untitled.md".to_owned());
         let picked = rfd::FileDialog::new()
+            .set_title("另存为 Markdown")
             .add_filter("Markdown", &["md", "markdown"])
-            .set_file_name(default_name)
+            .set_file_name(&default_name)
             .save_file();
         let Some(path) = picked else {
             return false;
         };
         match self.doc.save_as(&path) {
             Ok(()) => {
+                file_io::push_recent_file(&mut self.recent_files, &path);
+                self.suggested_save_name = None;
+                self.refresh_folder_tree(cx);
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -448,17 +809,213 @@ impl EditorView {
         }
     }
 
+    /// 切换三态视图模式（源码 / 分栏 / 流式）并按需重算行高。
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.view_mode == mode {
+            cx.notify();
+            return;
+        }
+        self.view_mode = mode;
+        self.rebuild_all_heights();
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ 快捷格式与块级排版操作
+
+    fn apply_inline_action(&mut self, fmt: InlineFormat, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome || self.doc.block_count() == 0 {
+            return;
+        }
+        if self.active_block.is_some() {
+            let val = self.input.read(cx).value().to_string();
+            let sel = self.input.read(cx).selected_range();
+            let s = formatting::clamp_char_boundary(&val, sel.start);
+            let e = formatting::clamp_char_boundary(&val, sel.end).max(s);
+            if s == e && matches!(fmt, InlineFormat::Clear) {
+                let cleaned = formatting::strip_inline_markers(&val);
+                self.input
+                    .update(cx, |state, cx| state.set_value(cleaned, &mut *window, cx));
+            } else {
+                let rep = formatting::inline_replacement_for_selection(&val[s..e], fmt);
+                self.input
+                    .update(cx, |state, cx| state.replace(rep, &mut *window, cx));
+            }
+            let handle = self.input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let target = self
+            .selected_block
+            .unwrap_or(0)
+            .min(self.doc.block_count().saturating_sub(1));
+        if matches!(fmt, InlineFormat::Clear) {
+            let body = self.doc.edit_text(target);
+            let cleaned = formatting::strip_inline_markers(&body);
+            self.commit_block_body(target, &cleaned, cx);
+            self.show_toast("✓ 已清除当前块行内格式标记", false);
+            return;
+        }
+
+        self.activate_block(target, window, cx);
+        let rep = formatting::inline_replacement_for_selection("", fmt);
+        self.input
+            .update(cx, |state, cx| state.replace(rep, &mut *window, cx));
+        let handle = self.input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn apply_block_action(&mut self, fmt: BlockFormat, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome || self.doc.block_count() == 0 {
+            return;
+        }
+        if let Some(ix) = self.active_block {
+            let body = self.input.read(cx).value().to_string();
+            match formatting::apply_block_format(&body, fmt) {
+                BlockOutcome::ModifyCurrent(next) => {
+                    let lines = next.lines().count().max(1);
+                    let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
+                    let active_h = ((lines as f32) * 21.0 + 96.0).clamp(140.0, 440.0).max(base_h);
+                    self.input
+                        .update(cx, |state, cx| state.set_value(next, &mut *window, cx));
+                    self.set_item_height(ix, active_h);
+                    let handle = self.input.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                    cx.notify();
+                }
+                BlockOutcome::InsertNew(tpl) => {
+                    let committed = self.commit_active_block(None, cx);
+                    self.insert_template_after(committed, &tpl, fmt != BlockFormat::HorizontalRule, window, cx);
+                }
+            }
+            return;
+        }
+
+        let target = self
+            .selected_block
+            .unwrap_or(0)
+            .min(self.doc.block_count().saturating_sub(1));
+        let body = self.doc.edit_text(target);
+        let was_empty = body.trim().is_empty();
+        match formatting::apply_block_format(&body, fmt) {
+            BlockOutcome::ModifyCurrent(next) => {
+                self.commit_block_body(target, &next, cx);
+                if was_empty
+                    && matches!(
+                        fmt,
+                        BlockFormat::CodeBlock | BlockFormat::MathBlock | BlockFormat::Table
+                    )
+                {
+                    self.activate_block(target, window, cx);
+                }
+            }
+            BlockOutcome::InsertNew(tpl) => {
+                self.insert_template_after(
+                    Some(target),
+                    &tpl,
+                    fmt != BlockFormat::HorizontalRule,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn insert_template_after(
+        &mut self,
+        after: Option<usize>,
+        tpl: &str,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_ix = self.doc.insert_block_after(after, tpl);
+        self.splice_heights(new_ix, 0, 1);
+        self.parsed_cache.clear();
+        if tpl.contains('#') {
+            self.headings = self.doc.headings(512);
+        } else {
+            for h in &mut self.headings {
+                if h.block >= new_ix {
+                    h.block += 1;
+                }
+            }
+        }
+        self.selected_block = Some(new_ix);
+        self.scroll_handle
+            .scroll_to_item(new_ix, ScrollStrategy::Center);
+        if activate {
+            self.activate_block(new_ix, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 直接把新正文写回第 `ix` 块（保留原有空行分隔符并增量更新行高与大纲）。
+    fn commit_block_body(&mut self, ix: usize, new_body: &str, cx: &mut Context<Self>) {
+        if ix >= self.doc.block_count() {
+            return;
+        }
+        let raw = self.doc.block_text(ix);
+        let body = raw.trim_end_matches(&['\n', '\r'][..]);
+        let separator = &raw[body.len()..];
+        let new_text = if separator.is_empty() {
+            format!("{new_body}\n\n")
+        } else {
+            format!("{new_body}{separator}")
+        };
+        let old_has_hash = raw.contains('#');
+        let new_has_hash = new_text.contains('#');
+        if let Some(edit) = self.doc.replace_block(ix, &new_text) {
+            self.splice_heights(ix, 1, edit.new_blocks);
+            self.parsed_cache.clear();
+            if old_has_hash || new_has_hash {
+                self.headings = self.doc.headings(512);
+            } else if edit.new_blocks != 1 {
+                let delta = edit.new_blocks as isize - 1;
+                for h in &mut self.headings {
+                    if h.block > ix {
+                        h.block = h.block.saturating_add_signed(delta);
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+
     // ------------------------------------------------------------ 增量行高与 AST 缓存
+
+    fn display_height_for(&self, ix: usize, base_h: f32) -> f32 {
+        match self.view_mode {
+            ViewMode::Live => base_h,
+            ViewMode::Split => (base_h * 1.18 + 14.0).max(52.0),
+            ViewMode::Source => {
+                let lines = self
+                    .doc
+                    .blocks
+                    .get(ix)
+                    .map(|b| (b.len() / 84).max(1))
+                    .unwrap_or(1);
+                (base_h.max((lines as f32) * 19.0 + 28.0)).min(420.0)
+            }
+        }
+    }
 
     fn rebuild_all_heights(&mut self) {
         self.base_heights = self.doc.estimate_all_heights();
         let active = self.active_block;
         let mut sizes = Vec::with_capacity(self.base_heights.len());
         for (i, &base_h) in self.base_heights.iter().enumerate() {
+            let disp = self.display_height_for(i, base_h);
             let h = if Some(i) == active {
-                self.active_height_for(i, base_h)
+                self.active_height_for(i, disp)
             } else {
-                base_h
+                disp
             };
             sizes.push(Size::new(px(0.0), px(h)));
         }
@@ -486,8 +1043,9 @@ impl EditorView {
         let mut new_sizes = Vec::with_capacity(new_count);
         for k in 0..new_count {
             let h = self.doc.estimate_single_height(ix + k);
+            let disp = self.display_height_for(ix + k, h);
             new_base.push(h);
-            new_sizes.push(Size::new(px(0.0), px(h)));
+            new_sizes.push(Size::new(px(0.0), px(disp)));
         }
         let end = (ix + old_count).min(self.base_heights.len());
         self.base_heights.splice(ix..end, new_base);
@@ -527,10 +1085,11 @@ impl EditorView {
         self.last_math_activate = first_latex_in_text(&text).map(|latex| (ix, latex, Instant::now()));
 
         let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
+        let disp_h = self.display_height_for(ix, base_h);
         let lines = text.lines().count().max(1);
         let active_h = ((lines as f32) * 21.0 + 92.0)
             .clamp(140.0, 440.0)
-            .max(base_h);
+            .max(disp_h);
 
         // 用 `&mut *window` 重借用，避免 `&mut Window` 被闭包移走。
         self.input
@@ -596,7 +1155,8 @@ impl EditorView {
         } else {
             // 极端兜底：恢复旧高度。
             let h = self.base_heights.get(ix).copied().unwrap_or(38.0);
-            self.set_item_height(ix, h);
+            let disp_h = self.display_height_for(ix, h);
+            self.set_item_height(ix, disp_h);
         }
 
         if let Some(w) = window {
@@ -717,7 +1277,62 @@ impl EditorView {
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
+        self.replace_open = false;
         self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_search(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        self.search_open = true;
+        self.replace_open = with_replace;
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().replace(['\n', '\r'], "");
+        let replacement = self.replace_input.read(cx).value().replace(['\n', '\r'], "");
+        if query.is_empty() || self.matches.is_empty() {
+            return;
+        }
+        self.commit_active_block(None, cx);
+        let target = self.matches[self.match_cursor.min(self.matches.len() - 1)];
+        if self.doc.replace_first_in_block(target, &query, &replacement) {
+            self.parsed_cache.clear();
+            self.headings = self.doc.headings(512);
+            self.rebuild_all_heights();
+            self.run_search(&query);
+            self.show_toast("✓ 已替换当前命中项（Ctrl+Z 可撤销）", false);
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    fn replace_all_matches(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().replace(['\n', '\r'], "");
+        let replacement = self.replace_input.read(cx).value().replace(['\n', '\r'], "");
+        if query.is_empty() {
+            return;
+        }
+        self.commit_active_block(None, cx);
+        let replaced = self.doc.replace_all(&query, &replacement);
+        if replaced > 0 {
+            self.parsed_cache.clear();
+            self.headings = self.doc.headings(512);
+            self.rebuild_all_heights();
+            self.run_search(&query);
+            self.show_toast(
+                format!("✓ 已全部替换 {} 处（Ctrl+Z 可逐步撤销）", format_commas(replaced)),
+                false,
+            );
+        } else {
+            self.show_toast("未找到可替换的匹配项", false);
+        }
         cx.notify();
     }
 
@@ -746,16 +1361,23 @@ impl EditorView {
         let m = &ev.keystroke.modifiers;
         let cmd = m.control || m.platform;
 
-        // 1) 浮层优先响应 Esc。
+        // 1) 浮层与下拉菜单优先响应 Esc。
         if key == "escape" {
+            if self.open_menu.is_some() {
+                self.open_menu = None;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
             if self.formula_modal.is_some() {
                 self.formula_modal = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
                 return;
             }
-            if self.help_open {
+            if self.help_open || self.about_open {
                 self.help_open = false;
+                self.about_open = false;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
                 return;
@@ -776,9 +1398,37 @@ impl EditorView {
         }
 
         if key == "f1" {
+            self.open_menu = None;
+            self.about_open = false;
             self.help_open = !self.help_open;
             cx.notify();
             return;
+        }
+
+        // Alt + 助记字母快速展开一级菜单（Windows 成熟桌面软件体验）。
+        if m.alt && !cmd {
+            let menu = match (key, m.shift) {
+                ("f", false) => Some(MenuId::File),
+                ("e", false) => Some(MenuId::Edit),
+                ("p", false) => Some(MenuId::Paragraph),
+                ("o", false) => Some(MenuId::Format),
+                ("v", false) => Some(MenuId::View),
+                ("h", false) => Some(MenuId::Help),
+                ("5", true) => {
+                    self.apply_inline_action(InlineFormat::Strike, window, cx);
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(menu_id) = menu {
+                self.open_menu = if self.open_menu == Some(menu_id) {
+                    None
+                } else {
+                    Some(menu_id)
+                };
+                cx.notify();
+                return;
+            }
         }
 
         // 2) 组合快捷键（macOS Cmd / Windows+Linux Ctrl）。
@@ -794,8 +1444,17 @@ impl EditorView {
                         self.save_as(window, cx);
                     }
                 }
-                ("o", _) => self.request_action(PendingAction::Open, window, cx),
-                ("n", _) => self.request_action(PendingAction::New, window, cx),
+                ("o", false) => self.request_action(PendingAction::Open, window, cx),
+                ("o", true) => self.open_folder_dialog(window, cx),
+                ("n", false) => self.request_action(PendingAction::New, window, cx),
+                ("n", true) => self.new_window(cx),
+                ("p", false) => self.print_document(window, cx),
+                ("w", false) => {
+                    if !self.welcome {
+                        self.request_action(PendingAction::GoWelcome, window, cx);
+                    }
+                }
+                ("q", false) => cx.quit(),
                 ("z", false) => {
                     if !self.welcome && self.active_block.is_none() && self.doc.undo() {
                         self.refresh_after_history(cx);
@@ -806,6 +1465,50 @@ impl EditorView {
                     if !self.welcome && self.active_block.is_none() && self.doc.redo() {
                         self.refresh_after_history(cx);
                         self.show_toast("已重做修改", false);
+                    }
+                }
+                ("b", false) => self.apply_inline_action(InlineFormat::Bold, window, cx),
+                ("b", true) => {
+                    if !self.welcome {
+                        self.toolbar_open = !self.toolbar_open;
+                        cx.notify();
+                    }
+                }
+                ("i", false) => self.apply_inline_action(InlineFormat::Italic, window, cx),
+                ("i", true) => self.insert_image_dialog(window, cx),
+                ("k", false) => self.apply_inline_action(InlineFormat::Link, window, cx),
+                ("k", true) => self.apply_block_action(BlockFormat::CodeBlock, window, cx),
+                ("`", false) => self.apply_inline_action(InlineFormat::Code, window, cx),
+                ("m", false) => self.apply_inline_action(InlineFormat::Math, window, cx),
+                ("m", true) => self.apply_block_action(BlockFormat::MathBlock, window, cx),
+                ("q", true) => self.apply_block_action(BlockFormat::Quote, window, cx),
+                ("u", true) => self.apply_block_action(BlockFormat::BulletList, window, cx),
+                ("7", true) => self.apply_block_action(BlockFormat::OrderedList, window, cx),
+                ("x", true) => self.apply_block_action(BlockFormat::TaskList, window, cx),
+                ("t", true) => self.apply_block_action(BlockFormat::Table, window, cx),
+                ("1", false) => self.apply_block_action(BlockFormat::Heading(1), window, cx),
+                ("2", false) => self.apply_block_action(BlockFormat::Heading(2), window, cx),
+                ("3", false) => self.apply_block_action(BlockFormat::Heading(3), window, cx),
+                ("4", false) => self.apply_block_action(BlockFormat::Heading(4), window, cx),
+                ("0", false) => self.apply_block_action(BlockFormat::Paragraph, window, cx),
+                ("/", _) => {
+                    if !self.welcome {
+                        let next = if self.view_mode == ViewMode::Source {
+                            ViewMode::Live
+                        } else {
+                            ViewMode::Source
+                        };
+                        self.set_view_mode(next, cx);
+                    }
+                }
+                ("d", true) => {
+                    if !self.welcome {
+                        let next = if self.view_mode == ViewMode::Split {
+                            ViewMode::Live
+                        } else {
+                            ViewMode::Split
+                        };
+                        self.set_view_mode(next, cx);
                     }
                 }
                 ("l", true) => {
@@ -825,14 +1528,8 @@ impl EditorView {
                         cx.notify();
                     }
                 }
-                ("f", _) => {
-                    if !self.welcome {
-                        self.search_open = true;
-                        let handle = self.search_input.read(cx).focus_handle(cx);
-                        handle.focus(window, cx);
-                        cx.notify();
-                    }
-                }
+                ("f", _) => self.open_search(false, window, cx),
+                ("h", false) => self.open_search(true, window, cx),
                 ("enter", _) => {
                     if !self.welcome {
                         let anchor = self.active_block.or(self.selected_block);
@@ -848,8 +1545,10 @@ impl EditorView {
         if !self.welcome
             && self.active_block.is_none()
             && !self.search_open
+            && self.open_menu.is_none()
             && self.formula_modal.is_none()
             && !self.help_open
+            && !self.about_open
         {
             let count = self.doc.block_count();
             if count == 0 {
@@ -1100,9 +1799,10 @@ impl EditorView {
     ) -> impl IntoElement {
         let key = match action {
             WelcomeAction::Open => 0usize,
-            WelcomeAction::New => 1,
-            WelcomeAction::Showcase => 2,
-            WelcomeAction::Stress => 3,
+            WelcomeAction::OpenFolder => 1,
+            WelcomeAction::New => 2,
+            WelcomeAction::Showcase => 3,
+            WelcomeAction::Stress => 4,
         };
         let (bg, border, title_fg, desc_fg) = if primary {
             (t.accent, t.accent_bar, 0xFFFF_FFFF, 0xE0E7_FF)
@@ -1112,7 +1812,7 @@ impl EditorView {
 
         div()
             .id(("welcome-btn", key))
-            .w(px(210.0))
+            .w(px(196.0))
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -1131,6 +1831,7 @@ impl EditorView {
             })
             .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| match action {
                 WelcomeAction::Open => this.open_dialog_now(window, cx),
+                WelcomeAction::OpenFolder => this.open_folder_dialog(window, cx),
                 WelcomeAction::New => this.new_document_now(window, cx),
                 WelcomeAction::Showcase => this.load_showcase_now(window, cx),
                 WelcomeAction::Stress => this.load_stress_now(window, cx),
@@ -1164,67 +1865,8 @@ impl EditorView {
             .flex()
             .flex_col()
             .bg(rgb(t.bg_canvas))
-            // 顶部极简主题栏
-            .child(
-                div()
-                    .h(px(TITLEBAR_HEIGHT))
-                    .w_full()
-                    .px(px(16.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .bg(rgb(t.bg_frame))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgb(t.accent))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFF_FFFF))
-                                    .child("V"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child("Velo-MD"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("welcome-theme-toggle")
-                            .h(px(24.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(rgb(t.border_hairline))
-                            .bg(rgb(t.bg_elevated))
-                            .text_size(px(11.0))
-                            .text_color(rgb(t.text_secondary))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.dark = !this.dark;
-                                cx.notify();
-                            }))
-                            .child(if self.dark { "☀ 暖白纸感" } else { "☾ 暗黑极客" }),
-                    ),
-            )
+            // 顶部统一桌面菜单栏（启动即支持「文件(F)」完整操作）
+            .child(self.menubar_header(cx))
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             // 主视觉启动台
             .child(
@@ -1293,6 +1935,15 @@ impl EditorView {
                                 cx,
                             ))
                             .child(self.welcome_card(
+                                "CTRL+SHIFT+O",
+                                "打开工作区文件夹",
+                                "在左侧文件树浏览并切换多篇文稿",
+                                false,
+                                WelcomeAction::OpenFolder,
+                                t,
+                                cx,
+                            ))
+                            .child(self.welcome_card(
                                 "CTRL+N",
                                 "新建空白文稿",
                                 "立即聚焦编辑块，支持实时公式",
@@ -1304,7 +1955,7 @@ impl EditorView {
                             .child(self.welcome_card(
                                 "SHOWCASE",
                                 "打开交互演示文稿",
-                                "体验表格、任务框、代码复制与 2x 公式",
+                                "体验表格、任务框、分栏与 2x 公式",
                                 false,
                                 WelcomeAction::Showcase,
                                 t,
@@ -1336,62 +1987,122 @@ impl EditorView {
                             .gap(px(16.0))
                             .text_size(px(11.0))
                             .text_color(rgb(t.text_muted))
+                            .child("Alt+F → 文件菜单")
                             .child("单击段落 → 源码卡片")
-                            .child("Esc → 写回重排")
-                            .child("Ctrl+Enter → 下方插块")
+                            .child("Ctrl+Shift+D → 分栏对照")
                             .child("双击公式 → 2x Retina 放大")
-                            .child("Ctrl+F → 全文搜索")
-                            .child("Ctrl+Shift+E → 专注模式"),
+                            .child("Ctrl+P → 印刷级打印/PDF")
+                            .child("Ctrl+H → 查找与替换"),
                     ),
             )
     }
 
-    // ---------------------------------------------------------------- 标题栏与 HUD
+    // ---------------------------------------------------------------- 一级菜单栏、模式胶囊与 HUD
 
-    fn bar_button(
+    fn top_menu_trigger(
         &self,
+        menu: MenuId,
         label: &'static str,
-        which: usize,
+        idx: usize,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_open = self.open_menu == Some(menu);
         div()
-            .id(("bar-btn", which))
-            .h(px(24.0))
-            .px(px(8.0))
+            .id(("top-menu", idx))
+            .w(px(58.0))
+            .h(px(26.0))
             .flex()
             .items_center()
+            .justify_center()
             .rounded(px(5.0))
-            .text_size(px(11.5))
-            .text_color(rgb(t.text_secondary))
+            .bg(rgb(if is_open { t.accent_soft_bg } else { t.bg_frame }))
+            .text_size(px(12.0))
+            .font_weight(if is_open {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(rgb(if is_open {
+                t.accent_bar
+            } else {
+                t.text_primary
+            }))
             .cursor_pointer()
-            .hover(move |s| s.bg(rgb(t.bg_hover)))
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| match which {
-                0 => this.request_action(PendingAction::Open, window, cx),
-                1 => {
-                    let _ = this.save(window, cx);
-                }
-                2 => {
-                    let _ = this.save_as(window, cx);
-                }
-                3 => this.request_action(PendingAction::New, window, cx),
-                4 => {
-                    let anchor = this.active_block.or(this.selected_block);
-                    this.insert_and_edit_after(anchor, window, cx);
-                }
-                5 => {
-                    this.search_open = !this.search_open;
-                    if this.search_open {
-                        let handle = this.search_input.read(cx).focus_handle(cx);
-                        handle.focus(window, cx);
-                    } else {
-                        this.focus_handle.focus(window, cx);
-                    }
+            .hover(move |s| {
+                s.bg(rgb(if is_open {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_hover
+                }))
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if *hovered && this.open_menu.is_some() && this.open_menu != Some(menu) {
+                    this.open_menu = Some(menu);
                     cx.notify();
                 }
-                _ => this.request_action(PendingAction::GoWelcome, window, cx),
+            }))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_menu = if this.open_menu == Some(menu) {
+                    None
+                } else {
+                    Some(menu)
+                };
+                cx.notify();
             }))
             .child(label)
+    }
+
+    fn mode_segment_btn(
+        &self,
+        mode: ViewMode,
+        idx: usize,
+        hint: &'static str,
+        icon_el: AnyElement,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.view_mode == mode;
+        div()
+            .id(("mode-seg", idx))
+            .w(px(30.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .bg(rgb(if active {
+                t.accent_soft_bg
+            } else {
+                t.bg_frame
+            }))
+            .text_color(rgb(if active {
+                t.accent_bar
+            } else {
+                t.text_secondary
+            }))
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(rgb(if active {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_hover
+                }))
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if *hovered {
+                    this.hovered_hint = Some(hint);
+                    cx.notify();
+                } else if this.hovered_hint == Some(hint) {
+                    this.hovered_hint = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.set_view_mode(mode, cx);
+            }))
+            .child(icon_el)
     }
 
     fn telemetry_hud(&self, t: Theme) -> impl IntoElement {
@@ -1399,8 +2110,8 @@ impl EditorView {
         let p99 = self.frame_p99_ms();
         let p99_ok = p99 < 4.5;
         let typst_text = match (self.last_typst_cold_ms, self.last_typst_warm_ms) {
-            (Some(c), Some(w)) => format!("Cold {c:.1}ms · LRU {w:.2}ms"),
-            (Some(c), None) => format!("Cold {c:.1}ms"),
+            (Some(c), Some(w)) => format!("{c:.1}ms/{w:.2}ms"),
+            (Some(c), None) => format!("{c:.1}ms"),
             (None, Some(w)) => format!("LRU {w:.2}ms"),
             (None, None) => "Ready".to_owned(),
         };
@@ -1409,10 +2120,10 @@ impl EditorView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .h(px(25.0))
-            .px(px(11.0))
-            .rounded(px(12.5))
+            .gap(px(6.0))
+            .h(px(24.0))
+            .px(px(9.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(rgb(t.border_hairline))
             .bg(rgb(t.bg_canvas))
@@ -1425,268 +2136,1652 @@ impl EditorView {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(t.text_muted))
-                    .child("Open"),
-            )
-            .child(
-                div()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(t.emerald))
                     .child(format!("{open_ms:.1}ms")),
             )
-            .child(div().w(px(1.0)).h(px(11.0)).bg(rgb(t.border_subtle)))
+            .child(div().w(px(1.0)).h(px(10.0)).bg(rgb(t.border_subtle)))
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .text_color(rgb(t.text_muted))
                     .child("p99"),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if p99_ok { t.text_primary } else { t.amber }))
                     .child(format!("{p99:.2}ms")),
             )
             .child(
                 div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
+                    .px(px(4.0))
+                    .py(px(0.5))
+                    .rounded(px(3.5))
                     .bg(rgb(if p99_ok {
                         t.emerald_soft_bg
                     } else {
                         t.amber_soft_bg
                     }))
-                    .text_size(px(9.5))
+                    .text_size(px(9.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if p99_ok { t.emerald } else { t.amber }))
                     .child("120Hz"),
             )
-            .child(div().w(px(1.0)).h(px(11.0)).bg(rgb(t.border_subtle)))
+            .child(div().w(px(1.0)).h(px(10.0)).bg(rgb(t.border_subtle)))
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(t.text_muted))
-                    .child("Typst"),
-            )
-            .child(
-                div()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(t.accent_bar))
                     .child(typst_text),
             )
     }
 
-    fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn menubar_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
-        let file_label = self
+        let file_name = self
             .doc
             .path()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "未命名文稿.md".to_string());
+            .map(str::to_owned)
+            .or_else(|| self.suggested_save_name.clone())
+            .unwrap_or_else(|| "未命名文稿.md".to_owned());
+        let workspace_prefix = self
+            .workspace_folder
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|w| format!("[{w}] "))
+            .unwrap_or_default();
+        let doc_title = format!("{workspace_prefix}{file_name}");
 
-        div()
-            .h(px(TITLEBAR_HEIGHT))
+        let mut bar = div()
+            .h(px(MENUBAR_HEIGHT))
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .px(px(12.0))
-            .bg(rgb(t.bg_frame))
-            .child(
+            .px(px(10.0))
+            .bg(rgb(t.bg_frame));
+
+        if !self.welcome {
+            let sb_icon = if self.sidebar_open && !self.zen_mode {
+                IconName::PanelLeftClose
+            } else {
+                IconName::PanelLeftOpen
+            };
+            bar = bar.child(
                 div()
                     .id("sidebar-toggle")
-                    .h(px(24.0))
+                    .h(px(26.0))
                     .w(px(26.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(5.0))
-                    .text_size(px(13.0))
                     .text_color(rgb(t.text_secondary))
                     .cursor_pointer()
                     .hover(move |s| s.bg(rgb(t.bg_hover)))
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        this.hovered_hint = if *hovered {
+                            Some("切换左侧边栏 (Ctrl+\\)")
+                        } else {
+                            None
+                        };
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                        this.open_menu = None;
                         this.zen_mode = false;
                         this.sidebar_open = !this.sidebar_open;
                         cx.notify();
                     }))
-                    .child("◧"),
-            )
-            .child(
-                div()
-                    .id("brand-home")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(4.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                    .child(Icon::new(sb_icon).small().text_color(rgb(t.text_secondary))),
+            );
+        }
+
+        // 品牌标识
+        bar = bar.child(
+            div()
+                .id("brand-home")
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(5.0))
+                .bg(rgb(t.accent))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xFFFF_FFFF))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                    if !this.welcome {
                         this.request_action(PendingAction::GoWelcome, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(19.0))
-                            .h(px(19.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(t.accent))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFF_FFFF))
-                            .child("V"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.text_primary))
-                            .child("Velo-MD"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(t.text_muted))
-                    .child("/"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(t.text_primary))
-                    .child(truncate(&file_label, 24)),
-            )
-            .child(if self.doc.is_dirty() {
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(t.amber_soft_bg))
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.amber))
-                    .child("● 未保存")
+                    }
+                }))
+                .child("V"),
+        );
+
+        // 标准桌面一级菜单栏（固定 58px 触发宽 + 2px 间距，确保下拉菜单精准左对齐）
+        bar = bar.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(self.top_menu_trigger(MenuId::File, "文件(F)", 0, t, cx))
+                .child(self.top_menu_trigger(MenuId::Edit, "编辑(E)", 1, t, cx))
+                .child(self.top_menu_trigger(MenuId::Paragraph, "段落(P)", 2, t, cx))
+                .child(self.top_menu_trigger(MenuId::Format, "格式(O)", 3, t, cx))
+                .child(self.top_menu_trigger(MenuId::View, "视图(V)", 4, t, cx))
+                .child(self.top_menu_trigger(MenuId::Help, "帮助(H)", 5, t, cx)),
+        );
+
+        if !self.welcome {
+            let src_color = if self.view_mode == ViewMode::Source {
+                t.accent_bar
             } else {
+                t.text_secondary
+            };
+            let split_color = if self.view_mode == ViewMode::Split {
+                t.accent_bar
+            } else {
+                t.text_secondary
+            };
+            let live_color = if self.view_mode == ViewMode::Live {
+                t.accent_bar
+            } else {
+                t.text_secondary
+            };
+
+            bar = bar
+                .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(rgb(t.border_subtle)))
+                // 参考截图的三态模式切换胶囊：[ ✎ 源码 | ◫ 分栏 | 👁 视图 ]
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(rgb(t.border_subtle))
+                        .bg(rgb(t.bg_canvas))
+                        .child(self.mode_segment_btn(
+                            ViewMode::Source,
+                            0,
+                            "纯源码模式 (Ctrl+/)",
+                            icon_pencil(src_color),
+                            t,
+                            cx,
+                        ))
+                        .child(self.mode_segment_btn(
+                            ViewMode::Split,
+                            1,
+                            "分栏对照模式：左源码 / 右实时预览 (Ctrl+Shift+D)",
+                            icon_split_pane(split_color),
+                            t,
+                            cx,
+                        ))
+                        .child(self.mode_segment_btn(
+                            ViewMode::Live,
+                            2,
+                            "流式视图模式：所见即所得，点击段落切源码",
+                            Icon::new(IconName::Eye)
+                                .small()
+                                .text_color(rgb(live_color))
+                                .into_any_element(),
+                            t,
+                            cx,
+                        )),
+                )
+                // 参考截图顶部快捷图标：+  ?  🔍
+                .child(
+                    div()
+                        .id("hdr-new-doc")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                            this.hovered_hint = if *hovered {
+                                Some("新建空白文稿 (Ctrl+N)")
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                            this.request_action(PendingAction::New, window, cx);
+                        }))
+                        .child(Icon::new(IconName::Plus).small().text_color(rgb(t.text_secondary))),
+                )
+                .child(
+                    div()
+                        .id("hdr-help")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .bg(rgb(if self.help_open {
+                            t.accent_soft_bg
+                        } else {
+                            t.bg_frame
+                        }))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if self.help_open {
+                            t.accent_bar
+                        } else {
+                            t.text_secondary
+                        }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                            this.hovered_hint = if *hovered {
+                                Some("快捷键与交互指南 (F1)")
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                            this.open_menu = None;
+                            this.about_open = false;
+                            this.help_open = !this.help_open;
+                            cx.notify();
+                        }))
+                        .child("?"),
+                )
+                .child(
+                    div()
+                        .id("hdr-search")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .bg(rgb(if self.search_open {
+                            t.accent_soft_bg
+                        } else {
+                            t.bg_frame
+                        }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                            this.hovered_hint = if *hovered {
+                                Some("全文搜索 (Ctrl+F) / 替换 (Ctrl+H)")
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                            if this.search_open {
+                                this.close_search(window, cx);
+                            } else {
+                                this.open_search(false, window, cx);
+                            }
+                        }))
+                        .child(
+                            Icon::new(IconName::Search).small().text_color(rgb(
+                                if self.search_open {
+                                    t.accent_bar
+                                } else {
+                                    t.text_secondary
+                                },
+                            )),
+                        ),
+                );
+        }
+
+        bar = bar.child(div().flex_1());
+
+        if !self.welcome {
+            // 右侧文档标题（对齐参考截图右侧 [Product] Title 风格）
+            bar = bar
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text_primary))
+                                .child(truncate(&doc_title, 26)),
+                        )
+                        .child(if self.doc.is_dirty() {
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(t.amber_soft_bg))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.amber))
+                                .child("● 未保存")
+                        } else {
+                            div()
+                        }),
+                )
+                .child(if self.zen_mode {
+                    div().into_any_element()
+                } else {
+                    self.telemetry_hud(t).into_any_element()
+                });
+        }
+
+        // 主题一键切换
+        let theme_icon = if self.dark {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        bar.child(
+            div()
+                .id("theme-toggle")
+                .h(px(26.0))
+                .w(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(rgb(t.border_hairline))
+                .bg(rgb(t.bg_elevated))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.bg_hover)))
+                .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                    this.hovered_hint = if *hovered {
+                        Some("切换暗黑极客 / 暖白纸感主题 (Ctrl+Shift+L)")
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                }))
+                .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                    this.open_menu = None;
+                    this.dark = !this.dark;
+                    cx.notify();
+                }))
+                .child(Icon::new(theme_icon).small().text_color(rgb(t.text_secondary))),
+        )
+    }
+
+    // ---------------------------------------------------------------- 下拉菜单浮层
+
+    fn menu_item_row(
+        &self,
+        id_key: usize,
+        label: String,
+        shortcut: &'static str,
+        checked: bool,
+        disabled: bool,
+        t: Theme,
+        on_trigger: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fg = if disabled {
+            t.text_muted
+        } else {
+            t.text_primary
+        };
+        let mut row = div()
+            .id(("menu-item", id_key))
+            .w_full()
+            .h(px(28.0))
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .rounded(px(5.0));
+
+        if !disabled {
+            row = row
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.accent_soft_bg)))
+                .on_click(cx.listener(move |this, ev, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    on_trigger(this, ev, window, cx);
+                }));
+        }
+
+        row.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if checked {
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .text_color(rgb(t.accent_bar))
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(fg))
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(t.text_muted))
+                .child(shortcut),
+        )
+        .into_any_element()
+    }
+
+    fn menu_sep(&self, t: Theme) -> AnyElement {
+        div()
+            .w_full()
+            .py(px(4.0))
+            .px(px(8.0))
+            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+            .into_any_element()
+    }
+
+    fn menu_section_header(&self, title: &'static str, t: Theme) -> AnyElement {
+        div()
+            .w_full()
+            .px(px(12.0))
+            .pt(px(4.0))
+            .pb(px(2.0))
+            .text_size(px(9.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(t.text_muted))
+            .child(title)
+            .into_any_element()
+    }
+
+    fn menu_dropdown_overlay(&self, menu: MenuId, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let base_x = if self.welcome { 36.0 } else { 68.0 };
+        let panel_left = base_x
+            + match menu {
+                MenuId::File => 0.0,
+                MenuId::Edit => 60.0,
+                MenuId::Paragraph => 120.0,
+                MenuId::Format => 180.0,
+                MenuId::View => 240.0,
+                MenuId::Help => 300.0,
+            };
+        let no_doc = self.welcome;
+
+        let mut panel = div()
+            .id("menu-dropdown-card")
+            .min_w(px(262.0))
+            .max_w(px(320.0))
+            .p(px(5.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(t.border_subtle))
+            .bg(rgb(t.bg_elevated))
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }));
+
+        match menu {
+            MenuId::File => {
+                panel = panel
+                    .child(self.menu_item_row(
+                        101,
+                        "新建文稿".to_owned(),
+                        "Ctrl+N",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.request_action(PendingAction::New, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        102,
+                        "新建窗口".to_owned(),
+                        "Ctrl+Shift+N",
+                        false,
+                        false,
+                        t,
+                        |this, _, _window, cx| this.new_window(cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        103,
+                        "打开...".to_owned(),
+                        "Ctrl+O",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.request_action(PendingAction::Open, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        104,
+                        "打开文件夹...".to_owned(),
+                        "Ctrl+Shift+O",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.open_folder_dialog(window, cx),
+                        cx,
+                    ));
+
+                if !self.recent_files.is_empty() {
+                    panel = panel.child(self.menu_section_header("最近打开", t));
+                    for (ri, path) in self.recent_files.iter().take(5).enumerate() {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("文档")
+                            .to_owned();
+                        let target = path.clone();
+                        panel = panel.child(self.menu_item_row(
+                            140 + ri,
+                            format!("▸ {}", truncate(&name, 22)),
+                            "",
+                            false,
+                            false,
+                            t,
+                            move |this, _, window, cx| {
+                                this.request_action(
+                                    PendingAction::OpenPath(target.clone()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                            cx,
+                        ));
+                    }
+                    panel = panel.child(self.menu_item_row(
+                        149,
+                        "清空最近打开记录".to_owned(),
+                        "",
+                        false,
+                        false,
+                        t,
+                        |this, _, _window, cx| {
+                            file_io::clear_recent_files(&mut this.recent_files);
+                            this.show_toast("已清空最近打开记录", false);
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+
+                panel = panel
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        105,
+                        "保存".to_owned(),
+                        "Ctrl+S",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            let _ = this.save(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        106,
+                        "另存为...".to_owned(),
+                        "Ctrl+Shift+S",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            let _ = this.save_as(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        107,
+                        "导入 (HTML / CSV / LaTeX / 代码)...".to_owned(),
+                        "",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| {
+                            this.request_action(PendingAction::Import, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_section_header("导出", t))
+                    .child(self.menu_item_row(
+                        108,
+                        "导出为 HTML (.html)...".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.export_html_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        109,
+                        "导出为 Typst 源码 (.typ)...".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.export_typst_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        110,
+                        "导出为纯文本 (.txt)...".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.export_txt_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        111,
+                        "打印 / 另存为 PDF...".to_owned(),
+                        "Ctrl+P",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.print_document(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        112,
+                        "关闭当前文稿".to_owned(),
+                        "Ctrl+W",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.request_action(PendingAction::GoWelcome, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        113,
+                        "退出 Velo-MD".to_owned(),
+                        "Ctrl+Q",
+                        false,
+                        false,
+                        t,
+                        |_this, _, _window, cx| cx.quit(),
+                        cx,
+                    ));
+            }
+            MenuId::Edit => {
+                let can_undo = !no_doc && self.doc.history.can_undo();
+                let can_redo = !no_doc && self.doc.history.can_redo();
+                panel = panel
+                    .child(self.menu_item_row(
+                        201,
+                        "撤销".to_owned(),
+                        "Ctrl+Z",
+                        false,
+                        !can_undo,
+                        t,
+                        |this, _, _window, cx| {
+                            if this.doc.undo() {
+                                this.refresh_after_history(cx);
+                                this.show_toast("已撤销上一步修改", false);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        202,
+                        "重做".to_owned(),
+                        "Ctrl+Y",
+                        false,
+                        !can_redo,
+                        t,
+                        |this, _, _window, cx| {
+                            if this.doc.redo() {
+                                this.refresh_after_history(cx);
+                                this.show_toast("已重做修改", false);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        203,
+                        "复制全文 Markdown".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.commit_active_block(Some(window), cx);
+                            let full = this.doc.full_text();
+                            cx.write_to_clipboard(ClipboardItem::new_string(full));
+                            this.show_toast("✓ 已复制全文 Markdown 到剪贴板", false);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        204,
+                        "在下方插入新段落".to_owned(),
+                        "Ctrl+Enter",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            let anchor = this.active_block.or(this.selected_block);
+                            this.insert_and_edit_after(anchor, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        205,
+                        "删除当前段落块".to_owned(),
+                        "",
+                        false,
+                        no_doc || (self.active_block.is_none() && self.selected_block.is_none()),
+                        t,
+                        |this, _, window, cx| {
+                            if this.active_block.is_some() {
+                                this.delete_active_block(window, cx);
+                            } else if let Some(ix) = this.selected_block {
+                                this.active_block = Some(ix);
+                                this.delete_active_block(window, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        206,
+                        "查找...".to_owned(),
+                        "Ctrl+F",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.open_search(false, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        207,
+                        "查找并替换...".to_owned(),
+                        "Ctrl+H",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.open_search(true, window, cx),
+                        cx,
+                    ));
+            }
+            MenuId::Paragraph => {
+                panel = panel
+                    .child(self.menu_item_row(
+                        301,
+                        "一级标题 (H1)".to_owned(),
+                        "Ctrl+1",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Heading(1), window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        302,
+                        "二级标题 (H2)".to_owned(),
+                        "Ctrl+2",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Heading(2), window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        303,
+                        "三级标题 (H3)".to_owned(),
+                        "Ctrl+3",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Heading(3), window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        304,
+                        "四级标题 (H4)".to_owned(),
+                        "Ctrl+4",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Heading(4), window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        305,
+                        "正文段落".to_owned(),
+                        "Ctrl+0",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Paragraph, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        306,
+                        "围栏代码块".to_owned(),
+                        "Ctrl+Shift+K",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::CodeBlock, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        307,
+                        "独立公式块 ($$)".to_owned(),
+                        "Ctrl+Shift+M",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::MathBlock, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        308,
+                        "引用块 (>)".to_owned(),
+                        "Ctrl+Shift+Q",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Quote, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        309,
+                        "无序列表 (-)".to_owned(),
+                        "Ctrl+Shift+U",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::BulletList, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        310,
+                        "有序列表 (1.)".to_owned(),
+                        "Ctrl+Shift+7",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::OrderedList, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        311,
+                        "任务清单 (- [ ])".to_owned(),
+                        "Ctrl+Shift+X",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::TaskList, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        312,
+                        "插入 GFM 表格".to_owned(),
+                        "Ctrl+Shift+T",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_block_action(BlockFormat::Table, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        313,
+                        "水平分割线 (---)".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.apply_block_action(BlockFormat::HorizontalRule, window, cx)
+                        },
+                        cx,
+                    ));
+            }
+            MenuId::Format => {
+                panel = panel
+                    .child(self.menu_item_row(
+                        401,
+                        "加粗 (**)".to_owned(),
+                        "Ctrl+B",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Bold, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        402,
+                        "斜体 (*)".to_owned(),
+                        "Ctrl+I",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Italic, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        403,
+                        "删除线 (~~)".to_owned(),
+                        "Alt+Shift+5",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Strike, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        404,
+                        "行内代码 (`)".to_owned(),
+                        "Ctrl+`",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Code, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        405,
+                        "行内公式 ($)".to_owned(),
+                        "Ctrl+M",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Math, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        406,
+                        "插入超链接".to_owned(),
+                        "Ctrl+K",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Link, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        407,
+                        "插入本地图片...".to_owned(),
+                        "Ctrl+Shift+I",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.insert_image_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        408,
+                        "清除行内格式".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.apply_inline_action(InlineFormat::Clear, window, cx),
+                        cx,
+                    ));
+            }
+            MenuId::View => {
+                panel = panel
+                    .child(self.menu_item_row(
+                        501,
+                        "流式视图模式 (所见即所得)".to_owned(),
+                        "",
+                        self.view_mode == ViewMode::Live,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| this.set_view_mode(ViewMode::Live, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        502,
+                        "分栏对照模式 (源码 + 预览)".to_owned(),
+                        "Ctrl+Shift+D",
+                        self.view_mode == ViewMode::Split,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| this.set_view_mode(ViewMode::Split, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        503,
+                        "纯源码模式".to_owned(),
+                        "Ctrl+/",
+                        self.view_mode == ViewMode::Source,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| this.set_view_mode(ViewMode::Source, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        504,
+                        "显示左侧边栏".to_owned(),
+                        "Ctrl+\\",
+                        self.sidebar_open && !self.zen_mode,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| {
+                            this.zen_mode = false;
+                            this.sidebar_open = !this.sidebar_open;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        505,
+                        "显示快捷操作工具栏".to_owned(),
+                        "Ctrl+Shift+B",
+                        self.toolbar_open && !self.zen_mode,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| {
+                            this.toolbar_open = !this.toolbar_open;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        506,
+                        "侧边栏：文件树".to_owned(),
+                        "",
+                        self.sidebar_tab == 0,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| {
+                            this.zen_mode = false;
+                            this.sidebar_open = true;
+                            this.sidebar_tab = 0;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        507,
+                        "侧边栏：文档大纲".to_owned(),
+                        "",
+                        self.sidebar_tab == 1,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| {
+                            this.zen_mode = false;
+                            this.sidebar_open = true;
+                            this.sidebar_tab = 1;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        508,
+                        "侧边栏：跳行与指标".to_owned(),
+                        "",
+                        self.sidebar_tab == 2,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| {
+                            this.zen_mode = false;
+                            this.sidebar_open = true;
+                            this.sidebar_tab = 2;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        509,
+                        "专注模式 (Zen Mode)".to_owned(),
+                        "Ctrl+Shift+E",
+                        self.zen_mode,
+                        no_doc,
+                        t,
+                        |this, _, _window, cx| {
+                            this.zen_mode = !this.zen_mode;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        510,
+                        if self.dark {
+                            "切换暖白纸感主题".to_owned()
+                        } else {
+                            "切换暗黑极客主题".to_owned()
+                        },
+                        "Ctrl+Shift+L",
+                        false,
+                        false,
+                        t,
+                        |this, _, _window, cx| {
+                            this.dark = !this.dark;
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+            }
+            MenuId::Help => {
+                panel = panel
+                    .child(self.menu_item_row(
+                        601,
+                        "快捷键与交互指南".to_owned(),
+                        "F1",
+                        self.help_open,
+                        false,
+                        t,
+                        |this, _, _window, cx| {
+                            this.about_open = false;
+                            this.help_open = true;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        602,
+                        "打开交互演示文稿 (Showcase)".to_owned(),
+                        "",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.load_showcase_now(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        603,
+                        "生成 50MB 极限压测文稿".to_owned(),
+                        "",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.load_stress_now(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        604,
+                        "返回欢迎启动台".to_owned(),
+                        "",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.request_action(PendingAction::GoWelcome, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        605,
+                        "关于 Velo-MD".to_owned(),
+                        "",
+                        self.about_open,
+                        false,
+                        t,
+                        |this, _, _window, cx| {
+                            this.help_open = false;
+                            this.about_open = true;
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+            }
+        }
+
+        div()
+            .id("menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .pt(px(MENUBAR_HEIGHT + 2.0))
+            .pl(px(panel_left))
+            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                this.close_menu(cx);
+            }))
+            .child(panel)
+    }
+
+    // ---------------------------------------------------------------- 第二行：常见操作快捷工具栏
+
+    fn tool_btn(
+        &self,
+        id_num: usize,
+        hint: &'static str,
+        disabled: bool,
+        highlighted: bool,
+        icon_el: AnyElement,
+        t: Theme,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut el = div()
+            .id(("tool-btn", id_num))
+            .h(px(26.0))
+            .min_w(px(28.0))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .bg(rgb(if highlighted {
+                t.accent_soft_bg
+            } else {
+                t.bg_sidebar
+            }));
+
+        if !disabled {
+            el = el
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.bg_hover)))
+                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                    if *hovered {
+                        this.hovered_hint = Some(hint);
+                        cx.notify();
+                    } else if this.hovered_hint == Some(hint) {
+                        this.hovered_hint = None;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, ev, window, cx| {
+                    this.open_menu = None;
+                    on_click(this, ev, window, cx);
+                }));
+        }
+
+        el.child(icon_el).into_any_element()
+    }
+
+    fn tool_sep(&self, t: Theme) -> AnyElement {
+        div()
+            .w(px(1.0))
+            .h(px(16.0))
+            .mx(px(4.0))
+            .bg(rgb(t.border_subtle))
+            .into_any_element()
+    }
+
+    /// 常见文件快捷按钮 + Markdown 排版快捷工具栏（对齐参考截图双排紧凑桌面风）。
+    fn quick_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let fg = t.text_secondary;
+        let muted = t.text_muted;
+        let dirty = self.doc.is_dirty();
+        let can_undo = self.doc.history.can_undo();
+        let can_redo = self.doc.history.can_redo();
+        let save_color = if dirty { t.accent_bar } else { fg };
+
+        let right_hint = self.hovered_hint.unwrap_or(match self.view_mode {
+            ViewMode::Live => "流式视图 · 单击段落切源码，Esc 写回",
+            ViewMode::Split => "分栏对照 · 左源码实时同步右预览",
+            ViewMode::Source => "纯源码模式 · 点击任意块直接编辑",
+        });
+
+        div()
+            .h(px(TOOLBAR_HEIGHT))
+            .w_full()
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .bg(rgb(t.bg_sidebar))
+            // Group 1: 高频文件快捷按钮（新建 / 打开 / 打开文件夹 / 保存 / 导出 / 打印）
+            .child(self.tool_btn(
+                1,
+                "新建空白文稿 (Ctrl+N)",
+                false,
+                false,
+                Icon::new(IconName::File).small().text_color(rgb(fg)).into_any_element(),
+                t,
+                |this, _, window, cx| this.request_action(PendingAction::New, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                2,
+                "打开本地文件 (Ctrl+O)",
+                false,
+                false,
+                Icon::new(IconName::FolderOpen)
+                    .small()
+                    .text_color(rgb(fg))
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.request_action(PendingAction::Open, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                3,
+                "打开文件夹到左侧文件树 (Ctrl+Shift+O)",
+                false,
+                self.workspace_folder.is_some() && self.sidebar_tab == 0,
+                Icon::new(IconName::Folder).small().text_color(rgb(fg)).into_any_element(),
+                t,
+                |this, _, window, cx| this.open_folder_dialog(window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                4,
+                "保存文稿 (Ctrl+S)",
+                false,
+                dirty,
+                icon_save_disk(save_color, dirty, t.amber),
+                t,
+                |this, _, window, cx| {
+                    let _ = this.save(window, cx);
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                5,
+                "导出为自包含 HTML（含离线 Typst 公式）",
+                false,
+                false,
+                Icon::new(IconName::ExternalLink)
+                    .small()
+                    .text_color(rgb(fg))
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.export_html_dialog(window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                6,
+                "打印 / 另存为 PDF (Ctrl+P)",
+                false,
+                false,
+                icon_printer(fg),
+                t,
+                |this, _, window, cx| this.print_document(window, cx),
+                cx,
+            ))
+            .child(self.tool_sep(t))
+            // Group 2: 撤销 / 重做（对齐截图 ↶ ↷）
+            .child(self.tool_btn(
+                7,
+                "撤销 (Ctrl+Z)",
+                !can_undo,
+                false,
+                Icon::new(IconName::Undo2)
+                    .small()
+                    .text_color(rgb(if can_undo { fg } else { muted }))
+                    .into_any_element(),
+                t,
+                |this, _, _window, cx| {
+                    if this.doc.undo() {
+                        this.refresh_after_history(cx);
+                        this.show_toast("已撤销上一步修改", false);
+                    }
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                8,
+                "重做 (Ctrl+Y)",
+                !can_redo,
+                false,
+                Icon::new(IconName::Redo2)
+                    .small()
+                    .text_color(rgb(if can_redo { fg } else { muted }))
+                    .into_any_element(),
+                t,
+                |this, _, _window, cx| {
+                    if this.doc.redo() {
+                        this.refresh_after_history(cx);
+                        this.show_toast("已重做修改", false);
+                    }
+                },
+                cx,
+            ))
+            .child(self.tool_sep(t))
+            // Group 3: 文本样式与标题（对齐截图 B I S̶ H）
+            .child(self.tool_btn(
+                9,
+                "加粗 **text** (Ctrl+B)",
+                false,
+                false,
                 div()
-            })
-            .child(div().w(px(6.0)))
-            .child(self.bar_button("打开", 0, t, cx))
-            .child(self.bar_button("新建", 3, t, cx))
-            .child(self.bar_button("保存", 1, t, cx))
-            .child(self.bar_button("另存为", 2, t, cx))
-            .child(self.bar_button("+ 插块", 4, t, cx))
-            .child(self.bar_button("搜索", 5, t, cx))
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(fg))
+                    .child("B")
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.apply_inline_action(InlineFormat::Bold, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                10,
+                "斜体 *text* (Ctrl+I)",
+                false,
+                false,
+                div()
+                    .text_size(px(13.5))
+                    .italic()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(fg))
+                    .child("I")
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.apply_inline_action(InlineFormat::Italic, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                11,
+                "删除线 ~~text~~ (Alt+Shift+5)",
+                false,
+                false,
+                icon_strike_s(fg),
+                t,
+                |this, _, window, cx| this.apply_inline_action(InlineFormat::Strike, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                12,
+                "切换标题层级 H1→H4→正文 (Ctrl+1~4)",
+                false,
+                false,
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(fg))
+                    .child("H")
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::CycleHeading, window, cx),
+                cx,
+            ))
+            .child(self.tool_sep(t))
+            // Group 4: 代码、引用、列表、任务框（对齐截图 </> ❞ •≡ 12≡ ☑）
+            .child(self.tool_btn(
+                13,
+                "围栏代码块 (Ctrl+Shift+K)",
+                false,
+                false,
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(fg))
+                    .child("</>")
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::CodeBlock, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                14,
+                "引用块 > (Ctrl+Shift+Q)",
+                false,
+                false,
+                div()
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(fg))
+                    .child("❞")
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::Quote, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                15,
+                "无序列表 - (Ctrl+Shift+U)",
+                false,
+                false,
+                icon_bullet_list(fg),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::BulletList, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                16,
+                "有序列表 1. (Ctrl+Shift+7)",
+                false,
+                false,
+                icon_ordered_list(fg),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::OrderedList, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                17,
+                "任务清单 - [ ] (Ctrl+Shift+X)",
+                false,
+                false,
+                icon_task_box(fg),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::TaskList, window, cx),
+                cx,
+            ))
+            .child(self.tool_sep(t))
+            // Group 5: 链接、图片、表格、分割线、公式（对齐截图 🔗 🖼 ⊞ — ∑）
+            .child(self.tool_btn(
+                18,
+                "插入超链接 [text](url) (Ctrl+K)",
+                false,
+                false,
+                icon_link_chain(fg),
+                t,
+                |this, _, window, cx| this.apply_inline_action(InlineFormat::Link, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                19,
+                "插入本地图片 (Ctrl+Shift+I)",
+                false,
+                false,
+                Icon::new(IconName::Frame)
+                    .small()
+                    .text_color(rgb(fg))
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.insert_image_dialog(window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                20,
+                "插入 GFM 表格 (Ctrl+Shift+T)",
+                false,
+                false,
+                icon_table_grid(fg),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::Table, window, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                21,
+                "插入水平分割线 ---",
+                false,
+                false,
+                icon_hrule(fg),
+                t,
+                |this, _, window, cx| {
+                    this.apply_block_action(BlockFormat::HorizontalRule, window, cx)
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                22,
+                "插入 Typst / LaTeX 数学公式块 $$ (Ctrl+Shift+M)",
+                false,
+                false,
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.accent_bar))
+                    .child("∑")
+                    .into_any_element(),
+                t,
+                |this, _, window, cx| this.apply_block_action(BlockFormat::MathBlock, window, cx),
+                cx,
+            ))
             .child(div().flex_1())
-            .child(if self.zen_mode {
-                div().into_any_element()
-            } else {
-                self.telemetry_hud(t).into_any_element()
-            })
-            .child(div().w(px(4.0)))
-            // Zen 专注模式
             .child(
                 div()
-                    .id("zen-toggle")
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(if self.zen_mode {
-                        t.accent
-                    } else {
-                        t.border_hairline
-                    }))
-                    .bg(rgb(if self.zen_mode {
-                        t.accent_soft_bg
-                    } else {
-                        t.bg_elevated
-                    }))
-                    .text_size(px(11.0))
-                    .text_color(rgb(if self.zen_mode {
-                        t.accent_bar
-                    } else {
-                        t.text_secondary
-                    }))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                        this.zen_mode = !this.zen_mode;
-                        cx.notify();
-                    }))
-                    .child(if self.zen_mode { "退出专注" } else { "专注" }),
-            )
-            // 快捷键帮助
-            .child(
-                div()
-                    .id("help-toggle")
-                    .h(px(24.0))
-                    .w(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(if self.help_open {
-                        t.accent
-                    } else {
-                        t.border_hairline
-                    }))
-                    .bg(rgb(t.bg_elevated))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.text_secondary))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                        this.help_open = !this.help_open;
-                        cx.notify();
-                    }))
-                    .child("?"),
-            )
-            // 主题切换
-            .child(
-                div()
-                    .id("theme-toggle")
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(t.border_hairline))
-                    .bg(rgb(t.bg_elevated))
-                    .text_size(px(11.0))
-                    .text_color(rgb(t.text_secondary))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                        this.dark = !this.dark;
-                        cx.notify();
-                    }))
-                    .child(if self.dark { "☀ 暖白" } else { "☾ 暗黑" }),
+                    .px(px(6.0))
+                    .text_size(px(10.5))
+                    .text_color(rgb(t.text_muted))
+                    .child(right_hint),
             )
     }
 
-    // ---------------------------------------------------------------- 脏文档确认条与搜索条
+    // ---------------------------------------------------------------- 脏文档确认条与搜索替换条
 
     fn dirty_confirm_bar(&self, action: PendingAction, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
+        let action_save = action.clone();
+        let action_discard = action;
         div()
             .h(px(36.0))
             .w_full()
@@ -1719,7 +3814,7 @@ impl EditorView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                         if this.save(window, cx) {
-                            this.execute_action(action, window, cx);
+                            this.execute_action(action_save.clone(), window, cx);
                         }
                     }))
                     .child("保存并继续"),
@@ -1737,7 +3832,7 @@ impl EditorView {
                     .text_color(rgb(t.danger))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
-                        this.execute_action(action, window, cx);
+                        this.execute_action(action_discard.clone(), window, cx);
                     }))
                     .child("放弃修改"),
             )
@@ -1781,14 +3876,13 @@ impl EditorView {
             )
         };
 
-        div()
-            .h(px(38.0))
+        let mut bar = div()
             .w_full()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
+            .flex_col()
+            .gap(px(6.0))
             .px(px(12.0))
+            .py(px(6.0))
             .bg(rgb(t.bg_sidebar))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
@@ -1801,42 +3895,141 @@ impl EditorView {
             }))
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.accent_bar))
-                    .child("搜索"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .child(Textarea::new(&self.search_input).h(px(28.0))),
-            )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(t.text_muted))
-                    .child(summary),
-            )
-            .child(self.nav_button("↑", -1, t, cx))
-            .child(self.nav_button("↓", 1, t, cx))
-            .child(
-                div()
-                    .id("search-close")
-                    .w(px(22.0))
-                    .h(px(22.0))
+                    .h(px(28.0))
+                    .w_full()
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .rounded(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(t.text_muted))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                        this.close_search(window, cx);
-                    }))
-                    .child("✕"),
-            )
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("search-toggle-replace")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.replace_open = !this.replace_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if self.replace_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(rgb(t.text_muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child("查找"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Textarea::new(&self.search_input).h(px(26.0))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.text_muted))
+                            .child(summary),
+                    )
+                    .child(self.nav_button("↑", -1, t, cx))
+                    .child(self.nav_button("↓", 1, t, cx))
+                    .child(
+                        div()
+                            .id("search-close")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_muted))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                this.close_search(window, cx);
+                            }))
+                            .child("✕"),
+                    ),
+            );
+
+        if self.replace_open {
+            bar = bar.child(
+                div()
+                    .h(px(28.0))
+                    .w_full()
+                    .pl(px(28.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_secondary))
+                            .child("替换"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Textarea::new(&self.replace_input).h(px(26.0))),
+                    )
+                    .child(
+                        div()
+                            .id("replace-one-btn")
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_elevated))
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                this.replace_current_match(window, cx);
+                            }))
+                            .child("替换当前"),
+                    )
+                    .child(
+                        div()
+                            .id("replace-all-btn")
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.0))
+                            .bg(rgb(t.accent))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFF_FFFF))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                this.replace_all_matches(window, cx);
+                            }))
+                            .child("全部替换"),
+                    ),
+            );
+        }
+
+        bar
     }
 
     fn nav_button(
@@ -1978,6 +4171,261 @@ impl EditorView {
             .pb(px(10.0));
 
         if tab == 0 {
+            let folder_title = self
+                .workspace_folder
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|s| truncate(s, 16))
+                .unwrap_or_else(|| "未打开文件夹".to_owned());
+
+            list = list.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(3.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_muted))
+                            .child(format!("WORKSPACE · {folder_title}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("sidebar-open-folder-btn")
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(t.bg_elevated))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(t.text_secondary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                        this.open_folder_dialog(window, cx);
+                                    }))
+                                    .child("打开"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-refresh-folder-btn")
+                                    .px(px(5.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(t.bg_elevated))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(t.text_secondary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                        this.refresh_folder_tree(cx);
+                                    }))
+                                    .child("刷新"),
+                            ),
+                    ),
+            );
+
+            if self.workspace_folder.is_none() {
+                list = list.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(rgb(t.border_hairline))
+                        .bg(rgb(t.bg_canvas))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_muted))
+                                .child("尚未打开本地文件夹。打开工作区目录后，可在此快速浏览并切换所有 Markdown 文档。"),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-pick-folder-cta")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(t.accent))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFF_FFFF))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                    this.open_folder_dialog(window, cx);
+                                }))
+                                .child("打开文件夹... (Ctrl+Shift+O)"),
+                        ),
+                );
+            } else if self.folder_entries.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(t.bg_canvas))
+                        .text_size(px(11.0))
+                        .text_color(rgb(t.text_muted))
+                        .child("该文件夹下暂无 Markdown / 文本文件。"),
+                );
+            } else {
+                let current_path = self.doc.path().map(PathBuf::from);
+                for (ei, entry) in self.folder_entries.iter().enumerate().take(400) {
+                    let indent = 6.0 + (entry.depth as f32) * 12.0;
+                    let path_clone = entry.path.clone();
+                    let is_dir = entry.is_dir;
+                    let is_expanded = is_dir && self.expanded_dirs.contains(&entry.path);
+                    let is_current = !is_dir && current_path.as_ref() == Some(&entry.path);
+                    let label = truncate(&entry.name, 22);
+
+                    let icon_el: AnyElement = if is_dir {
+                        Icon::new(if is_expanded {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::FolderClosed
+                        })
+                        .xsmall()
+                        .text_color(rgb(t.amber))
+                        .into_any_element()
+                    } else {
+                        Icon::new(IconName::FileText)
+                            .xsmall()
+                            .text_color(rgb(if is_current {
+                                t.accent_bar
+                            } else {
+                                t.text_muted
+                            }))
+                            .into_any_element()
+                    };
+
+                    list = list.child(
+                        div()
+                            .id(("tree-entry", ei))
+                            .h(px(25.0))
+                            .pl(px(indent))
+                            .pr(px(6.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(if is_current {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_sidebar
+                            }))
+                            .text_size(px(11.5))
+                            .font_weight(if is_current || is_dir {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if is_current {
+                                t.accent_bar
+                            } else if is_dir {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                                if is_dir {
+                                    this.toggle_folder_dir(path_clone.clone(), cx);
+                                } else {
+                                    this.request_action(
+                                        PendingAction::OpenPath(path_clone.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(if is_dir {
+                                Icon::new(if is_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(rgb(t.text_muted))
+                                .into_any_element()
+                            } else {
+                                div().w(px(10.0)).into_any_element()
+                            })
+                            .child(icon_el)
+                            .child(label),
+                    );
+                }
+            }
+
+            if !self.recent_files.is_empty() {
+                list = list.child(
+                    div()
+                        .mt(px(10.0))
+                        .px(px(4.0))
+                        .py(px(3.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text_muted))
+                        .child("RECENT FILES"),
+                );
+                for (ri, rpath) in self.recent_files.iter().take(6).enumerate() {
+                    let rname = rpath
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("文档")
+                        .to_owned();
+                    let target = rpath.clone();
+                    list = list.child(
+                        div()
+                            .id(("recent-sb", ri))
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(5.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_secondary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                                this.request_action(
+                                    PendingAction::OpenPath(target.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .xsmall()
+                                    .text_color(rgb(t.text_muted)),
+                            )
+                            .child(truncate(&rname, 22)),
+                    );
+                }
+            }
+        } else if tab == 1 {
             list = list.child(
                 div()
                     .px(px(6.0))
@@ -1996,7 +4444,7 @@ impl EditorView {
                         .bg(rgb(t.bg_canvas))
                         .text_size(px(11.0))
                         .text_color(rgb(t.text_muted))
-                        .child("当前文档没有 # 标题，可在「跳行与指标」中按比例快速定位。"),
+                        .child("当前文档没有 # 标题，可在「指标」页签中按比例快速定位。"),
                 );
             }
             for (n, heading) in self.headings.iter().enumerate().take(256) {
@@ -2177,8 +4625,9 @@ impl EditorView {
                     .border_1()
                     .border_color(rgb(t.border_hairline))
                     .bg(rgb(t.bg_frame))
-                    .child(self.tab_button("文档大纲", 0, t, cx))
-                    .child(self.tab_button("跳行与指标", 1, t, cx)),
+                    .child(self.tab_button("文件", 0, t, cx))
+                    .child(self.tab_button("大纲", 1, t, cx))
+                    .child(self.tab_button("指标", 2, t, cx)),
             )
             .child(list)
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
@@ -2236,6 +4685,7 @@ impl EditorView {
                         this.visible_window.1.store(range.end, Ordering::Relaxed);
 
                         let current_match_block = this.matches.get(this.match_cursor).copied();
+                        let view_mode = this.view_mode;
 
                         range
                             .map(|ix| {
@@ -2246,38 +4696,263 @@ impl EditorView {
                                     .map(|s| s.height)
                                     .unwrap_or(px(38.0));
 
-                                let inner: AnyElement = if active {
-                                    this.render_active_block(ix, t, cx)
-                                } else {
-                                    this.render_preview_block(
-                                        ix,
-                                        scale_factor,
-                                        current_match_block,
-                                        t,
-                                        cx,
-                                    )
-                                };
-
-                                div()
-                                    .h(row_height)
-                                    .w_full()
-                                    .flex()
-                                    .justify_center()
-                                    .px(px(16.0))
-                                    .child(
+                                match view_mode {
+                                    ViewMode::Live => {
+                                        let inner: AnyElement = if active {
+                                            this.render_active_block(ix, t, cx)
+                                        } else {
+                                            this.render_preview_block(
+                                                ix,
+                                                scale_factor,
+                                                current_match_block,
+                                                t,
+                                                cx,
+                                            )
+                                        };
                                         div()
-                                            .w(px(COLUMN_WIDTH))
-                                            .max_w_full()
-                                            .h_full()
-                                            .child(inner),
-                                    )
-                                    .into_any_element()
+                                            .h(row_height)
+                                            .w_full()
+                                            .flex()
+                                            .justify_center()
+                                            .px(px(16.0))
+                                            .child(
+                                                div()
+                                                    .w(px(COLUMN_WIDTH))
+                                                    .max_w_full()
+                                                    .h_full()
+                                                    .child(inner),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    ViewMode::Source => {
+                                        let inner: AnyElement = if active {
+                                            this.render_active_block(ix, t, cx)
+                                        } else {
+                                            this.render_source_block(
+                                                ix,
+                                                current_match_block,
+                                                t,
+                                                cx,
+                                            )
+                                        };
+                                        div()
+                                            .h(row_height)
+                                            .w_full()
+                                            .flex()
+                                            .justify_center()
+                                            .px(px(16.0))
+                                            .child(
+                                                div()
+                                                    .w(px(SOURCE_COLUMN_WIDTH))
+                                                    .max_w_full()
+                                                    .h_full()
+                                                    .child(inner),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    ViewMode::Split => {
+                                        let left_el: AnyElement = if active {
+                                            this.render_active_block(ix, t, cx)
+                                        } else {
+                                            this.render_source_block(
+                                                ix,
+                                                current_match_block,
+                                                t,
+                                                cx,
+                                            )
+                                        };
+                                        let right_el: AnyElement = if active {
+                                            let draft = this.input.read(cx).value().to_string();
+                                            this.render_live_draft_preview(
+                                                ix,
+                                                &draft,
+                                                scale_factor,
+                                                t,
+                                                cx,
+                                            )
+                                        } else {
+                                            this.render_preview_block(
+                                                ix,
+                                                scale_factor,
+                                                current_match_block,
+                                                t,
+                                                cx,
+                                            )
+                                        };
+                                        div()
+                                            .h(row_height)
+                                            .w_full()
+                                            .px(px(14.0))
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .child(left_el),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h_full()
+                                                    .bg(rgb(t.border_hairline)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .child(right_el),
+                                            )
+                                            .into_any_element()
+                                    }
+                                }
                             })
                             .collect::<Vec<_>>()
                     },
                 )
                 .track_scroll(&self.scroll_handle),
             )
+    }
+
+    /// 渲染纯源码块卡片（供「纯源码模式」与「分栏对照模式」左侧窗格使用）。
+    fn render_source_block(
+        &self,
+        ix: usize,
+        current_match_block: Option<usize>,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_current_match = current_match_block == Some(ix);
+        let is_search_hit = self.search_open && self.match_set.contains(&ix);
+        let is_selected = self.selected_block == Some(ix);
+        let is_hard = self.doc.hard_splits.get(ix).copied().unwrap_or(false);
+
+        let border_color = if is_current_match {
+            t.accent
+        } else if is_search_hit {
+            t.amber
+        } else if is_selected {
+            t.border_subtle
+        } else {
+            t.border_hairline
+        };
+
+        let raw = if is_hard {
+            truncate(&self.doc.row_text(ix), 240)
+        } else {
+            let body = self.doc.edit_text(ix);
+            if body.trim().is_empty() {
+                "（空白段落 — 点击编辑源码）".to_owned()
+            } else {
+                truncate(&body, 900)
+            }
+        };
+
+        div()
+            .id(("src-row", ix))
+            .w_full()
+            .h_full()
+            .py(px(3.0))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.activate_block(ix, window, cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(rgb(border_color))
+                    .bg(rgb(t.bg_code_card))
+                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                    .cursor_pointer()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(t.text_muted))
+                            .child(format!("#{}", ix + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .line_height(px(19.0))
+                            .text_color(rgb(if is_hard {
+                                t.amber
+                            } else {
+                                t.text_primary
+                            }))
+                            .child(raw),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 分栏对照模式右侧实时草稿渲染：左栏键入时同步渲染富文本与 Typst 公式。
+    fn render_live_draft_preview(
+        &mut self,
+        ix: usize,
+        draft: &str,
+        scale_factor: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let block = markdown::parse_rich_block(draft);
+        let mut container = div()
+            .w_full()
+            .h_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(t.accent_soft_bg))
+            .bg(rgb(t.bg_elevated))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.0))
+            .overflow_hidden();
+
+        if block.nodes.is_empty() {
+            return container
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .italic()
+                        .text_color(rgb(t.text_muted))
+                        .child("实时预览区（在左侧输入 Markdown 或 $LaTeX$ 公式…）"),
+                )
+                .into_any_element();
+        }
+
+        let is_single_math = block.nodes.len() == 1
+            && matches!(block.nodes.first(), Some(RichNode::DisplayMath { .. }));
+        for (node_idx, node) in block.nodes.iter().enumerate() {
+            let el = self.render_rich_node(
+                ix,
+                node_idx,
+                node,
+                scale_factor,
+                is_single_math,
+                t,
+                cx,
+            );
+            container = container.child(el);
+        }
+        container.into_any_element()
     }
 
     /// 渲染激活态源码编辑卡片：自适应高度 + Indigo 指示条 + 快捷动作按钮。
@@ -2295,7 +4970,8 @@ impl EditorView {
             .unwrap_or((0, 0));
         let byte_len = end.saturating_sub(start);
         let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
-        let textarea_h = (self.active_height_for(ix, base_h) - 56.0).max(76.0);
+        let disp_h = self.display_height_for(ix, base_h);
+        let textarea_h = (self.active_height_for(ix, disp_h) - 56.0).max(76.0);
 
         div()
             .id(("active-card", ix))
@@ -2320,8 +4996,10 @@ impl EditorView {
                 let key = ev.keystroke.key.as_str();
                 let cmd = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
                 if key == "escape" {
+                    cx.stop_propagation();
                     this.commit_active_block(Some(window), cx);
                 } else if key == "enter" && cmd {
+                    cx.stop_propagation();
                     let committed = this.commit_active_block(None, cx);
                     this.insert_and_edit_after(committed, window, cx);
                 }
@@ -3477,18 +6155,18 @@ impl EditorView {
     fn help_modal_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let rows = [
-            ("单击段落 / Enter", "进入块级源码卡片（原生承接中日韩 IME）"),
-            ("Esc / 点击画布空白", "写回 Rope 并即时渲染富文本与公式"),
-            ("Ctrl / Cmd + Enter", "写回当前块并在下方无缝新建并聚焦下一段"),
+            ("Alt + F / E / P / O / V / H", "快速展开一级菜单：文件 / 编辑 / 段落 / 格式 / 视图 / 帮助"),
+            ("Ctrl + N / Shift+N", "新建空白文稿 / 新建独立桌面窗口"),
+            ("Ctrl + O / Shift+O", "打开本地文件 / 打开工作区文件夹（左侧文件树）"),
+            ("Ctrl + S / Shift+S", "原子保存（.tmp → sync_all → rename）/ 另存为"),
+            ("Ctrl + P", "生成 A4 印刷级预览（离线 4x Typst 公式）并打印 / 另存 PDF"),
+            ("Ctrl + /  或  Ctrl+Shift+D", "切换纯源码模式 / 左右分栏实时对照模式"),
+            ("Ctrl + B / I / K / M", "行内加粗 / 斜体 / 插入超链接 / 行内数学公式"),
+            ("Ctrl + 1~4 / Ctrl + 0", "快速切换一级~四级标题与正文段落"),
+            ("Ctrl + F / Ctrl + H", "打开全文搜索 / 查找并替换（全部支持撤销）"),
+            ("单击段落 / Esc / Ctrl+Enter", "切源码卡片 / 写回渲染 / 下方无缝插块"),
             ("双击公式 / 点 🔍 2x", "打开 2x Retina 高分屏 BGRA 放大灯箱"),
-            ("点击任务框 ☐ / ☑", "直接原地切换任务状态（支持撤销）"),
-            ("↑ / ↓ 方向键（预览态）", "上下移动选中块并平滑滚动定位"),
-            ("Ctrl / Cmd + F", "打开全文搜索条（Enter 下一处，Shift+Enter 上一处）"),
-            ("Ctrl / Cmd + S / Shift+S", "原子保存（.tmp → sync_all → rename）/ 另存为"),
-            ("Ctrl / Cmd + Z / Shift+Z", "块级撤销 / 重做（含拆分与删除块的成组还原）"),
-            ("Ctrl / Cmd + \\", "折叠或展开左侧大纲与压测跳行栏"),
-            ("Ctrl / Cmd + Shift + E", "进入或退出专注阅读/写作模式（Zen Mode）"),
-            ("Ctrl / Cmd + Shift + L", "一键切换暗黑极客 / 暖白纸感双主题"),
+            ("Ctrl + Shift + E / L / B", "专注模式 / 明暗双主题 / 显隐快捷工具栏"),
         ];
 
         let mut body = div().p(px(16.0)).flex().flex_col().gap(px(7.0));
@@ -3595,6 +6273,115 @@ impl EditorView {
             )
     }
 
+    fn about_modal_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        div()
+            .id("about-modal-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(t.backdrop_rgba))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                this.about_open = false;
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("about-modal-card")
+                    .w(px(440.0))
+                    .max_w_full()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .bg(rgb(t.bg_elevated))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .p(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(44.0))
+                                    .h(px(44.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgb(t.accent))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(22.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFF_FFFF))
+                                    .child("V"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child("Velo-MD 0.1.0"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text_secondary))
+                                    .child("50MB 级高性能桌面 Markdown 与 Typst 数学公式编辑器"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.0))
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.bg_canvas))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(spec_kv("UI 引擎", "Rust + GPUI (gpui-kit 0.13)".to_owned(), t.text_primary, t))
+                                    .child(spec_kv("文本底座", "memmap2 + Ropey + 4096B SIMD".to_owned(), t.emerald, t))
+                                    .child(spec_kv("公式管线", "MiTeX + Typst 0.13 + BGRA8 2x".to_owned(), t.accent_bar, t))
+                                    .child(spec_kv("开源协议", "Apache-2.0".to_owned(), t.text_secondary, t)),
+                            )
+                            .child(
+                                div()
+                                    .id("about-close-btn")
+                                    .mt(px(8.0))
+                                    .h(px(28.0))
+                                    .px(px(18.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.accent))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFF_FFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                        this.about_open = false;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("确定"),
+                            ),
+                    ),
+            )
+    }
+
     // ---------------------------------------------------------------- 状态栏
 
     fn statusbar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -3605,7 +6392,11 @@ impl EditorView {
                 t.accent_bar,
                 t.accent_soft_bg,
             ),
-            None => ("PREVIEW · 120Hz".to_owned(), t.emerald, t.emerald_soft_bg),
+            None => match self.view_mode {
+                ViewMode::Live => ("LIVE · 120Hz".to_owned(), t.emerald, t.emerald_soft_bg),
+                ViewMode::Split => ("SPLIT · 120Hz".to_owned(), t.accent_bar, t.accent_soft_bg),
+                ViewMode::Source => ("SOURCE · 120Hz".to_owned(), t.amber, t.amber_soft_bg),
+            },
         };
         let focus_ix = self.active_block.or(self.selected_block).unwrap_or(0);
         let range = self
@@ -3737,6 +6528,14 @@ impl Render for EditorView {
             } else if raw_query != self.last_query {
                 self.run_search(&raw_query);
             }
+            if self.replace_open {
+                let raw_rep = self.replace_input.read(cx).value().to_string();
+                if raw_rep.contains('\n') || raw_rep.contains('\r') {
+                    let cleaned = raw_rep.replace(['\n', '\r'], "");
+                    self.replace_input
+                        .update(cx, |s, cx| s.set_value(cleaned, &mut *window, cx));
+                }
+            }
         }
 
         let root = div()
@@ -3751,7 +6550,15 @@ impl Render for EditorView {
             }));
 
         if self.welcome {
-            let view = root.child(self.welcome_view(cx));
+            let mut view = root.child(self.welcome_view(cx));
+            if let Some(menu) = self.open_menu {
+                view = view.child(self.menu_dropdown_overlay(menu, cx));
+            }
+            if self.help_open {
+                view = view.child(self.help_modal_overlay(cx));
+            } else if self.about_open {
+                view = view.child(self.about_modal_overlay(cx));
+            }
             self.record_frame_us(render_t0.elapsed().as_micros() as u32);
             return view;
         }
@@ -3777,10 +6584,16 @@ impl Render for EditorView {
         };
 
         let mut tree = root
-            .child(self.titlebar(cx))
+            .child(self.menubar_header(cx))
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
 
-        if let Some(action) = self.pending_action {
+        if self.toolbar_open && !self.zen_mode {
+            tree = tree
+                .child(self.quick_toolbar(cx))
+                .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
+        }
+
+        if let Some(action) = self.pending_action.clone() {
             tree = tree
                 .child(self.dirty_confirm_bar(action, cx))
                 .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
@@ -3797,10 +6610,16 @@ impl Render for EditorView {
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             .child(self.statusbar(cx));
 
+        if let Some(menu) = self.open_menu {
+            tree = tree.child(self.menu_dropdown_overlay(menu, cx));
+        }
+
         if let Some(modal) = self.formula_modal.as_ref() {
             tree = tree.child(self.formula_modal_overlay(modal, cx));
         } else if self.help_open {
             tree = tree.child(self.help_modal_overlay(cx));
+        } else if self.about_open {
+            tree = tree.child(self.about_modal_overlay(cx));
         }
 
         self.record_frame_us(render_t0.elapsed().as_micros() as u32);
@@ -4095,4 +6914,250 @@ fn truncate(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+// ---------------------------------------------------------------- 纯 GPUI 单色几何工具栏图标
+
+fn icon_pencil(color: u32) -> AnyElement {
+    div()
+        .text_size(px(13.0))
+        .text_color(rgb(color))
+        .child("✎")
+        .into_any_element()
+}
+
+fn icon_split_pane(color: u32) -> AnyElement {
+    div()
+        .w(px(14.0))
+        .h(px(12.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(rgb(color))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(1.0)).h_full().bg(rgb(color)))
+        .into_any_element()
+}
+
+fn icon_save_disk(color: u32, dirty: bool, dot_color: u32) -> AnyElement {
+    let disk = div()
+        .w(px(13.0))
+        .h(px(13.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(rgb(color))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_between()
+        .py(px(1.0))
+        .child(
+            div()
+                .w(px(7.0))
+                .h(px(3.5))
+                .border_1()
+                .border_color(rgb(color)),
+        )
+        .child(
+            div()
+                .w(px(8.0))
+                .h(px(4.0))
+                .border_1()
+                .border_color(rgb(color)),
+        );
+    if dirty {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(1.0))
+            .child(disk)
+            .child(div().w(px(4.5)).h(px(4.5)).rounded(px(2.5)).bg(rgb(dot_color)))
+            .into_any_element()
+    } else {
+        disk.into_any_element()
+    }
+}
+
+fn icon_printer(color: u32) -> AnyElement {
+    div()
+        .w(px(14.0))
+        .h(px(14.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(8.0))
+                .h(px(3.5))
+                .border_1()
+                .border_color(rgb(color)),
+        )
+        .child(
+            div()
+                .w(px(14.0))
+                .h(px(6.0))
+                .rounded(px(1.5))
+                .border_1()
+                .border_color(rgb(color)),
+        )
+        .child(
+            div()
+                .w(px(8.0))
+                .h(px(4.0))
+                .border_1()
+                .border_color(rgb(color)),
+        )
+        .into_any_element()
+}
+
+fn icon_strike_s(color: u32) -> AnyElement {
+    div()
+        .relative()
+        .w(px(14.0))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(color))
+                .child("S"),
+        )
+        .child(
+            div()
+                .absolute()
+                .w(px(12.0))
+                .h(px(1.5))
+                .bg(rgb(color)),
+        )
+        .into_any_element()
+}
+
+fn icon_bullet_list(color: u32) -> AnyElement {
+    let row = || {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.5))
+            .child(div().w(px(2.5)).h(px(2.5)).rounded(px(1.5)).bg(rgb(color)))
+            .child(div().w(px(9.0)).h(px(1.5)).rounded(px(0.5)).bg(rgb(color)))
+    };
+    div()
+        .w(px(14.0))
+        .h(px(12.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(row())
+        .child(row())
+        .child(row())
+        .into_any_element()
+}
+
+fn icon_ordered_list(color: u32) -> AnyElement {
+    let row = |num: &'static str| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .w(px(5.0))
+                    .text_size(px(7.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(color))
+                    .child(num),
+            )
+            .child(div().w(px(8.0)).h(px(1.5)).rounded(px(0.5)).bg(rgb(color)))
+    };
+    div()
+        .w(px(15.0))
+        .h(px(13.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(row("1"))
+        .child(row("2"))
+        .into_any_element()
+}
+
+fn icon_task_box(color: u32) -> AnyElement {
+    div()
+        .w(px(13.0))
+        .h(px(13.0))
+        .rounded(px(2.5))
+        .border_1()
+        .border_color(rgb(color))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(color))
+        .child("✓")
+        .into_any_element()
+}
+
+fn icon_link_chain(color: u32) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(
+            div()
+                .w(px(7.5))
+                .h(px(5.0))
+                .rounded(px(2.5))
+                .border_1()
+                .border_color(rgb(color)),
+        )
+        .child(div().w(px(3.0)).h(px(1.5)).bg(rgb(color)))
+        .child(
+            div()
+                .w(px(7.5))
+                .h(px(5.0))
+                .rounded(px(2.5))
+                .border_1()
+                .border_color(rgb(color)),
+        )
+        .into_any_element()
+}
+
+fn icon_table_grid(color: u32) -> AnyElement {
+    div()
+        .w(px(14.0))
+        .h(px(12.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(rgb(color))
+        .flex()
+        .flex_col()
+        .child(div().h(px(3.5)).w_full().bg(rgb(color)))
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgb(color))),
+        )
+        .into_any_element()
+}
+
+fn icon_hrule(color: u32) -> AnyElement {
+    div()
+        .w(px(14.0))
+        .h(px(2.0))
+        .rounded(px(1.0))
+        .bg(rgb(color))
+        .into_any_element()
 }

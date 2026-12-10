@@ -11,6 +11,8 @@
 
 mod document;
 mod editor_view;
+mod file_io;
+mod formatting;
 mod markdown;
 mod stress_gen;
 mod theme;
@@ -289,26 +291,31 @@ fn gui(path: Option<PathBuf>) -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let bounds = gpui_kit::Bounds::centered(
-                None,
-                gpui_kit::size(gpui_kit::px(1320.0), gpui_kit::px(860.0)),
-                cx,
-            );
-            let options = gpui_kit::WindowOptions {
-                window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some("Velo-MD".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| EditorView::new(doc, window, cx))
-            })
-            .detach_and_log_err(cx);
+            spawn_editor_window(doc, cx);
         });
 
     Ok(())
+}
+
+/// 打开一个新的独立 Velo-MD 桌面窗口（供启动入口与「文件(F) -> 新建窗口」共用）。
+pub fn spawn_editor_window(doc: Option<Document>, cx: &mut gpui_kit::App) {
+    let bounds = gpui_kit::Bounds::centered(
+        None,
+        gpui_kit::size(gpui_kit::px(1320.0), gpui_kit::px(860.0)),
+        cx,
+    );
+    let options = gpui_kit::WindowOptions {
+        window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("Velo-MD".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| EditorView::new(doc, window, cx))
+    })
+    .detach_and_log_err(cx);
 }
 
 /// 无文件参数时的内置演示文档（2 万段 → 4 万块），用于肉眼验证虚拟滚动。

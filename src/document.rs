@@ -747,6 +747,44 @@ impl Document {
         (hits, total, started.elapsed().as_secs_f64() * 1000.0)
     }
 
+    /// 导出当前文档完整 Markdown 文本（用于复制全文）。
+    pub fn full_text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    /// 在第 `ix` 块内替换首次出现的 `query`（与 `search_blocks` 同规则：含 ASCII 字母时忽略大小写）。
+    pub fn replace_first_in_block(&mut self, ix: usize, query: &str, replacement: &str) -> bool {
+        if query.is_empty() || ix >= self.blocks.len() {
+            return false;
+        }
+        let raw = self.block_text(ix);
+        let Some((pos, len)) = find_first_match(&raw, query) else {
+            return false;
+        };
+        let mut next = String::with_capacity(raw.len() + replacement.len());
+        next.push_str(&raw[..pos]);
+        next.push_str(replacement);
+        next.push_str(&raw[pos + len..]);
+        self.replace_block(ix, &next).is_some()
+    }
+
+    /// 全文查找并替换所有命中项，返回替换总次数（逆序按块写回，保证分块位移不串位且完整入撤销栈）。
+    pub fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let (hits, _, _) = self.search_blocks(query, 20_000);
+        let mut replaced = 0usize;
+        for &ix in hits.iter().rev() {
+            let raw = self.block_text(ix);
+            let (next, count) = replace_all_in_str(&raw, query, replacement);
+            if count > 0 && self.replace_block(ix, &next).is_some() {
+                replaced += count;
+            }
+        }
+        replaced
+    }
+
     #[inline]
     pub fn block_count(&self) -> usize {
         self.blocks.len()
@@ -1539,4 +1577,53 @@ mod tests {
         }
         assert_eq!(rebuilt, bytes, "块拼接必须与全量 Rope 字节 100% 一致");
     }
+
+    #[test]
+    fn find_and_replace_cjk_and_ascii_blocks() {
+        let mut doc = Document::from_bytes("你好 Velo-MD。\n\n再见 velo-md 与 你好世界。\n\n".as_bytes());
+        assert!(doc.replace_first_in_block(0, "velo-md", "VeloMD"));
+        assert!(doc.block_text(0).contains("VeloMD"));
+
+        let count = doc.replace_all("你好", "欢迎");
+        assert_eq!(count, 2);
+        assert!(doc.full_text().contains("欢迎 VeloMD"));
+        assert!(doc.full_text().contains("欢迎世界"));
+    }
+}
+
+fn find_first_match(haystack: &str, query: &str) -> Option<(usize, usize)> {
+    let qbytes = query.as_bytes();
+    if qbytes.is_empty() || haystack.len() < qbytes.len() {
+        return None;
+    }
+    let ascii_ci = qbytes.iter().any(|b| b.is_ascii_alphabetic());
+    if !ascii_ci {
+        return haystack.find(query).map(|pos| (pos, query.len()));
+    }
+    let hbytes = haystack.as_bytes();
+    let limit = hbytes.len() - qbytes.len();
+    for i in 0..=limit {
+        if hbytes[i..i + qbytes.len()].eq_ignore_ascii_case(qbytes)
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + qbytes.len())
+        {
+            return Some((i, qbytes.len()));
+        }
+    }
+    None
+}
+
+fn replace_all_in_str(haystack: &str, query: &str, replacement: &str) -> (String, usize) {
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while let Some((rel, len)) = find_first_match(&haystack[pos..], query) {
+        let abs = pos + rel;
+        out.push_str(&haystack[pos..abs]);
+        out.push_str(replacement);
+        pos = abs + len;
+        count += 1;
+    }
+    out.push_str(&haystack[pos..]);
+    (out, count)
 }
