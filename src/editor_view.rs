@@ -7355,10 +7355,14 @@ impl EditorView {
         let t = self.theme();
         let copy_latex = modal.latex.clone();
         let edit_ix = modal.block_ix;
-        let timing_label = match (modal.compile_ms, modal.cache_hit) {
-            (Some(ms), true) => format!("LRU Hit · {ms:.3}ms"),
-            (Some(ms), false) => format!("Cold 4x · {ms:.2}ms"),
-            (None, _) => "Rendering…".to_owned(),
+        let timing_label = if modal.error.is_some() {
+            "Render Failed".to_owned()
+        } else {
+            match (modal.compile_ms, modal.cache_hit) {
+                (Some(ms), true) => format!("LRU Hit · {ms:.3}ms"),
+                (Some(ms), false) => format!("Cold 4x · {ms:.2}ms"),
+                (None, _) => "Rendering…".to_owned(),
+            }
         };
         let stage_body: AnyElement = if modal.loading {
             div()
@@ -8551,13 +8555,48 @@ fn to_modal_formula_entry(formula: &RenderedFormula, modal_scale: f32) -> Option
     })
 }
 
-/// 提取文本中第一条 `$$...$$` 或 `$...$` 公式源码（供双击公式块与缓存测速用）。
+/// 提取文本中第一条 `$$...$$`、`\[...\]`、` ```math `、`\( ... \)` 或 `$...$` 公式源码（供双击公式块与缓存测速用）。
 fn first_latex_in_text(text: &str) -> Option<String> {
     if let Some(start) = text.find("$$") {
         let after = &text[start + 2..];
         if let Some(end) = after.find("$$") {
             let body = after[..end].trim();
             if !body.is_empty() {
+                return Some(body.to_owned());
+            }
+        }
+    }
+    if let Some(start) = text.find("\\[") {
+        let after = &text[start + 2..];
+        if let Some(end) = after.find("\\]") {
+            let body = after[..end].trim();
+            if !body.is_empty() {
+                return Some(body.to_owned());
+            }
+        }
+    }
+    let trimmed = text.trim();
+    if let Some(first_nl) = trimmed.find('\n') {
+        let head = trimmed[..first_nl].trim();
+        let fence_lang = head
+            .strip_prefix("```")
+            .or_else(|| head.strip_prefix("~~~"))
+            .map(|s| s.split_whitespace().next().unwrap_or(""));
+        if let Some(lang) = fence_lang {
+            if lang.eq_ignore_ascii_case("math") || lang.eq_ignore_ascii_case("katex") {
+                let inner = strip_trailing_closing_fence(&trimmed[first_nl + 1..]);
+                let body = inner.trim();
+                if !body.is_empty() {
+                    return Some(body.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(start) = text.find("\\(") {
+        let after = &text[start + 2..];
+        if let Some(end) = after.find("\\)") {
+            let body = after[..end].trim();
+            if !body.is_empty() && !body.contains('\n') {
                 return Some(body.to_owned());
             }
         }

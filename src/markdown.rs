@@ -154,6 +154,7 @@ fn push_styled(out: &mut Vec<Segment>, text: &str, style: SpanStyle) {
 
 /// 解析单个块。Markdown 控制符在输出里被完全隐藏。
 pub fn parse_block(text: &str) -> Vec<Segment> {
+    let normalized = normalize_latex_delimiters_for_cmark(text);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_MATH);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -164,7 +165,7 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
     // 围栏代码块需要把块内文本攒起来整体输出，而不是逐段染色。
     let mut code: Option<(String, String)> = None;
 
-    for ev in Parser::new_ext(text, opts) {
+    for ev in Parser::new_ext(&normalized, opts) {
         match ev {
             Event::Start(tag) => {
                 if let Tag::CodeBlock(kind) = &tag {
@@ -181,10 +182,19 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
                 // 代码块闭合：栈里已无 CodeBlock，把攒到的正文整体吐出。
                 if code.is_some() && !stack.iter().any(|t| matches!(t, Tag::CodeBlock(_))) {
                     if let Some((lang, body)) = code.take() {
-                        out.push(Segment::CodeBlock {
-                            lang,
-                            code: body.trim_end_matches('\n').to_string(),
-                        });
+                        if is_math_fence_lang(&lang) {
+                            let latex = body.trim().to_string();
+                            out.push(Segment::Math {
+                                hash: math_hash(&latex, true, 0),
+                                latex,
+                                display: true,
+                            });
+                        } else {
+                            out.push(Segment::CodeBlock {
+                                lang,
+                                code: body.trim_end_matches('\n').to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -708,6 +718,205 @@ pub fn collect_block_images<'a>(block: &'a RichBlock, out: &mut Vec<(&'a str, Op
     }
 }
 
+/// 判定围栏代码块的语言标签是否属于专用数学公式围栏（GitHub / Typora / GitLab 约定）。
+fn is_math_fence_lang(lang: &str) -> bool {
+    let tag = lang.split_whitespace().next().unwrap_or("");
+    tag.eq_ignore_ascii_case("math") || tag.eq_ignore_ascii_case("katex")
+}
+
+/// 将 LaTeX 风格定界符 `\[ ... \]` 与 `\( ... \)` 归一化为 `$$ ... $$` 与 `$...$`，
+/// 使 `pulldown-cmark` 能无缝解析 Typora / Pandoc / MathJax / 论文笔记中的公式。
+///
+/// - 跳过围栏代码块（`` ``` `` / `~~~`）、行内反引号代码与已有 `$` / `$$` 公式内部；
+/// - 正确区分双反斜杠换行（如 `\\[4pt]`）与真正的 `\[` 公式起点；
+/// - 不含 `\[` 或 `\(` 的块零分配直接借用返回。
+pub fn normalize_latex_delimiters_for_cmark(text: &str) -> Cow<'_, str> {
+    if !text.contains("\\[") && !text.contains("\\(") {
+        return Cow::Borrowed(text);
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut changed = false;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut code_ticks = 0usize;
+    let mut dollar_delim = 0usize; // 0 = 普通文本, 1 = $...$, 2 = $$...$$
+
+    while i < len {
+        // 1) 行首识别围栏代码块开闭，围栏内原样透传。
+        if at_line_start && code_ticks == 0 && dollar_delim == 0 {
+            let line_end = memchr::memchr(b'\n', &bytes[i..])
+                .map(|rel| i + rel)
+                .unwrap_or(len);
+            let line_raw = &bytes[i..line_end];
+            let line_no_cr = line_raw.strip_suffix(b"\r").unwrap_or(line_raw);
+            let lead_spaces = line_no_cr.iter().take_while(|&&b| b == b' ').count();
+            let trimmed = &line_no_cr[lead_spaces..];
+
+            if let Some((marker, min_len)) = in_fence {
+                if lead_spaces <= 3 {
+                    let run = trimmed.iter().take_while(|&&b| b == marker).count();
+                    if run >= min_len
+                        && trimmed[run..].iter().all(|&b| b == b' ' || b == b'\t')
+                    {
+                        in_fence = None;
+                    }
+                }
+                let next_i = if line_end < len { line_end + 1 } else { len };
+                out.push_str(&text[i..next_i]);
+                i = next_i;
+                at_line_start = true;
+                continue;
+            } else if lead_spaces <= 3 {
+                if let Some(&first) = trimmed.first() {
+                    if first == b'`' || first == b'~' {
+                        let run = trimmed.iter().take_while(|&&b| b == first).count();
+                        if run >= 3 && !(first == b'`' && trimmed[run..].contains(&b'`')) {
+                            in_fence = Some((first, run));
+                            let next_i = if line_end < len { line_end + 1 } else { len };
+                            out.push_str(&text[i..next_i]);
+                            i = next_i;
+                            at_line_start = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 追踪行内反引号代码段，代码段内绝不改写。
+        if dollar_delim == 0 && bytes[i] == b'`' {
+            let mut run = 0usize;
+            while i + run < len && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            out.push_str(&text[i..i + run]);
+            i += run;
+            at_line_start = false;
+            continue;
+        }
+
+        if code_ticks > 0 {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            at_line_start = ch == '\n';
+            continue;
+        }
+
+        // 2.5) 跳过已规范化的 Markdown 图片尖括号目标 `](<...>)`，避免误伤含 `\[` 的 Windows 路径。
+        if dollar_delim == 0 && text[i..].starts_with("](<") {
+            if let Some(rel_end) = text[i + 3..].find(">)") {
+                let next_i = i + 3 + rel_end + 2;
+                out.push_str(&text[i..next_i]);
+                i = next_i;
+                at_line_start = false;
+                continue;
+            }
+        }
+
+        // 3) 追踪已有 `$` / `$$` 公式区，避免改写矩阵内的 `\\[4pt]` 等转义。
+        if bytes[i] == b'$' && !preceded_by_odd_backslashes(bytes, i) {
+            let is_double = i + 1 < len && bytes[i + 1] == b'$';
+            let width = if is_double { 2 } else { 1 };
+            if dollar_delim == 0 {
+                dollar_delim = width;
+            } else if dollar_delim == width {
+                dollar_delim = 0;
+            }
+            out.push_str(&text[i..i + width]);
+            i += width;
+            at_line_start = false;
+            continue;
+        }
+
+        // 4) 普通文本中匹配未转义的 `\[ ... \]` -> `$$ ... $$` 与 `\( ... \)` -> `$...$`。
+        if dollar_delim == 0
+            && bytes[i] == b'\\'
+            && i + 1 < len
+            && !preceded_by_odd_backslashes(bytes, i)
+        {
+            if bytes[i + 1] == b'[' {
+                if let Some(close_pos) = find_closing_latex_delim(bytes, i + 2, b']', true) {
+                    let body = &text[i + 2..close_pos];
+                    if !body.trim().is_empty() {
+                        out.push_str("$$");
+                        out.push_str(body);
+                        out.push_str("$$");
+                        i = close_pos + 2;
+                        at_line_start = false;
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else if bytes[i + 1] == b'(' {
+                if let Some(close_pos) = find_closing_latex_delim(bytes, i + 2, b')', false) {
+                    // `pulldown-cmark` 要求单 `$` 行内公式紧贴首尾无空格，故剥离首尾水平空白。
+                    let body = text[i + 2..close_pos].trim_matches(&[' ', '\t'][..]);
+                    if !body.is_empty() && !body.contains('\n') {
+                        out.push('$');
+                        out.push_str(body);
+                        out.push('$');
+                        i = close_pos + 2;
+                        at_line_start = false;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        at_line_start = ch == '\n';
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn preceded_by_odd_backslashes(bytes: &[u8], idx: usize) -> bool {
+    let mut count = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        count += 1;
+        k -= 1;
+    }
+    count % 2 == 1
+}
+
+fn find_closing_latex_delim(
+    bytes: &[u8],
+    start: usize,
+    close_char: u8,
+    allow_newline: bool,
+) -> Option<usize> {
+    let mut j = start;
+    while j + 1 < bytes.len() {
+        if !allow_newline && bytes[j] == b'\n' {
+            return None;
+        }
+        if bytes[j] == b'\\' && bytes[j + 1] == close_char && !preceded_by_odd_backslashes(bytes, j)
+        {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 /// 多行块级解析：完整支持标题、段落、引用、嵌套列表、任务框、围栏代码块、
 /// GFM 表格、水平分割线、行内/块级公式与 Windows/HTML 图片。
 pub fn parse_rich_block(text: &str) -> RichBlock {
@@ -716,7 +925,8 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
         return RichBlock::default();
     }
 
-    let normalized = normalize_markdown_images_for_cmark(trimmed);
+    let img_normalized = normalize_markdown_images_for_cmark(trimmed);
+    let normalized = normalize_latex_delimiters_for_cmark(&img_normalized);
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_MATH);
@@ -822,10 +1032,17 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                     }
                     Tag::CodeBlock(_) => {
                         if let Some((lang, body)) = code.take() {
-                            nodes.push(RichNode::CodeBlock {
-                                lang,
-                                code: body.trim_end_matches('\n').to_string(),
-                            });
+                            if is_math_fence_lang(&lang) {
+                                let latex = body.trim().to_string();
+                                if !latex.is_empty() {
+                                    nodes.push(RichNode::DisplayMath { latex });
+                                }
+                            } else {
+                                nodes.push(RichNode::CodeBlock {
+                                    lang,
+                                    code: body.trim_end_matches('\n').to_string(),
+                                });
+                            }
                         }
                     }
                     Tag::Paragraph => {
@@ -1651,5 +1868,50 @@ mod tests {
         collect_block_images(&block, &mut imgs);
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].0, r"F:\我的坚果云\Typora\MSF 3rd\1554871479817.png");
+    }
+
+    #[test]
+    fn latex_bracket_paren_and_math_fence_delimiters_parse_as_math() {
+        let block = parse_rich_block(r"\[ \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2} \]");
+        assert_eq!(block.nodes.len(), 1);
+        match &block.nodes[0] {
+            RichNode::DisplayMath { latex } => assert!(latex.contains(r"\sqrt{\pi}")),
+            other => panic!("期望 \\[...\\] 解析为 DisplayMath，实际得到: {other:?}"),
+        }
+
+        let inline = parse_rich_block(r"质能方程 \( E = mc^2 \) 与 \(a^2 + b^2 = c^2\)。");
+        assert_eq!(inline.nodes.len(), 1);
+        match &inline.nodes[0] {
+            RichNode::Paragraph { content } => {
+                let math_items: Vec<&str> = content
+                    .iter()
+                    .filter_map(|item| match item {
+                        InlineItem::Math { latex, display: false } => Some(latex.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(math_items, vec!["E = mc^2", "a^2 + b^2 = c^2"]);
+            }
+            other => panic!("期望 \\(...\\) 解析为行内公式段落，实际得到: {other:?}"),
+        }
+
+        let fenced = parse_rich_block("```math\n\\mathbf{B} = \\nabla \\times \\mathbf{A}\n```");
+        assert_eq!(fenced.nodes.len(), 1);
+        match &fenced.nodes[0] {
+            RichNode::DisplayMath { latex } => assert!(latex.contains(r"\mathbf{B}")),
+            other => panic!("期望 ```math 围栏解析为 DisplayMath，实际得到: {other:?}"),
+        }
+
+        // 代码块与行内反引号中的 `\[...\]` / `\(...\)` 不得被误判为数学公式。
+        let code_block = parse_rich_block("```rust\nlet s = r\"\\[not math\\]\";\n```");
+        assert!(matches!(code_block.nodes.as_slice(), [RichNode::CodeBlock { .. }]));
+
+        let inline_code = parse_rich_block(r"代码 `\(not math\)` 原样保留");
+        match &inline_code.nodes[0] {
+            RichNode::Paragraph { content } => {
+                assert!(content.iter().all(|it| !matches!(it, InlineItem::Math { .. })));
+            }
+            other => panic!("期望普通段落，实际得到: {other:?}"),
+        }
     }
 }

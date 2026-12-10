@@ -1142,6 +1142,14 @@ fn detect_fence_open(line: &[u8]) -> Option<(u8, usize)> {
             }
             Some((b'$', 2))
         }
+        b'\\' if trimmed.starts_with(b"\\[") => {
+            let rest = &trimmed[2..];
+            // 单行公式 `\[E=mc^2\]` 在同行闭合，不进入多行围栏态。
+            if rest.windows(2).any(|w| w == b"\\]") {
+                return None;
+            }
+            Some((b'[', 2))
+        }
         _ => None,
     }
 }
@@ -1162,6 +1170,12 @@ fn is_fence_close(line: &[u8], f: ActiveFence) -> bool {
             && trimmed[run..]
                 .iter()
                 .all(|&b| b == b' ' || b == b'\t')
+    } else if f.marker == b'[' {
+        let mut end = trimmed.len();
+        while end > 0 && (trimmed[end - 1] == b' ' || trimmed[end - 1] == b'\t') {
+            end -= 1;
+        }
+        trimmed[..end].ends_with(b"\\]")
     } else {
         let mut end = trimmed.len();
         while end > 0 && (trimmed[end - 1] == b' ' || trimmed[end - 1] == b'\t') {
@@ -1207,10 +1221,12 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
         let mut just_closed_fence = false;
         let mut just_closed_code = false;
 
-        // 围栏状态机仅在行首可能是 `` ` `` / `~` / `$` / 空格时介入，对 50MB 普通正文近乎零开销。
+        // 围栏状态机仅在行首可能是 `` ` `` / `~` / `$` / `\` / 空格时介入，对 50MB 普通正文近乎零开销。
         if let Some(f) = fence {
             let maybe_close = if f.marker == b'$' {
                 line.len() >= 2 && matches!(line.last(), Some(b'$' | b' ' | b'\t'))
+            } else if f.marker == b'[' {
+                line.len() >= 2 && matches!(line.last(), Some(b']' | b' ' | b'\t'))
             } else {
                 matches!(line.first(), Some(b'`' | b'~' | b' '))
             };
@@ -1218,11 +1234,11 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
                 fence = None;
             } else if line_start == raw_line_start && maybe_close && is_fence_close(line, f) {
                 just_closed_fence = true;
-                just_closed_code = f.marker != b'$';
+                just_closed_code = matches!(f.marker, b'`' | b'~');
                 fence = None;
             } else {
                 // 仍在围栏内部：绝不在 `\n\n` 处截断，仅在超过 4096B 硬上限时按换行切块。
-                let is_code = f.marker != b'$';
+                let is_code = matches!(f.marker, b'`' | b'~');
                 while (i + 1) - pos > MAX_BLOCK_BYTES {
                     let cut = hard_split_point(bytes, pos);
                     blocks.push(BlockInfo {
@@ -1236,7 +1252,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
                 continue;
             }
         } else if line_start == raw_line_start
-            && matches!(line.first(), Some(b'`' | b'~' | b'$' | b' '))
+            && matches!(line.first(), Some(b'`' | b'~' | b'$' | b'\\' | b' '))
         {
             if let Some((marker, min_len)) = detect_fence_open(line) {
                 // 围栏紧跟在正文后（无空行分隔）时，先把前面的正文独立成块，让围栏从新块字节 0 开始。
@@ -1261,7 +1277,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
                         pos = line_start;
                     }
                 }
-                let is_code = marker != b'$';
+                let is_code = matches!(marker, b'`' | b'~');
                 fence = Some(ActiveFence {
                     marker,
                     min_len,
@@ -1317,7 +1333,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
     }
 
     // 尾部：没有段落分隔的剩余部分，同样按上限硬切。
-    let tail_code = fence.is_some_and(|f| f.marker != b'$');
+    let tail_code = fence.is_some_and(|f| matches!(f.marker, b'`' | b'~'));
     while len - pos > MAX_BLOCK_BYTES {
         let cut = hard_split_point(bytes, pos);
         blocks.push(BlockInfo {
