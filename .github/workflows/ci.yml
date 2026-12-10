@@ -73,16 +73,77 @@ jobs:
           if [ "$gen_rc" -ne 0 ]; then exit "$gen_rc"; fi
           exit "$bench_rc"
 
-      - name: Upload Runnable Binary Artifact
+      - name: Step 5 - Package macOS Velo-MD.app Bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS.zip
+          mkdir -p AppIcon.iconset
+          sips -z 16 16     assets/logo.png --out AppIcon.iconset/icon_16x16.png >/dev/null
+          sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_16x16@2x.png >/dev/null
+          sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_32x32.png >/dev/null
+          sips -z 64 64     assets/logo.png --out AppIcon.iconset/icon_32x32@2x.png >/dev/null
+          sips -z 128 128   assets/logo.png --out AppIcon.iconset/icon_128x128.png >/dev/null
+          sips -z 256 256   assets/logo.png --out AppIcon.iconset/icon_128x128@2x.png >/dev/null
+          sips -z 256 256   assets/logo.png --out AppIcon.iconset/icon_256x256.png >/dev/null
+          sips -z 512 512   assets/logo.png --out AppIcon.iconset/icon_256x256@2x.png >/dev/null
+          cp assets/logo.png AppIcon.iconset/icon_512x512.png
+          sips -z 1024 1024 assets/logo.png --out AppIcon.iconset/icon_512x512@2x.png >/dev/null
+          iconutil -c icns AppIcon.iconset -o AppIcon.icns
+
+          mkdir -p Velo-MD.app/Contents/MacOS Velo-MD.app/Contents/Resources
+          cp target/release/velo-md Velo-MD.app/Contents/MacOS/velo-md
+          chmod +x Velo-MD.app/Contents/MacOS/velo-md
+          cp AppIcon.icns Velo-MD.app/Contents/Resources/AppIcon.icns
+
+          cat <<'EOF' > Velo-MD.app/Contents/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Velo-MD</string>
+            <key>CFBundleDisplayName</key>
+            <string>Velo-MD</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.yijinglab.velo-md</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>velo-md</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          ditto -c -k --sequesterRsrc --keepParent Velo-MD.app Velo-MD-macOS.zip
+          ls -lh AppIcon.icns Velo-MD-macOS.zip
+
+      - name: Upload macOS App Bundle Artifact
+        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: velo-md-${{ matrix.os }}
-          path: |
-            target/release/velo-md
-            target/release/velo-md.exe
-          if-no-files-found: ignore
+          name: Velo-MD-macOS
+          path: Velo-MD-macOS.zip
+          if-no-files-found: error
 
-  # 打 v* tag 时把两平台二进制打包发到 GitHub Releases。
+      - name: Upload Windows Executable Artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Velo-MD-Windows
+          path: target/release/velo-md.exe
+          if-no-files-found: error
+
+  # 打 v* tag 时把两平台安装包发到 GitHub Releases。
   # 用 runner 自带的 gh CLI，不引入第三方 action。
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -100,12 +161,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd dist
-          for dir in */; do
-            name="${dir%/}"
-            (cd "$name" && zip -r "../${name}.zip" .)
-          done
-          ls -l ./*.zip
+          mkdir -p release-out
+          if [ -f dist/Velo-MD-macOS/Velo-MD-macOS.zip ]; then
+            cp dist/Velo-MD-macOS/Velo-MD-macOS.zip release-out/Velo-MD-macOS.zip
+          fi
+          if [ -f dist/Velo-MD-Windows/velo-md.exe ]; then
+            cp dist/Velo-MD-Windows/velo-md.exe release-out/velo-md.exe
+            (cd dist/Velo-MD-Windows && zip -r ../../release-out/Velo-MD-Windows.zip velo-md.exe)
+          fi
+          ls -lh release-out/
 
       - name: Publish to GitHub Releases
         shell: bash
@@ -113,7 +177,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
+          gh release create "${GITHUB_REF_NAME}" release-out/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "velo-md ${GITHUB_REF_NAME}" \
+            --title "Velo-MD ${GITHUB_REF_NAME}" \
             --generate-notes

@@ -64,8 +64,8 @@ impl Theme {
             emerald_soft_bg: 0x112925,
             danger: 0xF87171,
             danger_bg: 0x2D161B,
-            amber: 0xFBBF24,
-            amber_soft_bg: 0x2B2212,
+            amber: 0xE58E52,
+            amber_soft_bg: 0x2B1E16,
             backdrop_rgba: 0x0507_0CC8,
         }
     }

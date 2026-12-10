@@ -1,6 +1,12 @@
-# velo-md
+<p align="center">
+  <img src="assets/logo.png" width="112" alt="Velo-MD Logo" />
+</p>
+<h1 align="center">Velo-MD</h1>
 
-一个用 **Rust + GPUI + Ropey + Typst** 打造的 50MB 级高性能 Markdown 与数学公式编辑器。
+<p align="center">
+  一个用 <strong>Rust + GPUI + Ropey + Typst</strong> 打造的 50MB 级高性能 Markdown 与数学公式编辑器
+</p>
+
 目标是「**50MB 文档秒开、120Hz 满帧滚动、点击任意段落原地改源码、印刷级公式毫秒渲染**」。
 
 设计规格见 [`PLAN.md`](PLAN.md)，系统级约束见 [`AGENTS.md`](AGENTS.md)，

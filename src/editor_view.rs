@@ -40,6 +40,10 @@ const MAX_IN_FLIGHT_FORMULAS: usize = 8;
 const FORMULA_VIEW_CACHE_CAP: usize = 1024;
 const FRAME_RING_LEN: usize = 240;
 
+/// 编译期预烘焙的 256×256 BGRA 品牌图标原始像素缓冲（零解码开销，切勿再次 R/B 交换）。
+const APP_ICON_BGRA_256: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/app_icon_256.bgra"));
+
 /// 顶部一级桌面菜单标识（参考 Typora / VS Code 成熟软件体系）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuId {
@@ -105,6 +109,8 @@ struct FormulaModalState {
 }
 
 pub struct EditorView {
+    /// 零延迟预烘焙 256×256 BGRA 品牌图标纹理（欢迎页、顶栏、关于弹窗共享）。
+    app_icon: Arc<RenderImage>,
     doc: Document,
     /// 每块的基础预览高度（逻辑像素），与 `doc.blocks` 等长，支持 O(1) 增量更新。
     base_heights: Vec<f32>,
@@ -217,6 +223,7 @@ impl EditorView {
         }
 
         let mut view = Self {
+            app_icon: load_app_icon(),
             doc,
             base_heights: Vec::new(),
             item_sizes: Rc::new(Vec::new()),
@@ -1934,22 +1941,14 @@ impl EditorView {
                     .gap(px(10.0))
                     .px(px(24.0))
                     .child(
-                        div()
-                            .w(px(52.0))
-                            .h(px(52.0))
-                            .rounded(px(14.0))
-                            .bg(rgb(t.accent))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(26.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFF_FFFF))
-                            .child("V"),
+                        img(self.app_icon.clone())
+                            .w(px(84.0))
+                            .h(px(84.0))
+                            .rounded(px(18.0)),
                     )
                     .child(
                         div()
-                            .mt(px(4.0))
+                            .mt(px(6.0))
                             .text_size(px(30.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(t.text_primary))
@@ -2299,27 +2298,39 @@ impl EditorView {
             );
         }
 
-        // 品牌标识
+        // 品牌标识（固定 88px 宽度：20x20 图标 + VELO-MD 字标，与下拉菜单坐标对齐）
         bar = bar.child(
             div()
                 .id("brand-home")
-                .w(px(20.0))
-                .h(px(20.0))
-                .rounded(px(5.0))
-                .bg(rgb(t.accent))
+                .w(px(88.0))
+                .h(px(26.0))
+                .flex_shrink_0()
+                .px(px(4.0))
+                .rounded(px(6.0))
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xFFFF_FFFF))
+                .gap(px(6.0))
                 .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.bg_hover)))
                 .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
                     if !this.welcome {
                         this.request_action(PendingAction::GoWelcome, window, cx);
                     }
                 }))
-                .child("V"),
+                .child(
+                    img(self.app_icon.clone())
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(5.0)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(t.text_primary))
+                        .child("VELO-MD"),
+                ),
         );
 
         // 标准桌面一级菜单栏（固定 58px 触发宽 + 2px 间距，确保下拉菜单精准左对齐）
@@ -2681,7 +2692,7 @@ impl EditorView {
 
     fn menu_dropdown_overlay(&self, menu: MenuId, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
-        let base_x = if self.welcome { 36.0 } else { 68.0 };
+        let base_x = if self.welcome { 104.0 } else { 136.0 };
         let panel_left = base_x
             + match menu {
                 MenuId::File => 0.0,
@@ -6587,18 +6598,10 @@ impl EditorView {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                div()
-                                    .w(px(44.0))
-                                    .h(px(44.0))
-                                    .rounded(px(12.0))
-                                    .bg(rgb(t.accent))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(22.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFF_FFFF))
-                                    .child("V"),
+                                img(self.app_icon.clone())
+                                    .w(px(56.0))
+                                    .h(px(56.0))
+                                    .rounded(px(13.0)),
                             )
                             .child(
                                 div()
@@ -7085,6 +7088,14 @@ fn split_wrap_chunks(text: &str, max_chars: usize) -> Vec<&str> {
         out.push(&text[start..]);
     }
     out
+}
+
+/// 零延迟包装编译期预烘焙的 256×256 BGRA 品牌图标为 GPUI `RenderImage`（不再做 R/B 交换）。
+fn load_app_icon() -> Arc<RenderImage> {
+    debug_assert_eq!(APP_ICON_BGRA_256.len(), 256 * 256 * 4);
+    let buffer = image::RgbaImage::from_raw(256, 256, APP_ICON_BGRA_256.to_vec())
+        .expect("pre-baked 256x256 BGRA app icon must match buffer length");
+    Arc::new(RenderImage::new([image::Frame::new(buffer)]))
 }
 
 /// 把渲染好的 BGRA 位图包成 GPUI `RenderImage`，并按 2x 超采样换算自然逻辑像素尺寸。
