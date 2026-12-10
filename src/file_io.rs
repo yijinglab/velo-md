@@ -7,8 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
@@ -151,6 +153,298 @@ pub fn is_native_markdown_file(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "md" | "markdown" | "mdown" | "mkd" | "txt"
     )
+}
+
+// ------------------------------------------------------------------ 粘贴 / 拖拽图片落盘
+
+/// 粘贴或转存后的本地图片元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPasteImage {
+    pub alt: String,
+    pub markdown_url: String,
+    pub saved_path: PathBuf,
+}
+
+/// 判断文件路径是否为 Velo-MD 支持嵌入渲染的图片格式。
+pub fn is_supported_image_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+    )
+}
+
+/// 为本地图片路径生成规范 Markdown `(alt, url)`：
+/// - 若文档已保存，且图片位于文档同目录或子目录下，优先输出相对文档目录的路径；
+/// - 若文档尚未保存，且图片位于当前工作区目录下，优先输出相对工作区路径；
+/// - 统一将 `\` 规范化为 `/`，并清理 alt 中会破坏 `![alt](url)` 语法的方括号与换行符。
+pub fn format_local_image_markdown_link(
+    img_path: &Path,
+    doc_path: Option<&Path>,
+    workspace_dir: Option<&Path>,
+) -> (String, String) {
+    let raw_alt = img_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let alt: String = raw_alt
+        .chars()
+        .map(|c| match c {
+            '[' | ']' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .collect();
+    let alt = if alt.trim().is_empty() {
+        "image".to_owned()
+    } else {
+        alt
+    };
+
+    let rel_path = if let Some(dp) = doc_path {
+        dp.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|parent| img_path.strip_prefix(parent).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+    } else {
+        workspace_dir
+            .filter(|ws| !ws.as_os_str().is_empty())
+            .and_then(|ws| img_path.strip_prefix(ws).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+    };
+
+    let url = rel_path
+        .unwrap_or(img_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    (alt, url)
+}
+
+/// 将剪贴板或 Data URI 图片原始字节落盘并返回可直接插入 Markdown 的链接信息。
+///
+/// 目录优先级（写入失败时自动降级到下一候选）：
+/// 1. 当前文档已保存：若同目录已有 `assets/` 且尚无 `<文档名>.assets/`，复用 `assets/`；否则使用 `<文档名>.assets/`（返回相对路径）。
+/// 2. 当前文档未保存但已打开工作区文件夹：写入 `<工作区>/assets/`（返回 `assets/...`）。
+/// 3. 兜底用户数据目录（Windows `%APPDATA%\Velo-MD\user-images` / macOS `~/Library/Application Support/Velo-MD/user-images` / Linux `$XDG_DATA_HOME/velo-md/user-images` / 临时目录，返回绝对路径）。
+pub fn save_pasted_image(
+    raw_bytes: &[u8],
+    raw_ext: &str,
+    transcode_to_png: bool,
+    doc_path: Option<&Path>,
+    workspace_dir: Option<&Path>,
+) -> io::Result<SavedPasteImage> {
+    if raw_bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "剪贴板图片数据为空",
+        ));
+    }
+
+    let (final_bytes, final_ext): (Vec<u8>, String) = if transcode_to_png {
+        match transcode_image_bytes_to_png(raw_bytes) {
+            Some(png_bytes) => (png_bytes, "png".to_owned()),
+            None => (raw_bytes.to_vec(), sanitize_image_ext(raw_ext)),
+        }
+    } else {
+        (raw_bytes.to_vec(), sanitize_image_ext(raw_ext))
+    };
+
+    let stem = next_pasted_image_stem();
+    let file_name = format!("{stem}.{final_ext}");
+
+    let mut candidates: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(4);
+    if let Some(dp) = doc_path {
+        if let Some(parent) = dp.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let doc_stem = sanitize_folder_stem(
+                dp.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("document"),
+            );
+            let assets_dir = parent.join("assets");
+            let doc_assets_name = format!("{doc_stem}.assets");
+            let doc_assets_dir = parent.join(&doc_assets_name);
+            if assets_dir.is_dir() && !doc_assets_dir.exists() {
+                candidates.push((assets_dir, Some("assets".to_owned())));
+            } else {
+                candidates.push((doc_assets_dir, Some(doc_assets_name)));
+            }
+        }
+    } else if let Some(ws) = workspace_dir.filter(|w| !w.as_os_str().is_empty()) {
+        candidates.push((ws.join("assets"), Some("assets".to_owned())));
+    }
+
+    let user_dir = default_pasted_images_dir();
+    let temp_dir = std::env::temp_dir().join("velo-md-images");
+    candidates.push((user_dir.clone(), None));
+    if temp_dir != user_dir {
+        candidates.push((temp_dir, None));
+    }
+
+    let mut last_err: Option<io::Error> = None;
+    for (dir, rel_prefix) in candidates {
+        if let Err(err) = fs::create_dir_all(&dir) {
+            last_err = Some(err);
+            continue;
+        }
+        let mut chosen_name = file_name.clone();
+        let mut file_path = dir.join(&chosen_name);
+        if file_path.exists() {
+            for suffix in 1u32..=999 {
+                let candidate_name = format!("{stem}-{suffix}.{final_ext}");
+                let candidate_path = dir.join(&candidate_name);
+                if !candidate_path.exists() {
+                    chosen_name = candidate_name;
+                    file_path = candidate_path;
+                    break;
+                }
+            }
+        }
+        match fs::write(&file_path, &final_bytes) {
+            Ok(()) => {
+                let markdown_url = match rel_prefix {
+                    Some(prefix) => format!("{prefix}/{chosen_name}"),
+                    None => file_path.to_string_lossy().replace('\\', "/"),
+                };
+                return Ok(SavedPasteImage {
+                    alt: stem,
+                    markdown_url,
+                    saved_path: file_path,
+                });
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| io::Error::other("无法保存剪贴板图片到磁盘")))
+}
+
+fn transcode_image_bytes_to_png(raw_bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(raw_bytes).ok()?;
+    let mut rgba = img.into_rgba8();
+    if rgba.width() > 0 && rgba.height() > 0 && rgba.pixels().all(|px| px.0[3] == 0) {
+        // Windows GDI 32bpp DIB 截图常将保留 alpha 字节填 0，统一修正为不透明。
+        for px in rgba.pixels_mut() {
+            px.0[3] = 255;
+        }
+    }
+    let mut png_buf = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
+        .ok()?;
+    if png_buf.is_empty() {
+        None
+    } else {
+        Some(png_buf)
+    }
+}
+
+fn sanitize_image_ext(raw_ext: &str) -> String {
+    let cleaned = raw_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match cleaned.as_str() {
+        "png" => "png".to_owned(),
+        "jpg" | "jpeg" => "jpg".to_owned(),
+        "gif" => "gif".to_owned(),
+        "webp" => "webp".to_owned(),
+        "bmp" => "bmp".to_owned(),
+        "svg" => "svg".to_owned(),
+        "ico" => "ico".to_owned(),
+        "tif" | "tiff" => "tiff".to_owned(),
+        _ => "png".to_owned(),
+    }
+}
+
+fn sanitize_folder_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "document".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn next_pasted_image_stem() -> String {
+    static PASTE_SEQ: AtomicU32 = AtomicU32::new(0);
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let days = (total_secs / 86_400) as i64;
+    let rem = total_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let millis = dur.subsec_millis();
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "image-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}-{millis:03}{seq:03}"
+    )
+}
+
+/// Howard Hinnant `civil_from_days`：零依赖将 UNIX 天数转换为公历 `(年, 月, 日)`。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+fn default_pasted_images_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("Velo-MD").join("user-images");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Velo-MD")
+                    .join("user-images");
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("velo-md").join("user-images");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("velo-md")
+                    .join("user-images");
+            }
+        }
+    }
+    std::env::temp_dir().join("velo-md-images")
 }
 
 // ------------------------------------------------------------------ 最近打开文件持久化
@@ -1426,5 +1720,129 @@ mod tests {
 
         let _ = fs::remove_file(&html_path);
         let _ = fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn save_pasted_image_creates_doc_assets_and_resolves_for_render() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velo_md_paste_doc_assets_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+        let doc_path = tmp_dir.join("report.md");
+
+        let mut rgba = image::RgbaImage::new(4, 4);
+        for px in rgba.pixels_mut() {
+            px.0 = [16, 185, 129, 255];
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode test png");
+
+        let saved = save_pasted_image(&png_bytes, "png", false, Some(&doc_path), None)
+            .expect("save pasted png");
+        assert!(saved.saved_path.exists(), "落盘图片必须真实存在");
+        assert!(
+            saved.markdown_url.starts_with("report.assets/image-"),
+            "已保存文档应写入 <stem>.assets 目录，实际: {}",
+            saved.markdown_url
+        );
+        assert!(saved.markdown_url.ends_with(".png"));
+
+        let src = crate::image_engine::resolve_image_source(
+            &saved.markdown_url,
+            Some(&doc_path),
+            None,
+        );
+        match &src {
+            crate::image_engine::ImageSource::LocalFile(p) => assert_eq!(p, &saved.saved_path),
+            other => panic!("期望解析为 LocalFile，实际 {other:?}"),
+        }
+        let meta = crate::image_engine::probe_metadata(&src).expect("落盘 PNG 必须可零解码探针");
+        assert_eq!(meta.orig_w, 4);
+        assert_eq!(meta.orig_h, 4);
+        assert_eq!(meta.format_label, "PNG");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn save_pasted_image_transcodes_zero_alpha_bmp_to_opaque_png() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velo_md_paste_bmp_transcode_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp bmp dir");
+
+        // 构造 2x2 全零 alpha 32bpp 图像并同时验证 Windows CF_DIB BMP 转码与全零 alpha 修正。
+        let mut rgba_zero = image::RgbaImage::new(2, 2);
+        for px in rgba_zero.pixels_mut() {
+            px.0 = [255, 0, 0, 0];
+        }
+        let mut zero_png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba_zero)
+            .write_to(&mut Cursor::new(&mut zero_png), image::ImageFormat::Png)
+            .expect("encode zero-alpha png");
+        let fixed_png = transcode_image_bytes_to_png(&zero_png).expect("fix zero-alpha");
+        let decoded_fixed = image::load_from_memory(&fixed_png)
+            .expect("decode fixed png")
+            .into_rgba8();
+        assert!(
+            decoded_fixed.pixels().all(|px| px.0 == [255, 0, 0, 255]),
+            "全零 alpha 图像转码后必须补齐为不透明红色"
+        );
+
+        let mut bmp = Vec::with_capacity(70);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&16u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for _ in 0..4 {
+            bmp.extend_from_slice(&[0, 0, 255, 0]);
+        }
+
+        let saved = save_pasted_image(&bmp, "bmp", true, None, Some(&tmp_dir))
+            .expect("transcode bmp to png");
+        assert!(saved.markdown_url.starts_with("assets/image-"));
+        assert!(saved.markdown_url.ends_with(".png"));
+        let disk_bytes = fs::read(&saved.saved_path).expect("read saved png");
+        assert_eq!(&disk_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory(&disk_bytes)
+            .expect("decode saved png")
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert!(decoded.pixels().all(|px| px.0 == [255, 0, 0, 255]));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn format_local_image_markdown_link_normalizes_paths_and_alt() {
+        let base = std::env::temp_dir().join("velo_md_fmt_link_base");
+        let doc = base.join("notes.md");
+        let img = base.join("assets").join("demo[1].png");
+
+        let (alt, url) = format_local_image_markdown_link(&img, Some(&doc), None);
+        assert_eq!(alt, "demo_1_");
+        assert_eq!(url, "assets/demo[1].png");
+
+        let (alt_ws, url_ws) = format_local_image_markdown_link(&img, None, Some(&base));
+        assert_eq!(alt_ws, "demo_1_");
+        assert_eq!(url_ws, "assets/demo[1].png");
+
+        assert!(is_supported_image_file(Path::new("shot.TIFF")));
+        assert!(is_supported_image_file(Path::new("shot.webp")));
+        assert!(!is_supported_image_file(Path::new("notes.md")));
     }
 }

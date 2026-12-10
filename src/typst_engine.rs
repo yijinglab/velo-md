@@ -212,7 +212,7 @@ const MITEX_SCOPE_TYP: &str = r##"
 #let bmatrix(..args) = _mat-wrap("[", ..args)
 #let Bmatrix(..args) = _mat-wrap("{", ..args)
 #let vmatrix(..args) = _mat-wrap("|", ..args)
-#let Vmatrix(..args) = _mat-wrap("||", ..args)
+#let Vmatrix(..args) = _mat-wrap(sym.bar.v.double, ..args)
 #let smallmatrix(..args) = if args.pos().len() == 0 { $""$ } else { math.inline(math.mat(delim: none, ..args)) }
 #let mitexarray(arg0: "c", ..args) = {
   let pos = args.pos()
@@ -232,7 +232,7 @@ const MITEX_SCOPE_TYP: &str = r##"
   let col-aligns = range(m).map(i => align-map.at(cols-spec.at(calc.min(i, cols-spec.len() - 1)), default: center))
   pad(y: 0.2em, grid(
     columns: m,
-    align: (x, _) => col-aligns.at(x, default: center),
+    align: col-aligns,
     column-gutter: 0.5em,
     row-gutter: 0.45em,
     ..padded.flatten().map(it => if it == none { [] } else { $#it$ })
@@ -286,7 +286,7 @@ const MITEX_SCOPE_TYP: &str = r##"
 
 // 删除线、方框、占位符与间距
 #let mitexnot(it) = math.cancel(angle: 20deg, it)
-#let xcancel = math.cancel
+#let xcancel = math.cancel.with(cross: true)
 #let bcancel = math.cancel.with(inverted: true)
 #let sout = math.cancel.with(angle: 90deg)
 #let boxed(it) = box(stroke: 0.5pt, inset: 5pt, $#it$)
@@ -317,7 +317,7 @@ const MITEX_SCOPE_TYP: &str = r##"
 #let underbar(it) = $underline(#it)$
 
 // 可伸缩带注箭头（零外部包依赖）
-#let _xarrow(sym-arrow, it) = $limits(stretch(#sym-arrow)^(#it))$
+#let _xarrow(arrow_sym, it) = $limits(stretch(#arrow_sym))^(#it)$
 #let xleftarrow(it) = _xarrow(sym.arrow.l, it)
 #let xrightarrow(it) = _xarrow(sym.arrow.r, it)
 #let xLeftarrow(it) = _xarrow(sym.arrow.l.double, it)

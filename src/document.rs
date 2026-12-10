@@ -516,8 +516,9 @@ impl Document {
         })
     }
 
-    /// 在 `ix` 之后插入一个段落块；`None` 表示插到文档开头。返回新块索引。
-    pub fn insert_block_after(&mut self, ix: Option<usize>, text: &str) -> usize {
+    /// 在 `ix` 之后插入一个或多个段落块（兼容多图 / 多段粘贴）；`None` 表示插到文档开头。
+    /// 返回 `(起始新块索引, 实际插入块数)`。
+    pub fn insert_blocks_after(&mut self, ix: Option<usize>, text: &str) -> (usize, usize) {
         let body = text.trim_end_matches(&['\n', '\r'][..]);
         let payload = format!("{body}\n\n");
 
@@ -526,8 +527,11 @@ impl Document {
             None => 0,
         };
 
-        // 复用 replace_span 的插入路径（count = 0），保证块表与 Rope 同步。
-        let _ = self.replace_span(at, 0, &payload);
+        // 复用 replace_span 的插入路径（count = 0），保留真实 new_blocks 以保证撤销/重做一致。
+        let new_count = self
+            .replace_span(at, 0, &payload)
+            .map(|e| e.new_blocks)
+            .unwrap_or(1);
 
         let had_redo = self.history.can_redo();
         self.history.push(EditRecord {
@@ -535,10 +539,15 @@ impl Document {
             old_text: String::new(),
             new_text: payload,
             old_count: 0,
-            new_count: 1,
+            new_count,
         });
         self.bump_revision(had_redo);
-        at
+        (at, new_count)
+    }
+
+    /// 在 `ix` 之后插入一个段落块；`None` 表示插到文档开头。返回新块索引。
+    pub fn insert_block_after(&mut self, ix: Option<usize>, text: &str) -> usize {
+        self.insert_blocks_after(ix, text).0
     }
 
     /// 删除第 `ix` 块；若文档只剩最后一块，则重置为空白可编辑块，确保画布始终可点击。
@@ -1935,6 +1944,30 @@ msf5 >\n\
         assert_eq!(count, 2);
         assert!(doc.full_text().contains("欢迎 VeloMD"));
         assert!(doc.full_text().contains("欢迎世界"));
+    }
+
+    #[test]
+    fn insert_blocks_after_multi_image_roundtrips_undo_redo() {
+        let mut doc = Document::from_bytes("首段内容。\n\n尾段内容。\n\n".as_bytes());
+        assert_eq!(doc.block_count(), 2);
+
+        let (start_ix, inserted) =
+            doc.insert_blocks_after(Some(0), "![a](assets/a.png)\n\n![b](assets/b.png)");
+        assert_eq!(start_ix, 1);
+        assert_eq!(inserted, 2);
+        assert_eq!(doc.block_count(), 4);
+        assert!(doc.block_text(1).contains("![a](assets/a.png)"));
+        assert!(doc.block_text(2).contains("![b](assets/b.png)"));
+
+        assert!(doc.undo(), "undo multi-block insert");
+        assert_eq!(doc.block_count(), 2);
+        assert!(doc.block_text(0).contains("首段内容"));
+        assert!(doc.block_text(1).contains("尾段内容"));
+
+        assert!(doc.redo(), "redo multi-block insert");
+        assert_eq!(doc.block_count(), 4);
+        assert!(doc.block_text(1).contains("![a](assets/a.png)"));
+        assert!(doc.block_text(2).contains("![b](assets/b.png)"));
     }
 }
 

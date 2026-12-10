@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Paste, Textarea, TextareaState};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 use lru::LruCache;
@@ -226,6 +226,8 @@ pub struct EditorView {
     frame_samples: usize,
     /// 双击公式块检测：刚单击激活含公式块时记录 `(block_ix, latex, Instant)`。
     last_math_activate: Option<(usize, String, Instant)>,
+    /// 防重入时间戳：拦截 `Paste` action + `capture_key_down` + 根快捷键冒泡重复触发图片粘贴。
+    last_image_paste_at: Option<Instant>,
     /// 2x Retina 公式放大灯箱。
     formula_modal: Option<FormulaModalState>,
     /// 最近点击「复制代码」的块编号与时间戳，用于短时展示「已复制 ✓」。
@@ -332,6 +334,7 @@ impl EditorView {
             frame_cursor: 0,
             frame_samples: 0,
             last_math_activate: None,
+            last_image_paste_at: None,
             formula_modal: None,
             copied_code_block: None,
             toast: None,
@@ -528,6 +531,7 @@ impl EditorView {
         self.workspace_folder = Some(dir);
         self.sidebar_open = true;
         self.sidebar_tab = 0;
+        self.sidebar_scroll.set_offset(Point::new(px(0.0), px(0.0)));
         self.zen_mode = false;
 
         // 若停留在欢迎页，优先自动打开根目录首篇 Markdown，否则进入空白画布以便立刻浏览左侧文件树。
@@ -740,24 +744,408 @@ impl EditorView {
         }
         let picked = rfd::FileDialog::new()
             .set_title("选择要插入的图片")
-            .add_filter("图片文件", &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"])
+            .add_filter(
+                "图片文件",
+                &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tif", "tiff"],
+            )
             .pick_file();
         let Some(img_path) = picked else {
             return;
         };
-        let alt = img_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("image")
-            .to_owned();
-        let url_path = self
-            .doc
-            .path()
-            .and_then(|p| p.parent())
-            .and_then(|base| img_path.strip_prefix(base).ok())
-            .unwrap_or(img_path.as_path());
-        let url = url_path.to_string_lossy().replace('\\', "/");
+        let (alt, url) = file_io::format_local_image_markdown_link(
+            &img_path,
+            self.doc.path(),
+            self.workspace_folder.as_deref(),
+        );
         self.apply_inline_action(InlineFormat::Image { alt, url }, window, cx);
+    }
+
+    /// 从剪贴板项提取所有可粘贴的图片（优先级：位图数据 -> 复制的本地图片文件 -> Data URI -> 可选单行图片路径）。
+    fn collect_pasted_images_from_item(
+        &self,
+        item: &ClipboardItem,
+        allow_plain_path: bool,
+    ) -> Result<(Vec<(String, String)>, Option<String>), String> {
+        let doc_path = self.doc.path();
+        let ws_dir = self.workspace_folder.as_deref();
+        let mut images: Vec<(String, String)> = Vec::new();
+        let mut saved_dir_hint: Option<String> = None;
+
+        // 1) 系统截图 / 浏览器「复制图像」写入的原始位图（ClipboardEntry::Image）
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry {
+                let bytes = img.bytes();
+                if bytes.is_empty() {
+                    continue;
+                }
+                let (raw_ext, transcode_to_png) = match img.format() {
+                    gpui_kit::ImageFormat::Png => ("png", false),
+                    gpui_kit::ImageFormat::Jpeg => ("jpg", false),
+                    gpui_kit::ImageFormat::Webp => ("webp", false),
+                    gpui_kit::ImageFormat::Gif => ("gif", false),
+                    gpui_kit::ImageFormat::Svg => ("svg", false),
+                    gpui_kit::ImageFormat::Bmp => ("bmp", true),
+                    _ => ("png", true),
+                };
+                let saved = file_io::save_pasted_image(
+                    bytes,
+                    raw_ext,
+                    transcode_to_png,
+                    doc_path,
+                    ws_dir,
+                )
+                .map_err(|err| format!("保存剪贴板图片失败: {err}"))?;
+                if saved_dir_hint.is_none() {
+                    saved_dir_hint = saved
+                        .saved_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned);
+                }
+                images.push((saved.alt, saved.markdown_url));
+            }
+        }
+        if !images.is_empty() {
+            return Ok((images, saved_dir_hint));
+        }
+
+        // 2) 资源管理器 / Finder 复制的本地图片文件（ClipboardEntry::ExternalPaths）
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext_paths) = entry {
+                for path in ext_paths.paths() {
+                    if path.is_file() && file_io::is_supported_image_file(path) {
+                        images.push(file_io::format_local_image_markdown_link(
+                            path, doc_path, ws_dir,
+                        ));
+                    }
+                }
+            }
+        }
+        if !images.is_empty() {
+            return Ok((images, None));
+        }
+
+        // 3) 内联 `data:image/...;base64,...` 文本直接落盘为本地图片文件，避免超长 Base64 污染正文
+        if let Some(text) = item.text() {
+            let trimmed = text.trim();
+            if let Some((ext, bytes)) = image_engine::parse_data_uri_image(trimmed) {
+                let transcode = matches!(ext, "bmp" | "tiff");
+                let saved =
+                    file_io::save_pasted_image(&bytes, ext, transcode, doc_path, ws_dir)
+                        .map_err(|err| format!("保存 Data URI 图片失败: {err}"))?;
+                let hint = saved
+                    .saved_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned);
+                return Ok((vec![(saved.alt, saved.markdown_url)], hint));
+            }
+
+            // 4) 仅在预览态 / 显式粘贴图片时，识别剪贴板里的单行本地图片路径
+            if allow_plain_path
+                && !trimmed.is_empty()
+                && !trimmed.contains('\n')
+                && !trimmed.contains('\r')
+            {
+                let unquoted = unquote_local_image_path(trimmed);
+                let candidate = PathBuf::from(unquoted);
+                let resolved = if candidate.is_file() {
+                    Some(candidate)
+                } else if unquoted.contains("%20") {
+                    let decoded = PathBuf::from(unquoted.replace("%20", " "));
+                    decoded.is_file().then_some(decoded)
+                } else {
+                    None
+                };
+                if let Some(path) = resolved {
+                    if file_io::is_supported_image_file(&path) {
+                        return Ok((
+                            vec![file_io::format_local_image_markdown_link(
+                                &path, doc_path, ws_dir,
+                            )],
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok((Vec::new(), None))
+    }
+
+    /// 将一张或多张已准备好的 `(alt, markdown_url)` 图片插入当前文档并即时触发渲染。
+    fn insert_pasted_images(
+        &mut self,
+        images: Vec<(String, String)>,
+        saved_dir_hint: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        self.open_menu = None;
+        if self.welcome {
+            self.suggested_save_name = None;
+            self.replace_document(Document::from_bytes(b"\n\n"), window, cx);
+        }
+
+        let snippets: Vec<String> = images
+            .iter()
+            .map(|(alt, url)| format!("![{alt}]({url})"))
+            .collect();
+        let payload = snippets.join("\n\n");
+
+        let toast_msg = if images.len() == 1 {
+            if let Some(dir) = saved_dir_hint.as_deref() {
+                format!("✓ 已粘贴图片：{}（已保存至 {dir}）", images[0].0)
+            } else {
+                format!("✓ 已插入图片：{}", images[0].0)
+            }
+        } else if let Some(dir) = saved_dir_hint.as_deref() {
+            format!("✓ 已粘贴 {} 张图片（已保存至 {dir}）", images.len())
+        } else {
+            format!("✓ 已插入 {} 张图片", images.len())
+        };
+
+        if let Some(ix) = self.active_block {
+            let cur_val = self.input.read(cx).value().to_string();
+            if cur_val.trim().is_empty() && self.view_mode == ViewMode::Live {
+                // 空块 + 流式模式：写入后直接提交渲染，用户粘贴截图立刻所见即所得。
+                self.input
+                    .update(cx, |state, cx| state.set_value(payload, &mut *window, cx));
+                self.commit_active_block(Some(window), cx);
+                let landed = self.selected_block.unwrap_or(ix);
+                self.scroll_handle
+                    .scroll_to_item(landed, ScrollStrategy::Center);
+            } else {
+                self.input
+                    .update(cx, |state, cx| state.replace(payload, &mut *window, cx));
+                let next_val = self.input.read(cx).value().to_string();
+                let lines = next_val.lines().count().max(1);
+                let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
+                let active_h = ((lines as f32) * 21.0 + 96.0)
+                    .clamp(140.0, 620.0)
+                    .max(base_h.min(620.0));
+                self.set_item_height(ix, active_h);
+                let handle = self.input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }
+        } else if self.doc.block_count() > 0 {
+            let target = self
+                .selected_block
+                .unwrap_or_else(|| self.doc.block_count().saturating_sub(1))
+                .min(self.doc.block_count().saturating_sub(1));
+            if self.doc.edit_text(target).trim().is_empty() {
+                self.commit_block_body(target, &payload, cx);
+                self.selected_block = Some(target);
+                self.scroll_handle
+                    .scroll_to_item(target, ScrollStrategy::Center);
+            } else {
+                let (new_ix, inserted) = self.doc.insert_blocks_after(Some(target), &payload);
+                self.splice_heights(new_ix, 0, inserted);
+                self.parsed_cache.clear();
+                for h in &mut self.headings {
+                    if h.block >= new_ix {
+                        h.block += inserted;
+                    }
+                }
+                let last_ix = (new_ix + inserted.saturating_sub(1))
+                    .min(self.doc.block_count().saturating_sub(1));
+                self.selected_block = Some(last_ix);
+                self.scroll_handle
+                    .scroll_to_item(new_ix, ScrollStrategy::Center);
+            }
+        }
+
+        if saved_dir_hint.is_some() {
+            self.refresh_folder_tree(cx);
+        }
+        self.show_toast(toast_msg, false);
+        cx.notify();
+    }
+
+    /// 尝试从剪贴板拦截并粘贴图片（供编辑态 `Paste` action / `capture_key_down` / 冒泡兜底调用）。
+    /// 返回 `true` 表示已处理图片（或触发了防重入窗口 / 错误提示），调用方应停止传播；
+    /// 返回 `false` 表示剪贴板中无图片，交由 `Textarea` 原生粘贴纯文本。
+    fn try_paste_image_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(at) = self.last_image_paste_at {
+            if at.elapsed() < Duration::from_millis(80) {
+                return true;
+            }
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        match self.collect_pasted_images_from_item(&item, false) {
+            Ok((images, hint)) if !images.is_empty() => {
+                self.last_image_paste_at = Some(Instant::now());
+                self.insert_pasted_images(images, hint, window, cx);
+                true
+            }
+            Ok(_) => false,
+            Err(err) => {
+                self.last_image_paste_at = Some(Instant::now());
+                self.show_toast(err, true);
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// 通用剪贴板粘贴（预览态 Ctrl/Cmd+V、Shift+Insert、菜单「粘贴 / 粘贴剪贴板图片」）：
+    /// 优先识别图片（含单行本地图片路径），否则按纯文本 / Markdown 段落粘贴。
+    fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if let Some(at) = self.last_image_paste_at {
+            if at.elapsed() < Duration::from_millis(80) {
+                return;
+            }
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            self.show_toast("剪贴板为空", false);
+            cx.notify();
+            return;
+        };
+        match self.collect_pasted_images_from_item(&item, self.active_block.is_none()) {
+            Ok((images, hint)) if !images.is_empty() => {
+                self.last_image_paste_at = Some(Instant::now());
+                self.insert_pasted_images(images, hint, window, cx);
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.last_image_paste_at = Some(Instant::now());
+                self.show_toast(err, true);
+                cx.notify();
+                return;
+            }
+        }
+
+        let Some(raw_text) = item.text() else {
+            return;
+        };
+        let normalized = raw_text.replace("\r\n", "\n");
+        if normalized.is_empty() || self.welcome {
+            return;
+        }
+
+        if let Some(ix) = self.active_block {
+            self.input
+                .update(cx, |state, cx| state.replace(normalized, &mut *window, cx));
+            let next_val = self.input.read(cx).value().to_string();
+            let lines = next_val.lines().count().max(1);
+            let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
+            let active_h = ((lines as f32) * 21.0 + 96.0)
+                .clamp(140.0, 620.0)
+                .max(base_h.min(620.0));
+            self.set_item_height(ix, active_h);
+            let handle = self.input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        if self.doc.block_count() == 0 {
+            return;
+        }
+        let target = self
+            .selected_block
+            .unwrap_or_else(|| self.doc.block_count().saturating_sub(1))
+            .min(self.doc.block_count().saturating_sub(1));
+        if self.doc.edit_text(target).trim().is_empty() {
+            self.commit_block_body(target, &normalized, cx);
+            self.selected_block = Some(target);
+            self.scroll_handle
+                .scroll_to_item(target, ScrollStrategy::Center);
+        } else {
+            let has_hash = normalized.contains('#');
+            let (new_ix, inserted) = self.doc.insert_blocks_after(Some(target), &normalized);
+            self.splice_heights(new_ix, 0, inserted);
+            self.parsed_cache.clear();
+            if has_hash {
+                self.headings = self.doc.headings(512);
+            } else {
+                for h in &mut self.headings {
+                    if h.block >= new_ix {
+                        h.block += inserted;
+                    }
+                }
+            }
+            let last_ix = (new_ix + inserted.saturating_sub(1))
+                .min(self.doc.block_count().saturating_sub(1));
+            self.selected_block = Some(last_ix);
+            self.scroll_handle
+                .scroll_to_item(new_ix, ScrollStrategy::Center);
+        }
+        self.show_toast("✓ 已从剪贴板粘贴内容", false);
+        cx.notify();
+    }
+
+    /// 菜单「格式 -> 从剪贴板粘贴图片」专用入口：若剪贴板无图片则给出明确引导提示。
+    fn paste_image_from_clipboard_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let Some(item) = cx.read_from_clipboard() else {
+            self.show_toast("剪贴板为空，请先截图或复制图片文件", false);
+            cx.notify();
+            return;
+        };
+        match self.collect_pasted_images_from_item(&item, true) {
+            Ok((images, hint)) if !images.is_empty() => {
+                self.last_image_paste_at = Some(Instant::now());
+                self.insert_pasted_images(images, hint, window, cx);
+            }
+            Ok(_) => {
+                self.show_toast(
+                    "剪贴板中未检测到图片（可直接截图或复制图片文件后按 Ctrl+V）",
+                    false,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err, true);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 处理拖放到窗口的外部文件 / 文件夹：图片直接嵌入，文件夹打开到侧栏，其余文档打开/导入。
+    fn handle_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let all = paths.paths();
+        if all.is_empty() {
+            return;
+        }
+        let doc_path = self.doc.path();
+        let ws_dir = self.workspace_folder.as_deref();
+        let mut images = Vec::new();
+        for p in all {
+            if p.is_file() && file_io::is_supported_image_file(p) {
+                images.push(file_io::format_local_image_markdown_link(
+                    p, doc_path, ws_dir,
+                ));
+            }
+        }
+        if !images.is_empty() {
+            self.insert_pasted_images(images, None, window, cx);
+            return;
+        }
+        let first = &all[0];
+        if first.is_dir() {
+            self.set_workspace_folder(first.clone(), window, cx);
+        } else if first.is_file() {
+            self.request_action(PendingAction::OpenPath(first.clone()), window, cx);
+        }
     }
 
     /// 用新文档替换当前文档，并重置所有派生状态。
@@ -825,6 +1213,7 @@ impl EditorView {
                 self.suggested_save_name = None;
                 self.replace_document(doc, window, cx);
                 self.sidebar_tab = 2;
+                self.sidebar_scroll.set_offset(Point::new(px(0.0), px(0.0)));
                 self.show_toast(
                     format!(
                         "50MB 压测已就绪：{} 块 · 加载 {:.1}ms（可切换左侧栏「指标」极速跳行）",
@@ -881,11 +1270,21 @@ impl EditorView {
             .map(str::to_owned)
             .or_else(|| self.suggested_save_name.clone())
             .unwrap_or_else(|| "untitled.md".to_owned());
-        let picked = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("另存为 Markdown")
             .add_filter("Markdown", &["md", "markdown"])
-            .set_file_name(&default_name)
-            .save_file();
+            .set_file_name(&default_name);
+        if let Some(dir) = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_folder.clone())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        let picked = dialog.save_file();
         let Some(path) = picked else {
             return false;
         };
@@ -1615,6 +2014,19 @@ impl EditorView {
                         self.show_toast("已重做修改", false);
                     }
                 }
+                ("v", false) | ("v", true) if !m.alt => {
+                    if !self.help_open
+                        && !self.about_open
+                        && self.formula_modal.is_none()
+                        && self.image_modal.is_none()
+                    {
+                        if self.active_block.is_some() {
+                            self.try_paste_image_from_clipboard(window, cx);
+                        } else {
+                            self.paste_from_clipboard(window, cx);
+                        }
+                    }
+                }
                 ("b", false) => self.apply_inline_action(InlineFormat::Bold, window, cx),
                 ("b", true) => {
                     if !self.welcome {
@@ -1697,6 +2109,22 @@ impl EditorView {
                     }
                 }
                 _ => {}
+            }
+            return;
+        }
+
+        // Shift + Insert（Windows / Linux 经典粘贴快捷键）
+        if m.shift && !cmd && !m.alt && key == "insert" {
+            if !self.help_open
+                && !self.about_open
+                && self.formula_modal.is_none()
+                && self.image_modal.is_none()
+            {
+                if self.active_block.is_some() {
+                    self.try_paste_image_from_clipboard(window, cx);
+                } else {
+                    self.paste_from_clipboard(window, cx);
+                }
             }
             return;
         }
@@ -3501,6 +3929,16 @@ impl EditorView {
                     ))
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
+                        208,
+                        "粘贴 / 粘贴剪贴板图片".to_owned(),
+                        "Ctrl+V",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.paste_from_clipboard(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
                         203,
                         "复制全文 Markdown".to_owned(),
                         "",
@@ -3776,6 +4214,16 @@ impl EditorView {
                         no_doc,
                         t,
                         |this, _, window, cx| this.insert_image_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        409,
+                        "从剪贴板粘贴图片".to_owned(),
+                        "Ctrl+V",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.paste_image_from_clipboard_action(window, cx),
                         cx,
                     ))
                     .child(self.menu_sep(t))
@@ -4337,7 +4785,7 @@ impl EditorView {
             ))
             .child(self.tool_btn(
                 19,
-                "插入本地图片 (Ctrl+Shift+I)",
+                "插入本地图片 (Ctrl+Shift+I，支持 Ctrl+V 直接粘贴截图或拖放图片)",
                 false,
                 false,
                 Icon::new(IconName::Frame)
@@ -4505,10 +4953,16 @@ impl EditorView {
             .bg(rgb(t.bg_sidebar))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
+                let m = ev.keystroke.modifiers;
+                let cmd = m.control || m.platform;
+                if (cmd && !m.alt && key == "v") || (m.shift && !cmd && !m.alt && key == "insert") {
+                    cx.stop_propagation();
+                    return;
+                }
                 if key == "escape" {
                     this.close_search(window, cx);
                 } else if key == "enter" {
-                    let delta = if ev.keystroke.modifiers.shift { -1 } else { 1 };
+                    let delta = if m.shift { -1 } else { 1 };
                     this.goto_match(delta, cx);
                 }
             }))
@@ -4715,8 +5169,11 @@ impl EditorView {
             }))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                this.sidebar_tab = index;
-                cx.notify();
+                if this.sidebar_tab != index {
+                    this.sidebar_tab = index;
+                    this.sidebar_scroll.set_offset(Point::new(px(0.0), px(0.0)));
+                    cx.notify();
+                }
             }))
             .child(label)
     }
@@ -4733,6 +5190,9 @@ impl EditorView {
     ) -> impl IntoElement {
         div()
             .id(("jump-card", id_num))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .p(px(8.0))
             .rounded(px(7.0))
             .border_1()
@@ -4748,25 +5208,34 @@ impl EditorView {
             }))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .text_size(px(10.5))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(accent_color))
                             .child(title),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_color(rgb(t.text_muted))
                             .child(format!("#{}", format_commas(block))),
                     ),
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(10.5))
                     .text_color(rgb(t.text_secondary))
                     .child(subtitle),
@@ -4780,8 +5249,10 @@ impl EditorView {
 
         let mut list = div()
             .id("sidebar-scroll")
+            .w_full()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| {
@@ -4799,19 +5270,25 @@ impl EditorView {
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
-                .map(|s| truncate(s, 16))
+                .map(|s| truncate(s, 12))
                 .unwrap_or_else(|| "未打开文件夹".to_owned());
 
             list = list.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(4.0))
                     .py(px(3.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text_muted))
@@ -4819,6 +5296,7 @@ impl EditorView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -4826,6 +5304,7 @@ impl EditorView {
                             .child(
                                 div()
                                     .id("sidebar-open-folder-btn")
+                                    .flex_shrink_0()
                                     .px(px(6.0))
                                     .py(px(1.5))
                                     .rounded(px(4.0))
@@ -4844,6 +5323,7 @@ impl EditorView {
                             .child(
                                 div()
                                     .id("sidebar-refresh-folder-btn")
+                                    .flex_shrink_0()
                                     .px(px(5.0))
                                     .py(px(1.5))
                                     .rounded(px(4.0))
@@ -4865,6 +5345,9 @@ impl EditorView {
             if self.workspace_folder.is_none() {
                 list = list.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p(px(10.0))
                         .rounded(px(7.0))
                         .border_1()
@@ -4875,15 +5358,21 @@ impl EditorView {
                         .gap(px(8.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(11.0))
+                                .line_height(px(16.5))
                                 .text_color(rgb(t.text_muted))
                                 .child("尚未打开本地文件夹。打开工作区目录后，可在此快速浏览并切换所有 Markdown 文档。"),
                         )
                         .child(
                             div()
                                 .id("sidebar-pick-folder-cta")
-                                .h(px(26.0))
-                                .px(px(10.0))
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .h(px(28.0))
+                                .px(px(8.0))
                                 .rounded(px(5.0))
                                 .bg(rgb(t.accent))
                                 .flex()
@@ -4896,12 +5385,15 @@ impl EditorView {
                                 .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
                                     this.open_folder_dialog(window, cx);
                                 }))
-                                .child("打开文件夹... (Ctrl+Shift+O)"),
+                                .child("打开文件夹 (Ctrl+Shift+O)"),
                         ),
                 );
             } else if self.folder_entries.is_empty() {
                 list = list.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(8.0))
                         .py(px(10.0))
                         .rounded(px(6.0))
@@ -4943,6 +5435,9 @@ impl EditorView {
                     list = list.child(
                         div()
                             .id(("tree-entry", ei))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .h(px(25.0))
                             .pl(px(indent))
                             .pr(px(6.0))
@@ -4983,19 +5478,25 @@ impl EditorView {
                                 }
                             }))
                             .child(if is_dir {
-                                Icon::new(if is_expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .xsmall()
-                                .text_color(rgb(t.text_muted))
-                                .into_any_element()
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(if is_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(rgb(t.text_muted)),
+                                    )
+                                    .into_any_element()
                             } else {
-                                div().w(px(10.0)).into_any_element()
+                                div().w(px(10.0)).flex_shrink_0().into_any_element()
                             })
-                            .child(icon_el)
-                            .child(label),
+                            .child(div().flex_shrink_0().flex().items_center().child(icon_el))
+                            .child(div().flex_1().min_w_0().overflow_hidden().child(label)),
                     );
                 }
             }
@@ -5003,6 +5504,9 @@ impl EditorView {
             if !self.recent_files.is_empty() {
                 list = list.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .mt(px(10.0))
                         .px(px(4.0))
                         .py(px(3.0))
@@ -5021,6 +5525,9 @@ impl EditorView {
                     list = list.child(
                         div()
                             .id(("recent-sb", ri))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .h(px(24.0))
                             .px(px(6.0))
                             .flex()
@@ -5040,17 +5547,28 @@ impl EditorView {
                                 );
                             }))
                             .child(
-                                Icon::new(IconName::FileText)
-                                    .xsmall()
-                                    .text_color(rgb(t.text_muted)),
+                                div().flex_shrink_0().flex().items_center().child(
+                                    Icon::new(IconName::FileText)
+                                        .xsmall()
+                                        .text_color(rgb(t.text_muted)),
+                                ),
                             )
-                            .child(truncate(&rname, 22)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(truncate(&rname, 20)),
+                            ),
                     );
                 }
             }
         } else if tab == 1 {
             list = list.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px(px(6.0))
                     .py(px(3.0))
                     .text_size(px(10.0))
@@ -5061,6 +5579,9 @@ impl EditorView {
             if self.headings.is_empty() {
                 list = list.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(6.0))
                         .py(px(10.0))
                         .rounded(px(6.0))
@@ -5079,6 +5600,9 @@ impl EditorView {
                 list = list.child(
                     div()
                         .id(("toc", n))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .h(px(25.0))
                         .pl(px(indent))
                         .pr(px(6.0))
@@ -5086,6 +5610,7 @@ impl EditorView {
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(4.0))
                         .rounded(px(5.0))
                         .bg(rgb(if is_current {
                             t.accent_soft_bg
@@ -5110,9 +5635,10 @@ impl EditorView {
                         .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                             this.jump_to_block(block, ScrollStrategy::Top, window, cx);
                         }))
-                        .child(title)
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(title))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(9.5))
                                 .text_color(rgb(t.text_muted))
                                 .child(format!("#{block}")),
@@ -5127,6 +5653,9 @@ impl EditorView {
             list = list
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(2.0))
                         .py(px(3.0))
                         .text_size(px(10.0))
@@ -5185,6 +5714,9 @@ impl EditorView {
 
             list = list.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .mt(px(8.0))
                     .px(px(2.0))
                     .py(px(3.0))
@@ -5214,15 +5746,21 @@ impl EditorView {
             ] {
                 list = list.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .h(px(22.0))
                         .px(px(4.0))
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .text_size(px(11.0))
-                        .child(div().text_color(rgb(t.text_muted)).child(k))
+                        .child(div().flex_shrink_0().text_color(rgb(t.text_muted)).child(k))
                         .child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(t.text_primary))
                                 .child(v),
@@ -5231,8 +5769,20 @@ impl EditorView {
             }
         }
 
+        // 统一使用单一稳定相对定位容器 + 悬浮细滚动条，避免 sb_max_y 跨阈值时切父容器触发首帧裁切或宽度塌陷。
         let sb_max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
-        let sb_body: AnyElement = if sb_max_y > 1.0 {
+        let mut sb_body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(list);
+
+        if sb_max_y > 1.0 {
             let sb_cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, sb_max_y);
             let measured_h = self.sidebar_scroll.bounds().size.height.as_f32();
             let view_h = if measured_h > 40.0 { measured_h } else { 460.0 };
@@ -5240,40 +5790,32 @@ impl EditorView {
             let thumb_h = ((view_h / (view_h + sb_max_y)) * rail_h).clamp(24.0, rail_h);
             let ratio = (sb_cur_y / sb_max_y).clamp(0.0, 1.0);
             let thumb_top = 4.0 + ratio * (rail_h - thumb_h).max(0.0);
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_row()
-                .overflow_hidden()
-                .child(list)
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .relative()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(thumb_top))
-                                .left(px(1.5))
-                                .w(px(4.0))
-                                .h(px(thumb_h))
-                                .rounded(px(2.0))
-                                .bg(rgb(t.border_subtle)),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            list.into_any_element()
-        };
+            sb_body = sb_body.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(px(1.0))
+                    .w(px(6.0))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(thumb_top))
+                            .left(px(1.0))
+                            .w(px(4.0))
+                            .h(px(thumb_h))
+                            .rounded(px(2.0))
+                            .bg(rgb(t.border_subtle)),
+                    ),
+            );
+        }
 
         div()
             .w(px(SIDEBAR_WIDTH))
+            .flex_shrink_0()
             .h_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(rgb(t.bg_sidebar))
@@ -5992,13 +6534,33 @@ impl EditorView {
         let byte_len = end.saturating_sub(start);
         let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
         let disp_h = self.display_height_for(ix, base_h);
-        let textarea_h = (self.active_height_for(ix, disp_h) - 56.0).max(76.0);
+        let cur_item_h = self
+            .item_sizes
+            .get(ix)
+            .map(|s| s.height.as_f32())
+            .unwrap_or(0.0);
+        let textarea_h = (self.active_height_for(ix, disp_h).max(cur_item_h) - 56.0).max(76.0);
 
         div()
             .id(("active-card", ix))
             .w_full()
             .h_full()
             .py(px(4.0))
+            .capture_action(cx.listener(|this, _action: &Paste, window, cx| {
+                if this.try_paste_image_from_clipboard(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let m = ev.keystroke.modifiers;
+                let cmd = m.control || m.platform;
+                let is_paste = (cmd && !m.alt && key == "v")
+                    || (m.shift && !cmd && !m.alt && key == "insert");
+                if is_paste && this.try_paste_image_from_clipboard(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 // 识别对公式块的快速双击：刚单击进入编辑态 < 340ms 内再次点击 -> 切到 2x 灯箱。
@@ -7813,6 +8375,7 @@ impl EditorView {
             ("Ctrl + P", "生成 A4 印刷级预览（离线 4x Typst 公式）并打印 / 另存 PDF"),
             ("Ctrl + /  或  Ctrl+Shift+D", "切换纯源码模式 / 左右分栏实时对照模式"),
             ("Ctrl + B / I / K / M", "行内加粗 / 斜体 / 插入超链接 / 行内数学公式"),
+            ("Ctrl + V / 拖放图片", "直接粘贴系统截图、图片文件或 Data URI（自动落盘渲染）"),
             ("Ctrl + 1~4 / Ctrl + 0", "快速切换一级~四级标题与正文段落"),
             ("Ctrl + F / Ctrl + H", "打开全文搜索 / 查找并替换（全部支持撤销）"),
             ("单击段落 / Esc / Ctrl+Enter", "切源码卡片 / 写回渲染 / 下方无缝插块"),
@@ -8182,12 +8745,16 @@ impl Render for EditorView {
         }
 
         let root = div()
+            .id("editor-root")
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(t.bg_canvas))
             .track_focus(&self.focus_handle)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_dropped_paths(paths, window, cx);
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_shortcut(ev, window, cx);
             }));
@@ -8277,6 +8844,27 @@ impl Render for EditorView {
 }
 
 // ---------------------------------------------------------------- 纯辅助函数
+
+/// 剥离剪贴板单行路径首尾成对引号与 `file://` 前缀（兼容 Windows `file:///C:/...` 与 macOS `file:///Users/...`）。
+fn unquote_local_image_path(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = &s[1..s.len() - 1];
+    }
+    if let Some(rest) = s.strip_prefix("file:///") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+        return &s["file://".len()..];
+    }
+    if let Some(rest) = s.strip_prefix("file://") {
+        return rest;
+    }
+    s
+}
 
 fn pill_badge(label: &'static str, fg: u32, bg: u32) -> impl IntoElement {
     div()

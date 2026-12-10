@@ -25,7 +25,7 @@ comemo = "0.4"
 
 # 图像帧封装、LRU 缓存与工具库
 lru = "0.12"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 smallvec = "1.13"
 parking_lot = "0.12"
 ahash = "0.8"

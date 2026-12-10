@@ -559,6 +559,7 @@ fn format_label_of(fmt: Option<ImageFormat>) -> &'static str {
         Some(ImageFormat::WebP) => "WEBP",
         Some(ImageFormat::Bmp) => "BMP",
         Some(ImageFormat::Ico) => "ICO",
+        Some(ImageFormat::Tiff) => "TIFF",
         _ => "IMG",
     }
 }
@@ -728,15 +729,36 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 解码内联 `data:image/...;base64,...` 图片 URI。
-fn decode_data_uri_image(s: &str) -> Option<Vec<u8>> {
-    let rest = strip_ascii_prefix_ci(s, "data:image/")?;
+/// 解析并解码内联 `data:image/<type>;base64,...` 图片 URI，返回 `(推荐扩展名, 原始字节)`。
+pub fn parse_data_uri_image(s: &str) -> Option<(&'static str, Vec<u8>)> {
+    let rest = strip_ascii_prefix_ci(s.trim(), "data:image/")?;
     let comma = rest.find(',')?;
     let header = &rest[..comma];
     if !header.to_ascii_lowercase().contains(";base64") {
         return None;
     }
-    decode_base64(&rest[comma + 1..])
+    let sub_mime = header.split(';').next()?.trim().to_ascii_lowercase();
+    let ext = match sub_mime.as_str() {
+        "png" => "png",
+        "jpeg" | "jpg" => "jpg",
+        "gif" => "gif",
+        "webp" => "webp",
+        "bmp" | "x-ms-bmp" => "bmp",
+        "svg+xml" | "svg" => "svg",
+        "tiff" | "tif" => "tiff",
+        "x-icon" | "vnd.microsoft.icon" | "ico" => "ico",
+        _ => return None,
+    };
+    let bytes = decode_base64(&rest[comma + 1..])?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((ext, bytes))
+}
+
+/// 解码内联 `data:image/...;base64,...` 图片 URI。
+fn decode_data_uri_image(s: &str) -> Option<Vec<u8>> {
+    parse_data_uri_image(s).map(|(_, bytes)| bytes)
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
