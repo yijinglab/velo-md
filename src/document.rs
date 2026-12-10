@@ -526,6 +526,112 @@ impl Document {
         at
     }
 
+    /// 删除第 `ix` 块；若文档只剩最后一块，则重置为空白可编辑块，确保画布始终可点击。
+    pub fn delete_block(&mut self, ix: usize) -> Option<BlockEdit> {
+        if ix >= self.blocks.len() {
+            return None;
+        }
+        if self.blocks.len() <= 1 {
+            return self.replace_block(0, "\n\n");
+        }
+        self.replace_block(ix, "")
+    }
+
+    /// 单趟为全文估算预览行高（GUI 打开文档时调用一次，不影响 `--headless-bench`）。
+    ///
+    /// 硬切块直接 O(1) 返回紧凑卡片高度；绝大多数普通块走 `RopeSlice::as_str()` 零拷贝快路径。
+    pub fn estimate_all_heights(&self) -> Vec<f32> {
+        let mut heights = Vec::with_capacity(self.blocks.len());
+        for (ix, block) in self.blocks.iter().enumerate() {
+            if self.hard_splits.get(ix).copied().unwrap_or(false) {
+                heights.push(118.0);
+                continue;
+            }
+            let slice = self.rope.byte_slice(block.start..block.end);
+            let h = match slice.as_str() {
+                Some(text) => crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false),
+                None => {
+                    let owned = slice.to_string();
+                    crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                }
+            };
+            heights.push(h);
+        }
+        heights
+    }
+
+    /// 估算单块预览行高，用于编辑提交、插块与任务切换后的 O(1) 增量行高刷新。
+    pub fn estimate_single_height(&self, ix: usize) -> f32 {
+        let Some(block) = self.blocks.get(ix) else {
+            return 38.0;
+        };
+        if self.hard_splits.get(ix).copied().unwrap_or(false) {
+            return 118.0;
+        }
+        let slice = self.rope.byte_slice(block.start..block.end);
+        match slice.as_str() {
+            Some(text) => crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false),
+            None => {
+                let owned = slice.to_string();
+                crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+            }
+        }
+    }
+
+    /// 定位第一个 4096B 硬切块索引（供侧栏压测跳行使用）。
+    pub fn first_hard_split_block(&self) -> Option<usize> {
+        self.hard_splits.iter().position(|h| *h)
+    }
+
+    /// 构建内置交互功能演示文档：展示多行富文本、任务清单、GFM 表格、
+    /// 代码块一键复制、Typst 公式、带色 BGRA 校验、残缺公式降级与 4096B 硬截断。
+    pub fn showcase_document() -> Self {
+        let mut src = String::with_capacity(12_288);
+        src.push_str(
+            "# Velo-MD 极速块级流式创作工作台\n\n\
+             欢迎使用 **Velo-MD** —— 基于 *Rust + GPUI + Ropey + Typst* 打造的 50MB 级高性能 Markdown 与数学公式编辑器。\
+             这里支持 **粗体**、*斜体*、~~删除线~~、`行内代码`、[GitHub 仓库](https://github.com/yijinglab/velo-md)，\
+             以及行内印刷级公式 $E = mc^2$ 与欧拉恒等式 $e^{i\\pi} + 1 = 0$。\n\n\
+             ## 1. 交互式任务清单（直接点击复选框切换状态）\n\n\
+             - [x] `memmap2` + 单趟 SIMD 分块索引，50MB / 50 万块文档 < 100ms 秒开\n\
+             - [x] `OnceLock` 零系统字体扫描 + `BGRA8` 2x 超采样公式光栅化\n\
+             - [x] 视口级多行富文本排版（表格、引用、嵌套列表、代码块一键复制）\n\
+             - [ ] 点击此复选框直接切换完成状态，按 `Ctrl/Cmd+Z` 可完整撤销\n\n\
+             ## 2. 印刷级异步数学公式（双击或点右上角 2x 检验 Retina 锐度）\n\n\
+             $$\\int_0^\\infty e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2} \\qquad \\nabla \\times \\mathbf{B} = \\mu_0 \\left( \\mathbf{J} + \\varepsilon_0 \\frac{\\partial \\mathbf{E}}{\\partial t} \\right)$$\n\n\
+             $$f(x) = \\sum_{n=0}^{\\infty} \\frac{f^{(n)}(a)}{n!}(x-a)^n \\quad \\Longleftrightarrow \\quad \\mathbf{H}\\psi = \\begin{pmatrix} \\alpha & \\beta & 0 \\\\ \\beta^* & \\gamma & \\delta \\\\ 0 & \\delta^* & \\omega \\end{pmatrix} \\begin{pmatrix} c_1 \\\\ c_2 \\\\ c_3 \\end{pmatrix}$$\n\n\
+             ### 2.1 BGRA 通道红蓝校验（纯正红色无偏色）\n\n\
+             $$\\textcolor{red}{E = mc^2} \\qquad + \\qquad \\textcolor{blue}{\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}}$$\n\n\
+             > **交互操作提示**：单击任意段落进入源码卡片；按 `Esc` 写回 Rope 并即时重排；按 `Ctrl/Cmd+Enter` 在当前块下方无缝新建下一段；双击公式或点击 `2x` 按钮打开高分屏放大灯箱。\n\n\
+             ## 3. 核心性能门禁一览（GFM 表格渲染）\n\n\
+             | 验收维度 | 实测表现 | CI 硬门禁 | 核心机制 |\n\
+             |---|---|---|---|\n\
+             | 50MB 文档加载 | ~75 ms | < 120 ms | `mmap` + 并行 UTF-8 + 单趟 `memchr` |\n\
+             | 第 30 万块局部写回 | < 0.8 ms | < 1.0 ms | `rope.byte_to_char` + 16B 连续平移 |\n\
+             | Typst 公式冷/热渲染 | 1.8ms / 0.03ms | 35ms / 0.5ms | `OnceLock` 字体册 + 1024 LRU |\n\
+             | 120Hz 视口滚屏 | p99 < 2.0 ms | < 4.5 ms | 虚拟列表 + 视口 AST 缓存 |\n\n\
+             ## 4. 围栏代码块与一键复制\n\n\
+             ```rust\n\
+             // 红队铁律 1：tiny-skia 输出 RGBA，构造 GPUI RenderImage 前必须原地翻转 R 与 B 通道\n\
+             let mut pixmap = typst_render::render(page, window.scale_factor() * 2.0);\n\
+             for px in pixmap.data_mut().chunks_exact_mut(4) {\n\
+                 px.swap(0, 2); // RGBA -> BGRA，彻底消灭「阿凡达蓝」偏色\n\
+             }\n\
+             comemo::evict(32);\n\
+             ```\n\n\
+             ## 5. 防崩隔离演示：4096B 超长无换行载荷硬切\n\n\
+             下方是一段超过 4,096 字节、完全不含换行的 Base64 载荷，扫描器会自动在 4096B 合法 UTF-8 边界将其安全切块，防止单帧排版阻塞：\n\n",
+        );
+        let base64_chunk = "VmVsby1NRAo5ME1CX1N0cmVzc19UZXN0XzQwOTZCX0hhcmRfQ2h1bmtfQ2FwX1VURjhfU2FmZQ";
+        while src.len() < 8_400 {
+            src.push_str(base64_chunk);
+        }
+        src.push_str("\n\n");
+        let mut doc = Self::from_bytes(src.as_bytes());
+        doc.saved_revision = doc.revision;
+        doc
+    }
+
     /// 切换块内第 `task_ordinal` 个任务复选框（`- [ ]` / `* [x]`）。返回是否切换成功。
     pub fn toggle_task_in_block(&mut self, ix: usize, task_ordinal: usize) -> bool {
         let text = self.block_text(ix);
@@ -561,8 +667,8 @@ impl Document {
 
     /// 全文搜索：按块扫描，命中块索引去重，返回 `(块索引, 总命中数, 耗时 ms)`。
     ///
-    /// 逐块用 `RopeSlice::as_str()` 拿零拷贝切片；只有跨 chunk 的少数块才回退到
-    /// 分配一次 `String`。这样 50 万块不会各分配一个字符串。
+    /// 无 ASCII 字母时（如纯中文搜索）走 SIMD `memchr::memmem`；含 ASCII 字母时执行
+    /// 零分配 ASCII 忽略大小写匹配，确保搜索 `"velo"` 可命中 `"Velo-MD"`。
     pub fn search_blocks(&self, query: &str, max_results: usize) -> (Vec<usize>, usize, f64) {
         let started = Instant::now();
         let mut hits: Vec<usize> = Vec::new();
@@ -572,23 +678,63 @@ impl Document {
             return (hits, total, 0.0);
         }
 
-        let finder = memchr::memmem::Finder::new(query.as_bytes());
-        for (ix, block) in self.blocks.iter().enumerate() {
-            let slice = self.rope.byte_slice(block.start..block.end);
-            let hay = match slice.as_str() {
-                Some(text) => std::borrow::Cow::Borrowed(text),
-                None => std::borrow::Cow::Owned(slice.to_string()),
-            };
+        let qbytes = query.as_bytes();
+        let ascii_ci = qbytes.iter().any(|b| b.is_ascii_alphabetic());
 
-            let mut hit = false;
-            for _ in finder.find_iter(hay.as_bytes()) {
-                total += 1;
-                hit = true;
+        if !ascii_ci {
+            let finder = memchr::memmem::Finder::new(qbytes);
+            for (ix, block) in self.blocks.iter().enumerate() {
+                let slice = self.rope.byte_slice(block.start..block.end);
+                let hay = match slice.as_str() {
+                    Some(text) => std::borrow::Cow::Borrowed(text),
+                    None => std::borrow::Cow::Owned(slice.to_string()),
+                };
+
+                let mut hit = false;
+                for _ in finder.find_iter(hay.as_bytes()) {
+                    total += 1;
+                    hit = true;
+                }
+                if hit {
+                    hits.push(ix);
+                    if hits.len() >= max_results {
+                        break;
+                    }
+                }
             }
-            if hit {
-                hits.push(ix);
-                if hits.len() >= max_results {
-                    break;
+        } else {
+            let qlen = qbytes.len();
+            let q0 = qbytes[0];
+            for (ix, block) in self.blocks.iter().enumerate() {
+                let slice = self.rope.byte_slice(block.start..block.end);
+                let hay = match slice.as_str() {
+                    Some(text) => std::borrow::Cow::Borrowed(text),
+                    None => std::borrow::Cow::Owned(slice.to_string()),
+                };
+                let hbytes = hay.as_bytes();
+                if hbytes.len() < qlen {
+                    continue;
+                }
+
+                let mut hit = false;
+                let mut i = 0usize;
+                let limit = hbytes.len() - qlen;
+                while i <= limit {
+                    if hbytes[i].eq_ignore_ascii_case(&q0)
+                        && hbytes[i..i + qlen].eq_ignore_ascii_case(qbytes)
+                    {
+                        total += 1;
+                        hit = true;
+                        i += qlen;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if hit {
+                    hits.push(ix);
+                    if hits.len() >= max_results {
+                        break;
+                    }
                 }
             }
         }
@@ -1168,6 +1314,46 @@ mod tests {
         assert_eq!(total, 2_000, "总命中数不对");
         assert_eq!(hits.len(), 2_000, "命中块数不对");
         assert!(ms < 200.0, "搜索耗时 {ms:.1}ms 异常");
+
+        // 大小写不敏感匹配：大写查询应命中混合大小写文本。
+        let mixed = Document::from_bytes(b"Hello Velo-MD\n\nvelo-md fast\n\n");
+        let (ci_hits, ci_total, _) = mixed.search_blocks("VELO", 100);
+        assert_eq!(ci_hits, vec![0, 1]);
+        assert_eq!(ci_total, 2);
+    }
+
+    #[test]
+    fn delete_block_and_undo_preserve_invariants() {
+        let mut doc = Document::from_bytes(b"first\n\nsecond\n\nthird\n\n");
+        assert_eq!(doc.block_count(), 3);
+        assert!(doc.delete_block(1).is_some());
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.edit_text(0), "first");
+        assert_eq!(doc.edit_text(1), "third");
+        assert!(doc.is_dirty());
+
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(1), "second");
+        assert!(!doc.is_dirty());
+
+        // 单块文档删除后仍保留一个可编辑空块。
+        let mut single = Document::from_bytes(b"only\n\n");
+        assert!(single.delete_block(0).is_some());
+        assert_eq!(single.block_count(), 1);
+    }
+
+    #[test]
+    fn showcase_document_is_clean_and_has_hard_split() {
+        let doc = Document::showcase_document();
+        assert!(!doc.is_dirty(), "内置演示文档打开时不应为脏");
+        assert!(doc.block_count() >= 10, "演示文档应包含丰富块结构");
+        assert!(
+            doc.first_hard_split_block().is_some(),
+            "演示文档应包含 4096B 硬切示范块"
+        );
+        let heights = doc.estimate_all_heights();
+        assert_eq!(heights.len(), doc.block_count());
     }
 
     #[test]

@@ -219,60 +219,596 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
     out
 }
 
-/// 行高估算：纯字节扫描，不跑 `pulldown-cmark`，供初始化 50 万块行高表使用。
-///
-/// 返回逻辑像素高度（已含上下留白）。对普通段落走快路径，只看字节长度，
-/// 不做逐字符扫描——这是它能在大文档上跑得动的前提。
-pub fn estimate_block_height(raw: &[u8]) -> f32 {
-    let len = raw.len();
-    if len == 0 {
-        return 28.0;
+/// 富文本块内的行内元素：要么是带样式文本，要么是行内/嵌入公式。
+#[derive(Debug, Clone, PartialEq)]
+pub enum InlineItem {
+    Text { text: String, style: SpanStyle },
+    Math { latex: String, display: bool },
+}
+
+/// 列表项前缀标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    /// 无序圆点列表（含嵌套层级）。
+    Bullet(u8),
+    /// 有序编号列表。
+    Ordered(u64),
+    /// 任务复选框（`ordinal` 与 `Document::toggle_task_in_block` 的 0-based 序号对齐）。
+    Task { checked: bool, ordinal: usize },
+}
+
+/// 单条列表项。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RichListItem {
+    pub depth: u8,
+    pub marker: ListMarker,
+    pub content: Vec<InlineItem>,
+}
+
+/// 块级多行排版节点。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RichNode {
+    Heading {
+        level: u8,
+        content: Vec<InlineItem>,
+    },
+    Paragraph {
+        content: Vec<InlineItem>,
+    },
+    Quote {
+        lines: Vec<Vec<InlineItem>>,
+    },
+    List {
+        items: Vec<RichListItem>,
+    },
+    CodeBlock {
+        lang: String,
+        code: String,
+    },
+    DisplayMath {
+        latex: String,
+    },
+    Table {
+        headers: Vec<Vec<InlineItem>>,
+        rows: Vec<Vec<Vec<InlineItem>>>,
+    },
+    Rule,
+}
+
+/// 单个文档块的完整多行排版结构（仅对视口内可见且未激活的块调用）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RichBlock {
+    pub nodes: Vec<RichNode>,
+}
+
+#[derive(Default)]
+struct TableBuilder {
+    headers: Vec<Vec<InlineItem>>,
+    rows: Vec<Vec<Vec<InlineItem>>>,
+    current_row: Vec<Vec<InlineItem>>,
+    current_cell: Vec<InlineItem>,
+    in_head: bool,
+    in_cell: bool,
+}
+
+fn push_inline_text(target: &mut Vec<InlineItem>, text: &str, style: SpanStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(InlineItem::Text {
+        text: prev,
+        style: prev_style,
+    }) = target.last_mut()
+    {
+        if *prev_style == style {
+            prev.push_str(text);
+            return;
+        }
+    }
+    target.push(InlineItem::Text {
+        text: text.to_string(),
+        style,
+    });
+}
+
+/// 多行块级解析：完整支持标题、段落、引用、嵌套列表、任务框、围栏代码块、
+/// GFM 表格、水平分割线与行内/块级公式。
+pub fn parse_rich_block(text: &str) -> RichBlock {
+    let trimmed = text.trim_end_matches(&['\n', '\r'][..]);
+    if trimmed.trim().is_empty() {
+        return RichBlock::default();
     }
 
-    // 跳过前导空白（只跳 ASCII 空白，避免逐字符解码）。
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_MATH);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_TABLES);
+
+    let mut nodes: Vec<RichNode> = Vec::new();
+    let mut stack: Vec<Tag<'_>> = Vec::new();
+    let mut inline_buf: Vec<InlineItem> = Vec::new();
+    let mut code: Option<(String, String)> = None;
+    let mut in_heading: Option<u8> = None;
+    let mut quote_depth: usize = 0;
+    let mut quote_lines: Vec<Vec<InlineItem>> = Vec::new();
+    let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut active_list_items: Vec<RichListItem> = Vec::new();
+    let mut current_item: Option<RichListItem> = None;
+    let mut task_ordinal: usize = 0;
+    let mut table: Option<TableBuilder> = None;
+
+    for ev in Parser::new_ext(trimmed, opts) {
+        match ev {
+            Event::Start(tag) => {
+                match &tag {
+                    Tag::Heading { level, .. } => {
+                        in_heading = Some(heading_number(*level));
+                        inline_buf.clear();
+                    }
+                    Tag::CodeBlock(kind) => {
+                        let lang = match kind {
+                            CodeBlockKind::Fenced(lang) => lang.to_string(),
+                            CodeBlockKind::Indented => String::new(),
+                        };
+                        code = Some((lang, String::new()));
+                    }
+                    Tag::BlockQuote(_) => {
+                        quote_depth += 1;
+                    }
+                    Tag::List(first) => {
+                        // 嵌套子列表开始前，先把父列表项已收集的正文冲刷进列表。
+                        if let Some(item) = current_item.take() {
+                            if !item.content.is_empty() {
+                                active_list_items.push(item);
+                            }
+                        }
+                        list_stack.push(*first);
+                    }
+                    Tag::Item => {
+                        let depth = list_stack.len().saturating_sub(1) as u8;
+                        let marker = match list_stack.last_mut() {
+                            Some(Some(next_num)) => {
+                                let n = *next_num;
+                                *next_num = next_num.saturating_add(1);
+                                ListMarker::Ordered(n)
+                            }
+                            _ => ListMarker::Bullet(depth),
+                        };
+                        current_item = Some(RichListItem {
+                            depth,
+                            marker,
+                            content: Vec::new(),
+                        });
+                    }
+                    Tag::Table(_) => {
+                        table = Some(TableBuilder::default());
+                    }
+                    Tag::TableHead => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_head = true;
+                            tb.current_row.clear();
+                        }
+                    }
+                    Tag::TableRow => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.current_row.clear();
+                        }
+                    }
+                    Tag::TableCell => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_cell = true;
+                            tb.current_cell.clear();
+                        }
+                    }
+                    Tag::Image { .. } => {
+                        let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                            &mut tb.current_cell
+                        } else if let Some(item) = current_item.as_mut() {
+                            &mut item.content
+                        } else {
+                            &mut inline_buf
+                        };
+                        push_inline_text(target, "🖼 ", SpanStyle::Link);
+                    }
+                    _ => {}
+                }
+                stack.push(tag);
+            }
+            Event::End(_) => {
+                let Some(ended) = stack.pop() else {
+                    continue;
+                };
+                match ended {
+                    Tag::Heading { .. } => {
+                        let level = in_heading.take().unwrap_or(1);
+                        let content = std::mem::take(&mut inline_buf);
+                        if !content.is_empty() {
+                            nodes.push(RichNode::Heading { level, content });
+                        }
+                    }
+                    Tag::CodeBlock(_) => {
+                        if let Some((lang, body)) = code.take() {
+                            nodes.push(RichNode::CodeBlock {
+                                lang,
+                                code: body.trim_end_matches('\n').to_string(),
+                            });
+                        }
+                    }
+                    Tag::Paragraph => {
+                        let content = std::mem::take(&mut inline_buf);
+                        if !content.is_empty() {
+                            if let Some(item) = current_item.as_mut() {
+                                if !item.content.is_empty() {
+                                    push_inline_text(&mut item.content, "\n", SpanStyle::Text);
+                                }
+                                item.content.extend(content);
+                            } else if quote_depth > 0 {
+                                quote_lines.push(content);
+                            } else {
+                                nodes.push(RichNode::Paragraph { content });
+                            }
+                        }
+                    }
+                    Tag::BlockQuote(_) => {
+                        quote_depth = quote_depth.saturating_sub(1);
+                        if !inline_buf.is_empty() {
+                            quote_lines.push(std::mem::take(&mut inline_buf));
+                        }
+                        if quote_depth == 0 && !quote_lines.is_empty() {
+                            nodes.push(RichNode::Quote {
+                                lines: std::mem::take(&mut quote_lines),
+                            });
+                        }
+                    }
+                    Tag::Item => {
+                        if let Some(mut item) = current_item.take() {
+                            if !inline_buf.is_empty() {
+                                item.content.extend(std::mem::take(&mut inline_buf));
+                            }
+                            if !item.content.is_empty()
+                                || matches!(item.marker, ListMarker::Task { .. })
+                            {
+                                active_list_items.push(item);
+                            }
+                        }
+                    }
+                    Tag::List(_) => {
+                        list_stack.pop();
+                        if list_stack.is_empty() && !active_list_items.is_empty() {
+                            nodes.push(RichNode::List {
+                                items: std::mem::take(&mut active_list_items),
+                            });
+                        }
+                    }
+                    Tag::TableCell => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_cell = false;
+                            let cell = std::mem::take(&mut tb.current_cell);
+                            tb.current_row.push(cell);
+                        }
+                    }
+                    Tag::TableHead => {
+                        if let Some(tb) = table.as_mut() {
+                            if !tb.current_row.is_empty() {
+                                tb.headers = std::mem::take(&mut tb.current_row);
+                            }
+                            tb.in_head = false;
+                        }
+                    }
+                    Tag::TableRow => {
+                        if let Some(tb) = table.as_mut() {
+                            let row = std::mem::take(&mut tb.current_row);
+                            if !row.is_empty() {
+                                if tb.in_head {
+                                    tb.headers = row;
+                                } else {
+                                    tb.rows.push(row);
+                                }
+                            }
+                        }
+                    }
+                    Tag::Table(_) => {
+                        if let Some(tb) = table.take() {
+                            if !tb.headers.is_empty() || !tb.rows.is_empty() {
+                                nodes.push(RichNode::Table {
+                                    headers: tb.headers,
+                                    rows: tb.rows,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(s) => {
+                if let Some((_, body)) = code.as_mut() {
+                    body.push_str(&s);
+                } else {
+                    let style = style_of(&stack);
+                    let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                        &mut tb.current_cell
+                    } else if let Some(item) = current_item.as_mut() {
+                        &mut item.content
+                    } else {
+                        &mut inline_buf
+                    };
+                    push_inline_text(target, &s, style);
+                }
+            }
+            Event::Code(s) => {
+                let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                    &mut tb.current_cell
+                } else if let Some(item) = current_item.as_mut() {
+                    &mut item.content
+                } else {
+                    &mut inline_buf
+                };
+                push_inline_text(target, &s, SpanStyle::Code);
+            }
+            Event::TaskListMarker(done) => {
+                if let Some(item) = current_item.as_mut() {
+                    item.marker = ListMarker::Task {
+                        checked: done,
+                        ordinal: task_ordinal,
+                    };
+                    task_ordinal += 1;
+                } else {
+                    push_inline_text(
+                        &mut inline_buf,
+                        if done { "☑ " } else { "☐ " },
+                        SpanStyle::Task(done),
+                    );
+                }
+            }
+            Event::InlineMath(s) => {
+                let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                    &mut tb.current_cell
+                } else if let Some(item) = current_item.as_mut() {
+                    &mut item.content
+                } else {
+                    &mut inline_buf
+                };
+                target.push(InlineItem::Math {
+                    latex: s.to_string(),
+                    display: false,
+                });
+            }
+            Event::DisplayMath(s) => {
+                let latex = s.trim().to_string();
+                if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                    tb.current_cell.push(InlineItem::Math {
+                        latex,
+                        display: true,
+                    });
+                } else if let Some(item) = current_item.as_mut() {
+                    item.content.push(InlineItem::Math {
+                        latex,
+                        display: true,
+                    });
+                } else if in_heading.is_some() || quote_depth > 0 {
+                    inline_buf.push(InlineItem::Math {
+                        latex,
+                        display: true,
+                    });
+                } else {
+                    if !inline_buf.is_empty() {
+                        nodes.push(RichNode::Paragraph {
+                            content: std::mem::take(&mut inline_buf),
+                        });
+                    }
+                    nodes.push(RichNode::DisplayMath { latex });
+                }
+            }
+            Event::Rule => {
+                if !inline_buf.is_empty() {
+                    nodes.push(RichNode::Paragraph {
+                        content: std::mem::take(&mut inline_buf),
+                    });
+                }
+                nodes.push(RichNode::Rule);
+            }
+            Event::HardBreak => {
+                if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                    push_inline_text(&mut tb.current_cell, " ", SpanStyle::Text);
+                } else if let Some(item) = current_item.as_mut() {
+                    push_inline_text(&mut item.content, "\n", SpanStyle::Text);
+                } else if quote_depth > 0 && !inline_buf.is_empty() {
+                    quote_lines.push(std::mem::take(&mut inline_buf));
+                } else {
+                    push_inline_text(&mut inline_buf, "\n", SpanStyle::Text);
+                }
+            }
+            Event::SoftBreak => {
+                let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                    &mut tb.current_cell
+                } else if let Some(item) = current_item.as_mut() {
+                    &mut item.content
+                } else {
+                    &mut inline_buf
+                };
+                push_inline_text(target, " ", SpanStyle::Text);
+            }
+            _ => {}
+        }
+    }
+
+    // 兜底冲刷未闭合节点，确保残缺 Markdown 也不会丢正文。
+    if let Some((lang, body)) = code.take() {
+        nodes.push(RichNode::CodeBlock {
+            lang,
+            code: body.trim_end_matches('\n').to_string(),
+        });
+    }
+    if let Some(mut item) = current_item.take() {
+        if !inline_buf.is_empty() {
+            item.content.extend(std::mem::take(&mut inline_buf));
+        }
+        if !item.content.is_empty() {
+            active_list_items.push(item);
+        }
+    }
+    if !active_list_items.is_empty() {
+        nodes.push(RichNode::List {
+            items: active_list_items,
+        });
+    }
+    if !inline_buf.is_empty() {
+        if quote_depth > 0 {
+            quote_lines.push(inline_buf);
+        } else if let Some(level) = in_heading.take() {
+            nodes.push(RichNode::Heading {
+                level,
+                content: inline_buf,
+            });
+        } else {
+            nodes.push(RichNode::Paragraph {
+                content: inline_buf,
+            });
+        }
+    }
+    if !quote_lines.is_empty() {
+        nodes.push(RichNode::Quote { lines: quote_lines });
+    }
+
+    RichBlock { nodes }
+}
+
+/// 行高估算：纯字节扫描，不跑 `pulldown-cmark`，供 50 万块行高表初始化与增量更新使用。
+pub fn estimate_block_height(raw: &[u8]) -> f32 {
+    estimate_block_height_with_flag(raw, false)
+}
+
+/// 带硬切标记的行高估算。
+///
+/// 返回逻辑像素高度（已含上下留白）。普通段落按中英字节宽度启发式估算折行数，
+/// 4096B 硬切块收口为固定摘要卡片高度，避免超长 Base64 在滚动时撑出巨型空白。
+pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
+    if hard_split {
+        return 118.0;
+    }
+
+    // 剥掉块尾空行分隔符，避免把 `\n\n` 多算进内容行数。
+    let mut end = raw.len();
+    while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let body = &raw[..end];
+    if body.is_empty() {
+        return 38.0;
+    }
+
+    // 跳过前导 ASCII 空白，不做 UTF-8 解码。
     let mut i = 0usize;
-    while i < len && (raw[i] == b' ' || raw[i] == b'\t') {
+    while i < body.len() && (body[i] == b' ' || body[i] == b'\t') {
         i += 1;
     }
-    let first = raw.get(i).copied().unwrap_or(b'\n');
+    let Some(&first) = body.get(i) else {
+        return 38.0;
+    };
+    let rest = &body[i..];
 
     match first {
-        // 围栏代码块：48 + 内行数 * 19
-        b'`' if raw[i..].starts_with(b"```") => {
-            let lines = memchr::memchr_iter(b'\n', raw).count() + 1;
-            let inner = lines.saturating_sub(2);
-            (48.0 + inner as f32 * 19.0).clamp(72.0, 420.0)
+        // 围栏代码块：卡片顶栏 + 内行数 * 19.5
+        b'`' if rest.starts_with(b"```") => {
+            let lines = memchr::memchr_iter(b'\n', rest).count() + 1;
+            let inner = lines.saturating_sub(2).max(1);
+            (54.0 + inner as f32 * 19.5).clamp(76.0, 420.0)
         }
-        // 块级公式
-        b'$' if raw[i..].starts_with(b"$$") => 96.0,
-        // 标题
+        // 块级公式卡片（渲染完成后若实际矩阵更高还会按真实像素微调）
+        b'$' if rest.starts_with(b"$$") => 104.0,
+        // 标题：H1..H6 递减字号 + 底部留白
         b'#' => {
             let mut level = 0usize;
-            while level < 6 && raw.get(i + level) == Some(&b'#') {
+            while level < 6 && rest.get(level) == Some(&b'#') {
                 level += 1;
             }
-            if raw.get(i + level) == Some(&b' ') {
-                44.0 + (6 - level) as f32 * 2.4
+            if rest.get(level) == Some(&b' ') {
+                let base = match level {
+                    1 => 56.0,
+                    2 => 50.0,
+                    3 => 44.0,
+                    4 => 40.0,
+                    5 => 38.0,
+                    _ => 36.0,
+                };
+                let extra = if rest.len() > 110 { 24.0 } else { 0.0 };
+                (base + extra).clamp(36.0, 120.0)
             } else {
-                28.0
+                38.0
             }
         }
-        // 表格：每行 24
+        // 水平分割线（`---` / `***` / `___`）
+        b'-' | b'*' | b'_'
+            if rest.len() >= 3
+                && rest.len() <= 12
+                && rest.iter().all(|b| *b == first || *b == b' ') =>
+        {
+            28.0
+        }
+        // GFM 表格：首行表头 + 数据行（跳过分隔线那一行）
         b'|' => {
-            let rows = memchr::memchr_iter(b'\n', raw).count() + 1;
-            (rows as f32 * 24.0 + 12.0).clamp(48.0, 420.0)
+            let raw_rows = memchr::memchr_iter(b'\n', rest).count() + 1;
+            let visible_rows = if raw_rows >= 2 { raw_rows - 1 } else { raw_rows };
+            (visible_rows as f32 * 30.0 + 20.0).clamp(64.0, 420.0)
         }
-        // 列表 / 引用 / 分割线：按显式换行逐行累加
-        b'-' | b'*' | b'_' | b'>' | b'+' => {
-            let rows = memchr::memchr_iter(b'\n', raw).count() + 1;
-            (20.0 + rows as f32 * 22.0).clamp(28.0, 420.0)
+        // 引用块：按显式行数 + 长行折行估算
+        b'>' => {
+            let lines = estimate_wrapped_lines(rest, 96, 76);
+            (26.0 + lines as f32 * 23.0).clamp(48.0, 400.0)
         }
-        // 普通段落：按 72 字节折行估算，只看长度
+        // 无序列表 / 任务列表
+        b'-' | b'*' | b'+' if rest.get(1) == Some(&b' ') => {
+            let lines = estimate_wrapped_lines(rest, 100, 80);
+            (20.0 + lines as f32 * 24.5).clamp(40.0, 420.0)
+        }
+        // 有序列表 `1. `
+        b'0'..=b'9' if is_ordered_list_prefix(rest) => {
+            let lines = estimate_wrapped_lines(rest, 100, 80);
+            (20.0 + lines as f32 * 24.5).clamp(40.0, 420.0)
+        }
+        // 普通段落：中英混排按字节宽度估算折行（快路径，O(1) 抽样 + 单趟换行统计）
         _ => {
-            let visual = 1 + len / 72;
-            (20.0 + visual as f32 * 23.0).min(420.0)
+            let lines = estimate_wrapped_lines(rest, 112, 86);
+            (20.0 + lines as f32 * 23.5).clamp(38.0, 400.0)
         }
     }
+}
+
+fn is_ordered_list_prefix(bytes: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < bytes.len() && k < 6 && bytes[k].is_ascii_digit() {
+        k += 1;
+    }
+    k > 0 && bytes.get(k) == Some(&b'.') && bytes.get(k + 1) == Some(&b' ')
+}
+
+/// 估算在 `780px` 栏宽下的视觉行数：前 32 字节抽样判断 CJK / ASCII 密度。
+fn estimate_wrapped_lines(bytes: &[u8], cjk_bytes_per_line: usize, ascii_bytes_per_line: usize) -> usize {
+    let sample_len = bytes.len().min(32);
+    let has_non_ascii = bytes[..sample_len].iter().any(|b| *b >= 0x80);
+    let per_line = if has_non_ascii {
+        cjk_bytes_per_line
+    } else {
+        ascii_bytes_per_line
+    };
+
+    // 显式换行较少时按逐段长度累算折行；单行段落直接除法完成。
+    if !bytes.contains(&b'\n') {
+        return bytes.len().div_ceil(per_line).max(1);
+    }
+
+    let mut total = 0usize;
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(b'\n', bytes) {
+        let seg_len = nl - start;
+        total += seg_len.div_ceil(per_line).max(1);
+        start = nl + 1;
+    }
+    if start < bytes.len() {
+        total += (bytes.len() - start).div_ceil(per_line).max(1);
+    }
+    total.max(1)
 }
 
 #[cfg(test)]
@@ -438,5 +974,72 @@ mod tests {
         let c = math_hash("x^2", true, 0);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn rich_block_parses_lists_tasks_tables_quotes_code_and_math() {
+        // 1) 无序 & 有序列表
+        let ul = parse_rich_block("- 第一项\n- 第二项");
+        assert!(matches!(
+            ul.nodes.as_slice(),
+            [RichNode::List { items }] if items.len() == 2
+                && matches!(items[0].marker, ListMarker::Bullet(0))
+        ));
+
+        let ol = parse_rich_block("1. alpha\n2. beta");
+        assert!(matches!(
+            ol.nodes.as_slice(),
+            [RichNode::List { items }] if items.len() == 2
+                && items[0].marker == ListMarker::Ordered(1)
+                && items[1].marker == ListMarker::Ordered(2)
+        ));
+
+        // 2) 任务复选框序号必须与 Document::toggle_task_in_block 0-based 对齐
+        let tasks = parse_rich_block("- [ ] todo\n- [x] done");
+        assert!(matches!(
+            tasks.nodes.as_slice(),
+            [RichNode::List { items }] if items.len() == 2
+                && items[0].marker == ListMarker::Task { checked: false, ordinal: 0 }
+                && items[1].marker == ListMarker::Task { checked: true, ordinal: 1 }
+        ));
+
+        // 3) GFM 表格
+        let tbl = parse_rich_block("| 指标 | 数值 |\n|---|---|\n| 加载 | 75ms |\n| 写回 | 0.4ms |");
+        assert!(matches!(
+            tbl.nodes.as_slice(),
+            [RichNode::Table { headers, rows }] if headers.len() == 2 && rows.len() == 2
+        ));
+
+        // 4) 引用块
+        let q = parse_rich_block("> 第一行引用\n> 第二行引用");
+        assert!(matches!(
+            q.nodes.as_slice(),
+            [RichNode::Quote { lines }] if !lines.is_empty()
+        ));
+
+        // 5) 块级公式独立成卡片
+        let m = parse_rich_block("$$\\int_0^\\infty e^{-x^2}\\,dx$$");
+        assert!(matches!(
+            m.nodes.as_slice(),
+            [RichNode::DisplayMath { latex }] if latex.contains("int_0")
+        ));
+
+        // 6) 围栏代码块
+        let cb = parse_rich_block("```rust\nlet x = 1;\n```");
+        assert!(matches!(
+            cb.nodes.as_slice(),
+            [RichNode::CodeBlock { lang, code }] if lang == "rust" && code == "let x = 1;"
+        ));
+
+        // 7) 残缺输入零 panic
+        for broken in ["", "   \n\n", "| a |", "```unclosed\ncode", "$$unclosed", "> "] {
+            let _ = parse_rich_block(broken);
+        }
+    }
+
+    #[test]
+    fn hard_split_height_is_bounded() {
+        let big = vec![b'A'; 4096];
+        assert_eq!(estimate_block_height_with_flag(&big, true), 118.0);
     }
 }

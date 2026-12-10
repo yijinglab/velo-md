@@ -136,6 +136,39 @@ pub fn cache_key(hash: u64, is_dark: bool) -> u64 {
     }
 }
 
+/// 统一公式缓存键：涵盖 `(latex, display, scale, is_dark)`，避免 UI 层与引擎层键不一致。
+pub fn formula_key(latex: &str, display: bool, scale: f32, is_dark: bool) -> u64 {
+    cache_key(
+        crate::markdown::math_hash(latex, display, scale.to_bits()),
+        is_dark,
+    )
+}
+
+/// 同步快路径查询：直接查全局 LRU 缓存，命中时零后台调度延迟、零占位符闪烁。
+pub fn lookup_cached(
+    latex: &str,
+    display: bool,
+    scale: f32,
+    is_dark: bool,
+) -> Option<RenderedFormula> {
+    if !scale.is_finite() || scale <= 0.0 || scale > 16.0 {
+        return None;
+    }
+    let key = formula_key(latex, display, scale, is_dark);
+    let started = std::time::Instant::now();
+    let mut cache = cache().lock();
+    let hit = cache.get(&key)?;
+    let mut formula = (**hit).clone();
+    formula.cache_hit = true;
+    formula.compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Some(formula)
+}
+
+/// 当前 LRU 缓存已驻留的公式纹理数，供状态栏与侧栏遥测使用。
+pub fn cached_count() -> usize {
+    cache().lock().len()
+}
+
 /// 渲染一条 LaTeX 公式。`display` 为 true 表示块级 `$$..$$`。
 ///
 /// 失败时返回可读错误字符串，不 panic。
@@ -151,7 +184,7 @@ pub fn render_formula(
     }
 
     // 主题进哈希键：同一公式在明暗两套配色下是两张不同的位图。
-    let key = cache_key(crate::markdown::math_hash(latex, display, scale.to_bits()), is_dark);
+    let key = formula_key(latex, display, scale, is_dark);
     let started = std::time::Instant::now();
 
     // 先查缓存，命中即返回（锁在作用域结束自动释放，不阻塞渲染）。
@@ -165,8 +198,7 @@ pub fn render_formula(
         }
     }
 
-    let typst_math = mitex::convert_math(latex, None)
-        .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"))?;
+    let typst_math = convert_latex_to_typst(latex, display, 0)?;
     let source = build_source(&typst_math, display, is_dark);
 
     // 高分屏超采样：外部 scale 再乘 2。
@@ -179,6 +211,132 @@ pub fn render_formula(
 
     let _ = cache().lock().put(key, Arc::new(rendered.clone()));
     Ok(rendered)
+}
+
+/// 将 LaTeX 数学源码转为 Typst 数学源码，额外兼容 `\textcolor{color}{body}`。
+///
+/// `mitex` 0.2 默认不内置 `\textcolor`，而带色公式（如 `\textcolor{red}{E=mc^2}`）
+/// 是 BGRA 色彩验收与教学公式常用语法。这里用配对花括号安全展开，
+/// 任何残缺语法直接回退 `mitex`，保证零 panic。
+fn convert_latex_to_typst(latex: &str, display: bool, depth: usize) -> Result<String, String> {
+    if depth > 8 || !latex.contains("\\textcolor") {
+        return mitex::convert_math(latex, None)
+            .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"));
+    }
+
+    let mut rewritten = String::with_capacity(latex.len());
+    let mut patches: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel) = latex[pos..].find("\\textcolor") {
+        let cmd_start = pos + rel;
+        rewritten.push_str(&latex[pos..cmd_start]);
+        let after_cmd = cmd_start + "\\textcolor".len();
+
+        let Some((color_raw, after_color)) = parse_braced_arg(latex, after_cmd) else {
+            return mitex::convert_math(latex, None)
+                .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"));
+        };
+        let Some((body_raw, after_body)) = parse_braced_arg(latex, after_color) else {
+            return mitex::convert_math(latex, None)
+                .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"));
+        };
+
+        let inner_typst = convert_latex_to_typst(body_raw, display, depth + 1)?;
+        let inner_trimmed = inner_typst.trim();
+        let token = format!("VELOCOLOR{}END", patches.len());
+        let replacement = if inner_trimmed.is_empty() {
+            String::new()
+        } else if let Some(typst_color) = map_latex_color(color_raw) {
+            let _ = display;
+            format!("#text(fill: {typst_color})[${inner_trimmed}$]")
+        } else {
+            inner_trimmed.to_string()
+        };
+
+        rewritten.push_str("\\text{");
+        rewritten.push_str(&token);
+        rewritten.push('}');
+        patches.push((token, replacement));
+        pos = after_body;
+    }
+    rewritten.push_str(&latex[pos..]);
+
+    let mut typst_out = mitex::convert_math(&rewritten, None)
+        .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"))?;
+
+    for (token, replacement) in patches {
+        let call_pat = format!("text(\"{token}\")");
+        let quoted_pat = format!("\"{token}\"");
+        if typst_out.contains(&call_pat) {
+            typst_out = typst_out.replacen(&call_pat, &replacement, 1);
+        } else if typst_out.contains(&quoted_pat) {
+            typst_out = typst_out.replacen(&quoted_pat, &replacement, 1);
+        } else if typst_out.contains(&token) {
+            typst_out = typst_out.replacen(&token, &replacement, 1);
+        }
+    }
+    Ok(typst_out)
+}
+
+/// 从 `start` 起跳过空白，解析一对平衡花括号 `{...}`，返回 `(内部切片, 闭合后偏移)`。
+fn parse_braced_arg(src: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let inner_start = i + 1;
+    i = inner_start;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                // 跳过转义字符（如 `\{` / `\}`），避免破坏配对计数。
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&src[inner_start..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 将常见 LaTeX 颜色名或 `#RRGGBB` 映射为 Typst 颜色表达式。
+fn map_latex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if (hex.len() == 6 || hex.len() == 3) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(format!("rgb(\"#{hex}\")"));
+        }
+        return None;
+    }
+    let expr = match trimmed.to_ascii_lowercase().as_str() {
+        "red" => "rgb(255, 0, 0)",
+        "blue" => "rgb(59, 130, 246)",
+        "green" => "rgb(16, 185, 129)",
+        "orange" => "rgb(249, 115, 22)",
+        "purple" | "violet" => "rgb(168, 85, 247)",
+        "cyan" | "teal" => "rgb(6, 182, 212)",
+        "magenta" | "pink" => "rgb(236, 72, 153)",
+        "yellow" | "amber" => "rgb(234, 179, 8)",
+        "gray" | "grey" => "rgb(148, 163, 184)",
+        "white" => "rgb(255, 255, 255)",
+        "black" => "rgb(0, 0, 0)",
+        _ => return None,
+    };
+    Some(expr.to_owned())
 }
 
 /// 把 Typst 数学源码包进最小页面模板。
@@ -338,5 +496,42 @@ mod tests {
             .expect("块级求和公式应渲染成功");
         assert!(image.width > 0, "宽度应大于 0");
         assert!(image.height > 0, "高度应大于 0");
+    }
+
+    /// 铁证 3：带色 LaTeX 公式（`\textcolor{red}{E=mc^2}`）必须渲染为纯正 BGRA 红色。
+    #[test]
+    fn textcolor_red_renders_pure_bgra_red() {
+        let image = render_formula(r"\textcolor{red}{E=mc^2}", true, 4.0, true)
+            .expect("带色公式应渲染成功");
+        assert!(image.width > 0 && image.height > 0);
+
+        let mut found_opaque_red = false;
+        for px in image.bgra.chunks_exact(4) {
+            if px[3] == 255 {
+                assert_eq!(px[0], 0, "B 通道必须为 0（禁止红蓝反转）");
+                assert_eq!(px[1], 0, "G 通道必须为 0");
+                assert_eq!(px[2], 255, "R 通道必须为 255");
+                found_opaque_red = true;
+                break;
+            }
+        }
+        assert!(
+            found_opaque_red,
+            "未找到任何完全不透明红色像素，无法确认 \\textcolor{{red}} 生效"
+        );
+    }
+
+    /// 同步缓存查询在首次冷编译后必须命中并标记 cache_hit。
+    #[test]
+    fn lookup_cached_hits_after_cold_render() {
+        let expr = r"\alpha^2 + \beta^2 = \gamma_{98765}^2";
+        assert!(lookup_cached(expr, false, 1.0, true).is_none());
+        let cold = render_formula(expr, false, 1.0, true).expect("冷渲染应成功");
+        assert!(!cold.cache_hit);
+        let warm = lookup_cached(expr, false, 1.0, true).expect("冷渲染后应命中同步缓存");
+        assert!(warm.cache_hit);
+        assert_eq!(warm.width, cold.width);
+        assert_eq!(warm.height, cold.height);
+        assert!(cached_count() >= 1);
     }
 }

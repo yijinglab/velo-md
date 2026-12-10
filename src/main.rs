@@ -98,11 +98,13 @@ fn headless_bench(path: &str) -> Result<()> {
     }
     let stats = doc.stats;
 
-    // 首屏：只取前 25 个可见块的展示文本（等价于 VirtualList 首帧的工作量）。
+    // 首屏：取前 25 个可见块并完成视口级多行富文本解析（等价于 VirtualList 首帧工作量）。
     let t1 = Instant::now();
     let mut first_screen_chars = 0usize;
+    let mut first_screen_nodes = 0usize;
     for ix in 0..FIRST_SCREEN_BLOCKS.min(doc.block_count()) {
         first_screen_chars += doc.row_text(ix).chars().count();
+        first_screen_nodes += markdown::parse_rich_block(&doc.block_text(ix)).nodes.len();
     }
     let first_screen_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let total_ms = load_ms + first_screen_ms;
@@ -124,7 +126,9 @@ fn headless_bench(path: &str) -> Result<()> {
         "[bench] load            = {load_ms:.1} ms  [mmap {:.1} / index {:.1} / rope {:.1}]",
         stats.mmap_ms, stats.index_ms, stats.rope_ms
     );
-    println!("[bench] first screen    = {first_screen_ms:.2} ms ({FIRST_SCREEN_BLOCKS} 块, {first_screen_chars} 字符)");
+    println!(
+        "[bench] first screen    = {first_screen_ms:.2} ms ({FIRST_SCREEN_BLOCKS} 块, {first_screen_chars} 字符, {first_screen_nodes} 富文本节点)"
+    );
 
     let mut failed = Vec::new();
 
@@ -197,6 +201,19 @@ fn headless_bench(path: &str) -> Result<()> {
         failed.push(format!("公式缓存命中 {warm_ms:.3}ms 超过门禁"));
     }
 
+    // 铁证 3 色彩校验：带色公式 `\textcolor{red}{E=mc^2}` 必须输出纯正 BGRA 红色（B==0, R==255）。
+    let bgra_ok = match typst_engine::render_formula(r"\textcolor{red}{E=mc^2}", true, 4.0, true) {
+        Ok(img) => img
+            .bgra
+            .chunks_exact(4)
+            .any(|px| px[3] == 255 && px[0] == 0 && px[1] == 0 && px[2] == 255),
+        Err(_) => false,
+    };
+    println!("[bench] typst bgra red  = -> {}", pass_str(bgra_ok));
+    if !bgra_ok {
+        failed.push("带色公式 BGRA 红色通道校验未通过".to_owned());
+    }
+
     if failed.is_empty() {
         println!("[bench] RESULT: PASS");
         Ok(())
@@ -238,11 +255,22 @@ fn gui(path: Option<PathBuf>) -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions::default(),
+            let bounds = gpui_kit::Bounds::centered(
+                None,
+                gpui_kit::size(gpui_kit::px(1320.0), gpui_kit::px(860.0)),
                 cx,
-                move |window, cx| cx.new(|cx| EditorView::new(doc, window, cx)),
-            )
+            );
+            let options = gpui_kit::WindowOptions {
+                window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui_kit::TitlebarOptions {
+                    title: Some("Velo-MD".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| EditorView::new(doc, window, cx))
+            })
             .detach_and_log_err(cx);
         });
 
