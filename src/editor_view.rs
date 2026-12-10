@@ -48,8 +48,6 @@ enum WelcomeAction {
 enum PendingAction {
     Open,
     New,
-    Showcase,
-    Stress,
     GoWelcome,
 }
 
@@ -278,8 +276,6 @@ impl EditorView {
         match action {
             PendingAction::Open => self.open_dialog_now(window, cx),
             PendingAction::New => self.new_document_now(window, cx),
-            PendingAction::Showcase => self.load_showcase_now(window, cx),
-            PendingAction::Stress => self.load_stress_now(window, cx),
             PendingAction::GoWelcome => {
                 self.welcome = true;
                 self.active_block = None;

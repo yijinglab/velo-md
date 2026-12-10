@@ -224,6 +224,27 @@ fn convert_latex_to_typst(latex: &str, display: bool, depth: usize) -> Result<St
             .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"));
     }
 
+    // 独立快路径：整条公式就是 `\textcolor{color}{body}`，无需占位符，直接包裹 #text(fill: ...)。
+    let trimmed = latex.trim();
+    if let Some(after_cmd) = trimmed.strip_prefix("\\textcolor") {
+        if let Some((color_raw, after_color)) = parse_braced_arg(after_cmd, 0) {
+            if let Some((body_raw, after_body)) = parse_braced_arg(after_cmd, after_color) {
+                if after_cmd[after_body..].trim().is_empty() {
+                    let inner_typst = convert_latex_to_typst(body_raw, display, depth + 1)?;
+                    let inner_trimmed = inner_typst.trim();
+                    if inner_trimmed.is_empty() {
+                        return Ok(String::new());
+                    }
+                    if let Some(typst_color) = map_latex_color(color_raw) {
+                        return Ok(format!("#text(fill: {typst_color})[${inner_trimmed}$]"));
+                    }
+                    return Ok(inner_trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // 复合表达式路径：用纯数学下标占位符向 mitex 自校准转换串，杜绝版本差异或多余包裹。
     let mut rewritten = String::with_capacity(latex.len());
     let mut patches: Vec<(String, String)> = Vec::new();
     let mut pos = 0usize;
@@ -244,20 +265,23 @@ fn convert_latex_to_typst(latex: &str, display: bool, depth: usize) -> Result<St
 
         let inner_typst = convert_latex_to_typst(body_raw, display, depth + 1)?;
         let inner_trimmed = inner_typst.trim();
-        let token = format!("VELOCOLOR{}END", patches.len());
         let replacement = if inner_trimmed.is_empty() {
             String::new()
         } else if let Some(typst_color) = map_latex_color(color_raw) {
-            let _ = display;
             format!("#text(fill: {typst_color})[${inner_trimmed}$]")
         } else {
             inner_trimmed.to_string()
         };
 
-        rewritten.push_str("\\text{");
-        rewritten.push_str(&token);
+        let marker_latex = format!("v_{{987654{}}}", patches.len());
+        let marker_typst = mitex::convert_math(&marker_latex, None)
+            .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"))?;
+        let marker_pat = marker_typst.trim().to_owned();
+
+        rewritten.push('{');
+        rewritten.push_str(&marker_latex);
         rewritten.push('}');
-        patches.push((token, replacement));
+        patches.push((marker_pat, replacement));
         pos = after_body;
     }
     rewritten.push_str(&latex[pos..]);
@@ -265,15 +289,9 @@ fn convert_latex_to_typst(latex: &str, display: bool, depth: usize) -> Result<St
     let mut typst_out = mitex::convert_math(&rewritten, None)
         .map_err(|err| format!("LaTeX 转 Typst 失败: {err}"))?;
 
-    for (token, replacement) in patches {
-        let call_pat = format!("text(\"{token}\")");
-        let quoted_pat = format!("\"{token}\"");
-        if typst_out.contains(&call_pat) {
-            typst_out = typst_out.replacen(&call_pat, &replacement, 1);
-        } else if typst_out.contains(&quoted_pat) {
-            typst_out = typst_out.replacen(&quoted_pat, &replacement, 1);
-        } else if typst_out.contains(&token) {
-            typst_out = typst_out.replacen(&token, &replacement, 1);
+    for (marker_pat, replacement) in patches {
+        if !marker_pat.is_empty() && typst_out.contains(&marker_pat) {
+            typst_out = typst_out.replacen(&marker_pat, &replacement, 1);
         }
     }
     Ok(typst_out)
@@ -354,6 +372,8 @@ fn build_source(typst_math: &str, display: bool, is_dark: bool) -> String {
     } else {
         "#set text(size: 13.5pt, fill: rgb(\"#1E293B\"))\n"
     });
+    // 兼容 mitex 0.2 为 `\text{...}` 生成的 `textmath(...)` 宏。
+    source.push_str("#let textmath(it) = text(it)\n");
     if display {
         source.push_str("$ ");
         source.push_str(body);
@@ -519,6 +539,20 @@ mod tests {
             found_opaque_red,
             "未找到任何完全不透明红色像素，无法确认 \\textcolor{{red}} 生效"
         );
+
+        // 复合双色公式与 `\text{...}` 文本片段均应无错误渲染。
+        let compound = render_formula(
+            r"\textcolor{red}{E=mc^2} + \textcolor{blue}{F=ma}",
+            true,
+            2.0,
+            true,
+        )
+        .expect("复合双色公式应渲染成功");
+        assert!(compound.width > 0 && compound.height > 0);
+
+        let with_text = render_formula(r"x = 1 \quad \text{if } x > 0", false, 2.0, true)
+            .expect("含 \\text 的公式应渲染成功");
+        assert!(with_text.width > 0 && with_text.height > 0);
     }
 
     /// 同步缓存查询在首次冷编译后必须命中并标记 cache_hit。
