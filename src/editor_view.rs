@@ -33,6 +33,8 @@ const SIDEBAR_WIDTH: f32 = 248.0;
 const COLUMN_WIDTH: f32 = 780.0;
 const ROW_HEIGHT: f32 = 24.0;
 const ACTIVE_ROW_HEIGHT: f32 = 96.0;
+/// 超过该块数就退回固定行高，保证 50MB 文档的加载与写回吞吐。
+const DETAILED_HEIGHT_LIMIT: usize = 20_000;
 
 pub struct EditorView {
     doc: Document,
@@ -405,21 +407,28 @@ impl EditorView {
 
     fn rebuild_sizes(&mut self) {
         let active = self.active_block;
-        self.item_sizes = Rc::new(
-            self.doc
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    let height = if Some(i) == active {
-                        ACTIVE_ROW_HEIGHT
-                    } else {
-                        ROW_HEIGHT
-                    };
-                    Size::new(px(0.0), px(height))
-                })
-                .collect(),
-        );
+        let count = self.doc.block_count();
+        // 小文档按内容估算高度，多行代码块/列表/表格才有地方展开；
+        // 超大文档仍用固定行高，避免初始化时逐块扫 50MB 把加载门禁顶穿。
+        let detailed = count <= DETAILED_HEIGHT_LIMIT;
+
+        let mut sizes = Vec::with_capacity(count);
+        for i in 0..count {
+            let height = if Some(i) == active {
+                ACTIVE_ROW_HEIGHT
+            } else if detailed {
+                let block = self.doc.blocks[i];
+                let slice = self.doc.rope.byte_slice(block.start..block.end);
+                match slice.as_str() {
+                    Some(text) => markdown::estimate_block_height(text.as_bytes()),
+                    None => markdown::estimate_block_height(slice.to_string().as_bytes()),
+                }
+            } else {
+                ROW_HEIGHT
+            };
+            sizes.push(Size::new(px(0.0), px(height)));
+        }
+        self.item_sizes = Rc::new(sizes);
     }
 
     fn activate_block(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1270,17 +1279,30 @@ fn render_segment(seg: &Segment, t: Theme) -> AnyElement {
                 format!("${latex}$")
             })
             .into_any_element(),
-        // 围栏代码块：受固定行高限制，这里渲染成单行卡片（语言标签 + 首行）。
+        // 围栏代码块：小文档下按估算行高展开完整代码。
         Segment::CodeBlock { lang, code } => {
             let label = if lang.is_empty() { "code" } else { lang.as_str() };
-            let first = code.lines().next().unwrap_or("");
             div()
-                .px(px(6.0))
-                .rounded(px(4.0))
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
                 .bg(rgb(t.bg_code_inline))
-                .text_size(px(11.5))
-                .text_color(rgb(t.text_secondary))
-                .child(format!("⟨{label}⟩ {first}"))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(t.accent_bar))
+                        .child(format!("⟨{label}⟩")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.text_secondary))
+                        .child(code.clone()),
+                )
                 .into_any_element()
         }
         Segment::Rule => div()

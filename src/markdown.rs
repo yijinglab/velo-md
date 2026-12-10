@@ -219,6 +219,62 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
     out
 }
 
+/// 行高估算：纯字节扫描，不跑 `pulldown-cmark`，供初始化 50 万块行高表使用。
+///
+/// 返回逻辑像素高度（已含上下留白）。对普通段落走快路径，只看字节长度，
+/// 不做逐字符扫描——这是它能在大文档上跑得动的前提。
+pub fn estimate_block_height(raw: &[u8]) -> f32 {
+    let len = raw.len();
+    if len == 0 {
+        return 28.0;
+    }
+
+    // 跳过前导空白（只跳 ASCII 空白，避免逐字符解码）。
+    let mut i = 0usize;
+    while i < len && (raw[i] == b' ' || raw[i] == b'\t') {
+        i += 1;
+    }
+    let first = raw.get(i).copied().unwrap_or(b'\n');
+
+    match first {
+        // 围栏代码块：48 + 内行数 * 19
+        b'`' if raw[i..].starts_with(b"```") => {
+            let lines = memchr::memchr_iter(b'\n', raw).count() + 1;
+            let inner = lines.saturating_sub(2);
+            (48.0 + inner as f32 * 19.0).clamp(72.0, 420.0)
+        }
+        // 块级公式
+        b'$' if raw[i..].starts_with(b"$$") => 96.0,
+        // 标题
+        b'#' => {
+            let mut level = 0usize;
+            while level < 6 && raw.get(i + level) == Some(&b'#') {
+                level += 1;
+            }
+            if raw.get(i + level) == Some(&b' ') {
+                44.0 + (6 - level) as f32 * 2.4
+            } else {
+                28.0
+            }
+        }
+        // 表格：每行 24
+        b'|' => {
+            let rows = memchr::memchr_iter(b'\n', raw).count() + 1;
+            (rows as f32 * 24.0 + 12.0).clamp(48.0, 420.0)
+        }
+        // 列表 / 引用 / 分割线：按显式换行逐行累加
+        b'-' | b'*' | b'_' | b'>' | b'+' => {
+            let rows = memchr::memchr_iter(b'\n', raw).count() + 1;
+            (20.0 + rows as f32 * 22.0).clamp(28.0, 420.0)
+        }
+        // 普通段落：按 72 字节折行估算，只看长度
+        _ => {
+            let visual = 1 + len / 72;
+            (20.0 + visual as f32 * 23.0).min(420.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +399,36 @@ mod tests {
             rounds.last().copied().unwrap_or(p50)
         );
         assert!(p50 < 800.0, "30 个混合块解析中位数 {p50:.1}µs 超过 800µs");
+    }
+
+    #[test]
+    fn estimate_height_by_block_kind() {
+        let h1 = estimate_block_height(b"# Title");
+        let h6 = estimate_block_height(b"###### Title");
+        assert!(h1 > h6, "H1 应高于 H6");
+        assert!((44.0..=60.0).contains(&h1), "H1 高度异常: {h1}");
+
+        let short = estimate_block_height(b"```rust\nlet a = 1;\n```");
+        let long = estimate_block_height(b"```rust\n1\n2\n3\n4\n5\n6\n7\n8\n```");
+        assert!(long > short, "代码块行数越多应越高");
+
+        let one = estimate_block_height("短".as_bytes());
+        let many_text = "长".repeat(400);
+        let many = estimate_block_height(many_text.as_bytes());
+        assert!(many > one, "段落越长应越高");
+
+        for raw in [
+            b"".as_slice(),
+            b"\n\n",
+            b"######",
+            b"```",
+            b"$$",
+            b"|",
+            b"---",
+        ] {
+            let h = estimate_block_height(raw);
+            assert!((20.0..=420.0).contains(&h), "高度越界: {h}");
+        }
     }
 
     #[test]

@@ -32,6 +32,11 @@ const GATE_TOTAL_MS: f64 = 120.0;
 const TARGET_TOTAL_MS: f64 = 80.0;
 /// 驻留内存硬门禁。
 const GATE_RSS_MIB: f64 = 150.0;
+
+/// 公式冷渲染门禁（含 Typst 编译 + 光栅化 + BGRA 转换）。
+const GATE_TYPST_COLD_MS: f64 = 35.0;
+/// 公式缓存命中的查表 + 位图克隆门禁。
+const GATE_TYPST_WARM_MS: f64 = 0.5;
 /// 首屏可见块数量。
 const FIRST_SCREEN_BLOCKS: usize = 25;
 
@@ -160,6 +165,36 @@ fn headless_bench(path: &str) -> Result<()> {
     println!("[bench] index coverage  = -> {}", pass_str(cover_ok));
     if !cover_ok {
         failed.push("块索引未完整覆盖文件".to_owned());
+    }
+
+    // 铁证 3：公式冷启动与缓存命中。
+    // 先渲染一条极简公式，把 `OnceLock` 字体册初始化掉，再测冷/热两条路径。
+    let _ = typst_engine::render_formula("x", false, 1.0, true);
+    let complex = r"f(x) = \sum_{n=0}^{\infty} \frac{f^{(n)}(a)}{n!}(x-a)^n";
+
+    let t_cold = Instant::now();
+    let cold = typst_engine::render_formula(complex, true, 1.0, true);
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let t_warm = Instant::now();
+    let warm = typst_engine::render_formula(complex, true, 1.0, true);
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    let cold_ok = cold.is_ok() && cold_ms < GATE_TYPST_COLD_MS;
+    let warm_ok = warm.is_ok() && warm_ms < GATE_TYPST_WARM_MS;
+    println!(
+        "[bench] typst cold      = {cold_ms:.2} ms  limit {GATE_TYPST_COLD_MS:.1} ms -> {}",
+        pass_str(cold_ok)
+    );
+    println!(
+        "[bench] typst cached    = {warm_ms:.3} ms  limit {GATE_TYPST_WARM_MS:.1} ms -> {}",
+        pass_str(warm_ok)
+    );
+    if !cold_ok {
+        failed.push(format!("公式冷渲染 {cold_ms:.2}ms 超过门禁"));
+    }
+    if !warm_ok {
+        failed.push(format!("公式缓存命中 {warm_ms:.3}ms 超过门禁"));
     }
 
     if failed.is_empty() {
