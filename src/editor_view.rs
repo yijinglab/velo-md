@@ -4219,7 +4219,7 @@ impl EditorView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
-            .on_scroll_wheel(cx.listener(|_this, _ev: &ScrollWheelEvent, _window, cx| {
+            .on_scroll_wheel(cx.listener(|_this, _ev, _window, cx| {
                 cx.notify();
             }))
             .flex()
@@ -4666,12 +4666,13 @@ impl EditorView {
             }
         }
 
-        let sb_max_y = self.sidebar_scroll.max_offset().height.as_f32().max(0.0);
+        let sb_max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
         let sb_body: AnyElement = if sb_max_y > 1.0 {
             let sb_cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, sb_max_y);
-            let approx_view = 460.0f32;
-            let rail_h = 440.0f32;
-            let thumb_h = ((approx_view / (approx_view + sb_max_y)) * rail_h).clamp(24.0, rail_h);
+            let measured_h = self.sidebar_scroll.bounds().size.height.as_f32();
+            let view_h = if measured_h > 40.0 { measured_h } else { 460.0 };
+            let rail_h = (view_h - 8.0).max(24.0);
+            let thumb_h = ((view_h / (view_h + sb_max_y)) * rail_h).clamp(24.0, rail_h);
             let ratio = (sb_cur_y / sb_max_y).clamp(0.0, 1.0);
             let thumb_top = 4.0 + ratio * (rail_h - thumb_h).max(0.0);
             div()
@@ -4752,6 +4753,11 @@ impl EditorView {
 
     /// 计算主画布在窗口坐标系中的 `(top_y, viewport_height)`，供右侧滚动条点击与拖拽精确映射。
     fn canvas_viewport_metrics(&self, window: &Window) -> (f32, f32) {
+        let bounds = self.scroll_handle.base_handle().bounds();
+        let measured_h = bounds.size.height.as_f32();
+        if measured_h > 40.0 {
+            return (bounds.origin.y.as_f32(), measured_h);
+        }
         let mut top = MENUBAR_HEIGHT + 1.0;
         if self.toolbar_open && !self.zen_mode {
             top += TOOLBAR_HEIGHT + 1.0;
@@ -4771,7 +4777,7 @@ impl EditorView {
     /// 计算右侧滚动条滑块的 `(thumb_top, thumb_height, scrollable)`。
     fn scrollbar_thumb_metrics(&self, track_h: f32) -> (f32, f32, bool) {
         let base = self.scroll_handle.base_handle();
-        let max_y = base.max_offset().height.as_f32().max(0.0);
+        let max_y = base.max_offset().y.as_f32().max(0.0);
         let cur_y = (-base.offset().y.as_f32()).clamp(0.0, max_y);
         let pad = 4.0f32;
         let rail_h = (track_h - pad * 2.0).max(28.0);
@@ -4806,7 +4812,7 @@ impl EditorView {
     fn scroll_canvas_to_ratio(&mut self, ratio: f32) {
         let clamped = ratio.clamp(0.0, 1.0);
         let base = self.scroll_handle.base_handle();
-        let max_y = base.max_offset().height.as_f32().max(0.0);
+        let max_y = base.max_offset().y.as_f32().max(0.0);
         if max_y > 0.5 {
             base.set_offset(Point::new(px(0.0), px(-(clamped * max_y))));
         } else if self.doc.block_count() > 1 {
@@ -4915,7 +4921,7 @@ impl EditorView {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
-                    .on_scroll_wheel(cx.listener(|_this, _ev: &ScrollWheelEvent, _window, cx| {
+                    .on_scroll_wheel(cx.listener(|_this, _ev, _window, cx| {
                         // 滚轮滚动时通知视图重绘，保证右侧滚动条滑块 120Hz 实时跟随。
                         cx.notify();
                     }))
