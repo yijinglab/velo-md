@@ -63,13 +63,15 @@ impl BlockRange {
     }
 }
 
-/// 索引构建产物：块区间 + 是否硬切。只用于建索引与单测，不进热路径。
+/// 索引构建产物：块区间 + 硬切标记 + 围栏代码块标记。只用于建索引与单测，不进热路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockInfo {
     pub start: usize,
     pub end: usize,
     /// 是否由 4096B 硬上限（或超长行）强制切出，而非自然空行分隔。
     pub hard_split: bool,
+    /// 是否属于围栏代码块（`` ``` `` / `~~~`），用于大代码块续块渲染与行高估算。
+    pub code_chunk: bool,
 }
 
 impl BlockInfo {
@@ -157,6 +159,8 @@ pub struct Document {
     pub blocks: Vec<BlockRange>,
     /// 与 `blocks` 等长的硬切标记（诊断用，不参与平移热路径）。
     pub hard_splits: Vec<bool>,
+    /// 与 `blocks` 等长的围栏代码块标记（保证超长代码块在 4096B 硬切后仍连续按代码渲染）。
+    pub code_chunks: Vec<bool>,
     pub stats: LoadStats,
     /// 关联的文件路径；`None` 表示尚未落盘。
     pub path: Option<PathBuf>,
@@ -249,18 +253,18 @@ impl Document {
         let mmap = unsafe { Mmap::map(&file)? };
         let mmap_ms = ms(t_mmap);
 
-        let (blocks, hard_splits, rope, index_ms, rope_ms) = {
+        let (blocks, hard_splits, code_chunks, rope, index_ms, rope_ms) = {
             let bytes: &[u8] = &mmap;
 
             // 分块建表与「UTF-8 校验 + Rope 构建」并行重叠，且一次性预留 EDIT_HEADROOM，
             // 彻底省去 `collect()` 之后的二次 16 MiB 重分配与 8 MiB memcpy。
-            let ((idx_blocks, idx_hard, idx_ms), (valid, maybe_rope, r_ms)) =
+            let ((idx_blocks, idx_hard, idx_code, idx_ms), (valid, maybe_rope, r_ms)) =
                 std::thread::scope(|scope| {
                     let indexer = scope.spawn(|| {
                         let ti = Instant::now();
                         let info = index_blocks(bytes);
-                        let (b, h) = split_block_infos(info);
-                        (b, h, ms(ti))
+                        let (b, h, c) = split_block_infos(info);
+                        (b, h, c, ms(ti))
                     });
 
                     let valid = validate_utf8_parallel(bytes);
@@ -281,6 +285,7 @@ impl Document {
                 (
                     idx_blocks,
                     idx_hard,
+                    idx_code,
                     maybe_rope.expect("valid UTF-8 must produce Rope"),
                     idx_ms,
                     r_ms,
@@ -289,14 +294,15 @@ impl Document {
                 // 非法 UTF-8 仅做一次 lossy 转换，并在转换后的字节上重建索引与 Rope。
                 drop(idx_blocks);
                 drop(idx_hard);
+                drop(idx_code);
                 let ti = Instant::now();
                 let lossy = String::from_utf8_lossy(bytes).into_owned();
                 let info = index_blocks(lossy.as_bytes());
-                let (b, h) = split_block_infos(info);
+                let (b, h, c) = split_block_infos(info);
                 let ims = ms(ti);
                 let tr = Instant::now();
                 let rope = Rope::from_str(&lossy);
-                (b, h, rope, ims, ms(tr))
+                (b, h, c, rope, ims, ms(tr))
             }
         };
         drop(mmap);
@@ -305,6 +311,7 @@ impl Document {
             rope,
             blocks,
             hard_splits,
+            code_chunks,
             path: Some(path_buf),
             revision: 0,
             saved_revision: 0,
@@ -333,7 +340,7 @@ impl Document {
             None => index_blocks(bytes),
             Some(text) => index_blocks(text.as_bytes()),
         };
-        let (blocks, hard_splits) = split_block_infos(info);
+        let (blocks, hard_splits, code_chunks) = split_block_infos(info);
         let index_ms = ms(t_index);
         let t_rope = Instant::now();
         let rope = match &lossy {
@@ -346,6 +353,7 @@ impl Document {
             rope,
             blocks,
             hard_splits,
+            code_chunks,
             path: None,
             revision: 0,
             saved_revision: 0,
@@ -490,9 +498,11 @@ impl Document {
             })
             .collect();
         let replacement_hard: Vec<bool> = sub.iter().map(|b| b.hard_split).collect();
+        let replacement_code: Vec<bool> = sub.iter().map(|b| b.code_chunk).collect();
 
         self.blocks.splice(ix..ix + count, replacement);
         self.hard_splits.splice(ix..ix + count, replacement_hard);
+        self.code_chunks.splice(ix..ix + count, replacement_code);
 
         let delta = new_len as isize - old_len as isize;
         shift_blocks(&mut self.blocks[ix + new_count..], delta);
@@ -544,20 +554,32 @@ impl Document {
 
     /// 单趟为全文估算预览行高（GUI 打开文档时调用一次，不影响 `--headless-bench`）。
     ///
-    /// 硬切块直接 O(1) 返回紧凑卡片高度；绝大多数普通块走 `RopeSlice::as_str()` 零拷贝快路径。
+    /// 非代码硬切块（如超长 Base64）直接 O(1) 返回紧凑卡片高度；围栏代码块与续块按实际多行估算。
     pub fn estimate_all_heights(&self) -> Vec<f32> {
         let mut heights = Vec::with_capacity(self.blocks.len());
         for (ix, block) in self.blocks.iter().enumerate() {
-            if self.hard_splits.get(ix).copied().unwrap_or(false) {
+            let is_code = self.code_chunks.get(ix).copied().unwrap_or(false);
+            let is_hard = self.hard_splits.get(ix).copied().unwrap_or(false);
+            if is_hard && !is_code {
                 heights.push(118.0);
                 continue;
             }
             let slice = self.rope.byte_slice(block.start..block.end);
             let h = match slice.as_str() {
-                Some(text) => crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false),
+                Some(text) => {
+                    if is_code {
+                        crate::markdown::estimate_code_chunk_height(text.as_bytes())
+                    } else {
+                        crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false)
+                    }
+                }
                 None => {
                     let owned = slice.to_string();
-                    crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                    if is_code {
+                        crate::markdown::estimate_code_chunk_height(owned.as_bytes())
+                    } else {
+                        crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                    }
                 }
             };
             heights.push(h);
@@ -570,22 +592,37 @@ impl Document {
         let Some(block) = self.blocks.get(ix) else {
             return 38.0;
         };
-        if self.hard_splits.get(ix).copied().unwrap_or(false) {
+        let is_code = self.code_chunks.get(ix).copied().unwrap_or(false);
+        let is_hard = self.hard_splits.get(ix).copied().unwrap_or(false);
+        if is_hard && !is_code {
             return 118.0;
         }
         let slice = self.rope.byte_slice(block.start..block.end);
         match slice.as_str() {
-            Some(text) => crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false),
+            Some(text) => {
+                if is_code {
+                    crate::markdown::estimate_code_chunk_height(text.as_bytes())
+                } else {
+                    crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false)
+                }
+            }
             None => {
                 let owned = slice.to_string();
-                crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                if is_code {
+                    crate::markdown::estimate_code_chunk_height(owned.as_bytes())
+                } else {
+                    crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                }
             }
         }
     }
 
-    /// 定位第一个 4096B 硬切块索引（供侧栏压测跳行使用）。
+    /// 定位第一个非代码 4096B 硬切块索引（供侧栏压测跳行使用）。
     pub fn first_hard_split_block(&self) -> Option<usize> {
-        self.hard_splits.iter().position(|h| *h)
+        self.hard_splits
+            .iter()
+            .enumerate()
+            .position(|(i, h)| *h && !self.code_chunks.get(i).copied().unwrap_or(false))
     }
 
     /// 构建内置交互功能演示文档：展示多行富文本、任务清单、GFM 表格、
@@ -875,13 +912,16 @@ impl Document {
             })
             .collect();
         let replacement_hard: Vec<bool> = sub.iter().map(|b| b.hard_split).collect();
+        let replacement_code: Vec<bool> = sub.iter().map(|b| b.code_chunk).collect();
         let delta = new_len as isize - old_len as isize;
         rewrite_tail(
             &mut self.blocks,
             &mut self.hard_splits,
+            &mut self.code_chunks,
             ix,
             &replacement,
             &replacement_hard,
+            &replacement_code,
             delta,
         );
         let splice_us = t_splice.elapsed().as_micros() as u32;
@@ -913,17 +953,19 @@ fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-/// 单趟将 `Vec<BlockInfo>` 拆分为连续热路径 `Vec<BlockRange>` 与硬切标记 `Vec<bool>`，
+/// 单趟将 `Vec<BlockInfo>` 拆分为连续热路径 `Vec<BlockRange>`、硬切标记与围栏代码块标记，
 /// 同时一次性预留 `EDIT_HEADROOM`，避免二次扩容搬移 8 MiB 块表。
-fn split_block_infos(info: Vec<BlockInfo>) -> (Vec<BlockRange>, Vec<bool>) {
+fn split_block_infos(info: Vec<BlockInfo>) -> (Vec<BlockRange>, Vec<bool>, Vec<bool>) {
     let cap = info.len() + EDIT_HEADROOM;
     let mut blocks = Vec::with_capacity(cap);
     let mut hard_splits = Vec::with_capacity(cap);
+    let mut code_chunks = Vec::with_capacity(cap);
     for b in &info {
         blocks.push(b.range());
         hard_splits.push(b.hard_split);
+        code_chunks.push(b.code_chunk);
     }
-    (blocks, hard_splits)
+    (blocks, hard_splits, code_chunks)
 }
 
 /// 用 `replacement` 替换第 `ix` 块，并把其后所有块搬移 `new_count - 1` 个槽位、
@@ -932,12 +974,15 @@ fn split_block_infos(info: Vec<BlockInfo>) -> (Vec<BlockRange>, Vec<bool>) {
 /// 不用 `Vec::splice`（内部左移 + 右移各一次 memmove，实测 926µs），也不用
 /// 线程分片（macOS Runner 上 `pthread_create` 会把耗时抖动到 2.4ms）。
 /// 热路径元素已压到 16 字节，`copy_within` + 线性加 delta 都能跑满内存带宽。
+#[allow(clippy::too_many_arguments)]
 fn rewrite_tail(
     blocks: &mut Vec<BlockRange>,
     hard: &mut Vec<bool>,
+    code: &mut Vec<bool>,
     ix: usize,
     replacement: &[BlockRange],
     replacement_hard: &[bool],
+    replacement_code: &[bool],
     delta: isize,
 ) {
     const EMPTY: BlockRange = BlockRange { start: 0, end: 0 };
@@ -951,12 +996,14 @@ fn rewrite_tail(
         1 => {
             blocks[ix] = replacement[0];
             hard[ix] = replacement_hard[0];
+            code[ix] = replacement_code[0];
             shift_blocks(&mut blocks[tail_start..], delta);
         }
         // 整块被清空：`remove` 是一次 memmove 左移，再对尾部加 delta。
         0 => {
             blocks.remove(ix);
             hard.remove(ix);
+            code.remove(ix);
             shift_blocks(&mut blocks[ix..], delta);
         }
         // 二次切分：memmove 右移腾出槽位，再对尾部加 delta。
@@ -964,11 +1011,14 @@ fn rewrite_tail(
             let extra = new_count - 1;
             blocks.resize(old_len + extra, EMPTY);
             hard.resize(old_len + extra, false);
+            code.resize(old_len + extra, false);
             blocks.copy_within(tail_start..old_len, tail_start + extra);
             hard.copy_within(tail_start..old_len, tail_start + extra);
+            code.copy_within(tail_start..old_len, tail_start + extra);
             for (k, b) in replacement.iter().enumerate() {
                 blocks[ix + k] = *b;
                 hard[ix + k] = replacement_hard[k];
+                code[ix + k] = replacement_code[k];
             }
             shift_blocks(&mut blocks[ix + new_count..], delta);
         }
@@ -1031,12 +1081,83 @@ fn validate_utf8_parallel(bytes: &[u8]) -> bool {
     })
 }
 
+/// 未闭合孤立围栏的安全上限（64 KiB），防止 50MB 文档首部漏写结束围栏拖慢全文分段。
+const MAX_FENCE_SPAN_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+struct ActiveFence {
+    marker: u8,
+    min_len: usize,
+    opened_at: usize,
+}
+
+/// 判定行首（允许 CommonMark 0..=3 个前导空格）是否开启围栏代码块或独立多行公式块。
+fn detect_fence_open(line: &[u8]) -> Option<(u8, usize)> {
+    let mut spaces = 0usize;
+    while spaces < line.len() && line[spaces] == b' ' {
+        spaces += 1;
+        if spaces > 3 {
+            return None;
+        }
+    }
+    let trimmed = &line[spaces..];
+    let &first = trimmed.first()?;
+    match first {
+        b'`' | b'~' => {
+            let run = trimmed.iter().take_while(|&&c| c == first).count();
+            if run < 3 {
+                return None;
+            }
+            let info = &trimmed[run..];
+            // CommonMark：反引号围栏的 info string 不能再包含反引号（避免误把单行 ```code``` 当多行围栏）。
+            if first == b'`' && info.contains(&b'`') {
+                return None;
+            }
+            Some((first, run))
+        }
+        b'$' if trimmed.starts_with(b"$$") => {
+            let rest = &trimmed[2..];
+            // 单行公式 `$$E=mc^2$$` 在同行闭合，不进入多行围栏态。
+            if rest.windows(2).any(|w| w == b"$$") {
+                return None;
+            }
+            Some((b'$', 2))
+        }
+        _ => None,
+    }
+}
+
+/// 判定行是否闭合当前围栏。
+fn is_fence_close(line: &[u8], f: ActiveFence) -> bool {
+    let mut spaces = 0usize;
+    while spaces < line.len() && line[spaces] == b' ' {
+        spaces += 1;
+        if spaces > 3 {
+            return false;
+        }
+    }
+    let trimmed = &line[spaces..];
+    if f.marker == b'`' || f.marker == b'~' {
+        let run = trimmed.iter().take_while(|&&c| c == f.marker).count();
+        run >= f.min_len
+            && trimmed[run..]
+                .iter()
+                .all(|&b| b == b' ' || b == b'\t')
+    } else {
+        let mut end = trimmed.len();
+        while end > 0 && (trimmed[end - 1] == b' ' || trimmed[end - 1] == b'\t') {
+            end -= 1;
+        }
+        trimmed[..end].ends_with(b"$$")
+    }
+}
+
 /// 建立块索引。纯函数，便于单测直接喂字节。
 ///
-/// 只对全文做**一趟** `memchr` 换行扫描：早先的实现为每个块新建一次
-/// `memchr_iter` 并扫描 4096 字节窗口，50 万次迭代的固定开销让索引阶段
-/// 单独吃掉 ~48ms（占总加载耗时 40%）。改为单趟扫描后同一份 52MB 文档
-/// 的索引耗时降到 10ms 量级。
+/// 只对全文做**一趟** `memchr` 换行扫描，并在单趟中感知 CommonMark 围栏代码块
+/// （`` ``` `` / `~~~`）与多行 `$$` 公式块：
+/// - 围栏内部的空行（`\n\n` / `\r\n\r\n`）绝不会截断代码块；
+/// - 任何单块仍严格遵守 [`MAX_BLOCK_BYTES`]（4096B）硬上限与 UTF-8 字符边界铁律。
 pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
     let len = bytes.len();
     let mut blocks: Vec<BlockInfo> = Vec::with_capacity(len / 96 + 1);
@@ -1045,18 +1166,109 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
     }
 
     let mut pos = 0usize;
+    let mut prev_nl_after = 0usize;
+    let mut fence: Option<ActiveFence> = None;
 
     for i in memchr::memchr_iter(b'\n', bytes) {
-        // 该换行已被之前的硬切吞掉。
+        let raw_line_start = prev_nl_after;
+        prev_nl_after = i + 1;
+
+        // 该换行已被之前的段落分隔或硬切吞掉。
         if i < pos {
             continue;
         }
 
-        // 段落分隔：`\n\n` 或 `\n\r\n`（后者覆盖 `\r\n\r\n`）。
+        let line_start = raw_line_start.max(pos);
+        let mut line_end = i;
+        if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let line = &bytes[line_start..line_end];
+
+        let mut just_closed_fence = false;
+        let mut just_closed_code = false;
+
+        // 围栏状态机仅在行首可能是 `` ` `` / `~` / `$` / 空格时介入，对 50MB 普通正文近乎零开销。
+        if let Some(f) = fence {
+            let maybe_close = if f.marker == b'$' {
+                line.len() >= 2 && matches!(line.last(), Some(b'$' | b' ' | b'\t'))
+            } else {
+                matches!(line.first(), Some(b'`' | b'~' | b' '))
+            };
+            if i.saturating_sub(f.opened_at) > MAX_FENCE_SPAN_BYTES {
+                fence = None;
+            } else if line_start == raw_line_start && maybe_close && is_fence_close(line, f) {
+                just_closed_fence = true;
+                just_closed_code = f.marker != b'$';
+                fence = None;
+            } else {
+                // 仍在围栏内部：绝不在 `\n\n` 处截断，仅在超过 4096B 硬上限时按换行切块。
+                let is_code = f.marker != b'$';
+                while (i + 1) - pos > MAX_BLOCK_BYTES {
+                    let cut = hard_split_point(bytes, pos);
+                    blocks.push(BlockInfo {
+                        start: pos,
+                        end: cut,
+                        hard_split: true,
+                        code_chunk: is_code,
+                    });
+                    pos = cut;
+                }
+                continue;
+            }
+        } else if line_start == raw_line_start
+            && matches!(line.first(), Some(b'`' | b'~' | b'$' | b' '))
+        {
+            if let Some((marker, min_len)) = detect_fence_open(line) {
+                // 围栏紧跟在正文后（无空行分隔）时，先把前面的正文独立成块，让围栏从新块字节 0 开始。
+                if line_start > pos {
+                    while line_start - pos > MAX_BLOCK_BYTES {
+                        let cut = hard_split_point(bytes, pos);
+                        blocks.push(BlockInfo {
+                            start: pos,
+                            end: cut,
+                            hard_split: true,
+                            code_chunk: false,
+                        });
+                        pos = cut;
+                    }
+                    if line_start > pos {
+                        blocks.push(BlockInfo {
+                            start: pos,
+                            end: line_start,
+                            hard_split: false,
+                            code_chunk: false,
+                        });
+                        pos = line_start;
+                    }
+                }
+                let is_code = marker != b'$';
+                fence = Some(ActiveFence {
+                    marker,
+                    min_len,
+                    opened_at: pos,
+                });
+                while (i + 1) - pos > MAX_BLOCK_BYTES {
+                    let cut = hard_split_point(bytes, pos);
+                    blocks.push(BlockInfo {
+                        start: pos,
+                        end: cut,
+                        hard_split: true,
+                        code_chunk: is_code,
+                    });
+                    pos = cut;
+                }
+                continue;
+            }
+        }
+
+        // 段落分隔：`\n\n` 或 `\n\r\n`（后者覆盖 `\r\n\r\n`）；围栏刚闭合时即使后无空行也独立成块。
         let end = if bytes.get(i + 1) == Some(&b'\n') {
             i + 2
         } else if bytes[i + 1..].starts_with(b"\r\n") {
             i + 3
+        } else if just_closed_fence {
+            i + 1
         } else {
             continue;
         };
@@ -1068,25 +1280,32 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
                 start: pos,
                 end: cut,
                 hard_split: true,
+                code_chunk: just_closed_code,
             });
             pos = cut;
         }
 
-        blocks.push(BlockInfo {
-            start: pos,
-            end,
-            hard_split: false,
-        });
-        pos = end;
+        if pos < end {
+            let only_nl = bytes[pos..end].iter().all(|&b| b == b'\n' || b == b'\r');
+            blocks.push(BlockInfo {
+                start: pos,
+                end,
+                hard_split: false,
+                code_chunk: just_closed_code && !only_nl,
+            });
+            pos = end;
+        }
     }
 
     // 尾部：没有段落分隔的剩余部分，同样按上限硬切。
+    let tail_code = fence.is_some_and(|f| f.marker != b'$');
     while len - pos > MAX_BLOCK_BYTES {
         let cut = hard_split_point(bytes, pos);
         blocks.push(BlockInfo {
             start: pos,
             end: cut,
             hard_split: true,
+            code_chunk: tail_code,
         });
         pos = cut;
     }
@@ -1095,6 +1314,7 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
             start: pos,
             end: len,
             hard_split: false,
+            code_chunk: tail_code,
         });
     }
 
@@ -1576,6 +1796,84 @@ mod tests {
             rebuilt.extend_from_slice(&bytes[b.start..b.end]);
         }
         assert_eq!(rebuilt, bytes, "块拼接必须与全量 Rope 字节 100% 一致");
+        assert_eq!(doc.code_chunks.len(), doc.blocks.len(), "code_chunks 必须与 blocks 等长");
+    }
+
+    #[test]
+    fn fenced_code_block_with_blank_lines_stays_intact() {
+        let src = "```shell\n\
+msf5 > nmap -sV 192.168.177.144\n\
+[*] exec: nmap -sV 192.168.177.144\n\
+\n\
+Starting Nmap 7.70 ( https://nmap.org ) at 2019-04-12 13:17 CST\n\
+Nmap scan report for 192.168.177.144\n\
+Host is up (0.00043s latency).\n\
+Not shown: 990 filtered ports\n\
+PORT      STATE SERVICE           VERSION\n\
+21/tcp    open  ftp               Microsoft ftpd\n\
+22/tcp    open  ssh               OpenSSH 7.1 (protocol 2.0)\n\
+80/tcp    open  http              Microsoft IIS httpd 7.5\n\
+4848/tcp  open  ssl/appserv-http?\n\
+8022/tcp  open  http              Apache Tomcat/Coyote JSP engine 1.1\n\
+8080/tcp  open  http              Sun GlassFish Open Source Edition  4.0\n\
+8383/tcp  open  ssl/http          Apache httpd\n\
+9200/tcp  open  http              Elasticsearch REST API 1.1.1 (name: Turac; Lucene 4.7)\n\
+49153/tcp open  msrpc             Microsoft Windows RPC\n\
+49154/tcp open  msrpc             Microsoft Windows RPC\n\
+MAC Address: 00:0C:29:D7:02:F6 (VMware)\n\
+Service Info: OS: Windows; CPE: cpe:/o:microsoft:windows\n\
+\n\
+Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .\n\
+Nmap done: 1 IP address (1 host up) scanned in 82.54 seconds\n\
+msf5 >\n\
+```\n\n";
+
+        let doc = Document::from_bytes(src.as_bytes());
+        assert_eq!(doc.block_count(), 1, "含空行的围栏代码块必须保持为单个完整块");
+        assert!(doc.code_chunks[0]);
+        assert!(!doc.hard_splits[0]);
+
+        let parsed = crate::markdown::parse_rich_block(&doc.block_text(0));
+        assert_eq!(parsed.nodes.len(), 1);
+        match &parsed.nodes[0] {
+            crate::markdown::RichNode::CodeBlock { lang, code } => {
+                assert_eq!(lang, "shell");
+                assert!(code.contains("msf5 > nmap -sV 192.168.177.144"));
+                assert!(code.contains("Starting Nmap 7.70"));
+                assert!(code.contains("Service detection performed."));
+            }
+            other => panic!("期望单个 CodeBlock，实际得到: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prose_adjacent_to_fenced_code_splits_cleanly() {
+        let src = "前置说明：\n```shell\necho 1\n\necho 2\n```\n后置说明。\n\n";
+        let doc = Document::from_bytes(src.as_bytes());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(0), "前置说明：");
+        assert!(!doc.code_chunks[0]);
+        assert!(doc.edit_text(1).starts_with("```shell"));
+        assert!(doc.edit_text(1).ends_with("```"));
+        assert!(doc.code_chunks[1]);
+        assert_eq!(doc.edit_text(2), "后置说明。");
+        assert!(!doc.code_chunks[2]);
+    }
+
+    #[test]
+    fn oversized_fenced_code_block_respects_4096_hard_cap() {
+        let mut src = String::from("```shell\n");
+        for i in 0..160 {
+            src.push_str(&format!("line {i:03}: 9200/tcp open http Elasticsearch REST API 1.1.1\n"));
+            if i % 20 == 19 {
+                src.push('\n');
+            }
+        }
+        src.push_str("```\n\n");
+        let blocks = index_blocks(src.as_bytes());
+        assert_contiguous(src.as_bytes(), &blocks);
+        assert!(blocks.len() >= 3);
+        assert!(blocks.iter().all(|b| b.code_chunk));
     }
 
     #[test]

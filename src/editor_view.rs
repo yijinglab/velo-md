@@ -172,8 +172,14 @@ pub struct EditorView {
     welcome: bool,
     /// 根节点焦点句柄，用于承接全局快捷键与方向键导航。
     focus_handle: FocusHandle,
-    /// 虚拟列表滚动句柄，供大纲跳转、压测跳行与搜索结果定位使用。
+    /// 虚拟列表滚动句柄，供大纲跳转、压测跳行、搜索定位与右侧滚动条使用。
     scroll_handle: VirtualListScrollHandle,
+    /// 左侧边栏滚动句柄，供目录树与大纲滚轮/滚动条联动。
+    sidebar_scroll: ScrollHandle,
+    /// 右侧主滚动条拖拽状态：记录按下时指针距滑块顶端的像素偏移。
+    scrollbar_drag_grab: Option<f32>,
+    /// 右侧主滚动条悬停态（高亮加宽滑块）。
+    scrollbar_hovered: bool,
     /// 标题大纲。
     headings: Vec<HeadingEntry>,
     /// 全文搜索与替换输入框。
@@ -252,6 +258,9 @@ impl EditorView {
             welcome,
             focus_handle,
             scroll_handle: VirtualListScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            scrollbar_drag_grab: None,
+            scrollbar_hovered: false,
             headings: Vec::new(),
             search_input,
             replace_input,
@@ -880,7 +889,9 @@ impl EditorView {
                 BlockOutcome::ModifyCurrent(next) => {
                     let lines = next.lines().count().max(1);
                     let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
-                    let active_h = ((lines as f32) * 21.0 + 96.0).clamp(140.0, 440.0).max(base_h);
+                    let active_h = ((lines as f32) * 21.0 + 96.0)
+                        .clamp(140.0, 620.0)
+                        .max(base_h.min(620.0));
                     self.input
                         .update(cx, |state, cx| state.set_value(next, &mut *window, cx));
                     self.set_item_height(ix, active_h);
@@ -1001,7 +1012,7 @@ impl EditorView {
                     .get(ix)
                     .map(|b| (b.len() / 84).max(1))
                     .unwrap_or(1);
-                (base_h.max((lines as f32) * 19.0 + 28.0)).min(420.0)
+                (base_h.max((lines as f32) * 19.0 + 28.0)).min(3600.0)
             }
         }
     }
@@ -1026,8 +1037,37 @@ impl EditorView {
         let text = self.doc.edit_text(ix);
         let lines = text.lines().count().max(1);
         ((lines as f32) * 21.0 + 92.0)
-            .clamp(140.0, 440.0)
-            .max(base_h)
+            .clamp(140.0, 620.0)
+            .max(base_h.min(620.0))
+    }
+
+    /// 块级代码在窄栏或超长单行折行时若实际视觉高度高于初始估算，原地平滑抬高行高避免裁切。
+    fn maybe_expand_code_block_height(&mut self, ix: usize, code: &str) -> bool {
+        let chars_per_line = if self.view_mode == ViewMode::Split {
+            46usize
+        } else {
+            84usize
+        };
+        let mut visual_lines = 0usize;
+        for line in code.lines() {
+            visual_lines += line.len().div_ceil(chars_per_line).max(1);
+        }
+        let needed = (visual_lines.max(1) as f32 * 19.0 + 62.0).clamp(76.0, 3600.0);
+        let current = self
+            .item_sizes
+            .get(ix)
+            .map(|s| s.height.as_f32())
+            .unwrap_or(0.0);
+        if needed > current + 4.0 && self.active_block != Some(ix) {
+            if let Some(slot) = self.base_heights.get_mut(ix) {
+                if needed > *slot {
+                    *slot = needed;
+                }
+            }
+            self.set_item_height(ix, needed);
+            return true;
+        }
+        false
     }
 
     fn set_item_height(&mut self, ix: usize, height: f32) {
@@ -1055,13 +1095,27 @@ impl EditorView {
     }
 
     /// 获取或解析单块的 RichBlock（按 `(ix, revision)` 走视口级 128 项 LRU 缓存）。
+    ///
+    /// 对于超过 4096B 硬上限切分出的大围栏代码块续块（不含开头的 ```` ``` ````），
+    /// 自动还原为 `RichNode::CodeBlock`，防止大代码块后半段退化为普通正文。
     fn rich_block_for(&mut self, ix: usize) -> Arc<RichBlock> {
         let key = (ix, self.doc.revision);
         if let Some(cached) = self.parsed_cache.get(&key) {
             return cached.clone();
         }
         let text = self.doc.block_text(ix);
-        let parsed = Arc::new(markdown::parse_rich_block(&text));
+        let is_code_chunk = self.doc.code_chunks.get(ix).copied().unwrap_or(false);
+        let parsed = if is_code_chunk && !starts_with_fence_marker(&text) {
+            let code = strip_trailing_closing_fence(&text);
+            Arc::new(RichBlock {
+                nodes: vec![RichNode::CodeBlock {
+                    lang: "code (续)".to_owned(),
+                    code,
+                }],
+            })
+        } else {
+            Arc::new(markdown::parse_rich_block(&text))
+        };
         self.parsed_cache.put(key, parsed.clone());
         parsed
     }
@@ -1088,8 +1142,8 @@ impl EditorView {
         let disp_h = self.display_height_for(ix, base_h);
         let lines = text.lines().count().max(1);
         let active_h = ((lines as f32) * 21.0 + 92.0)
-            .clamp(140.0, 440.0)
-            .max(disp_h);
+            .clamp(140.0, 620.0)
+            .max(disp_h.min(620.0));
 
         // 用 `&mut *window` 重借用，避免 `&mut Window` 被闭包移走。
         self.input
@@ -4164,6 +4218,10 @@ impl EditorView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
+            .on_scroll_wheel(cx.listener(|_this, _ev: &ScrollWheelEvent, _window, cx| {
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .gap(px(3.0))
@@ -4608,6 +4666,45 @@ impl EditorView {
             }
         }
 
+        let sb_max_y = self.sidebar_scroll.max_offset().height.as_f32().max(0.0);
+        let sb_body: AnyElement = if sb_max_y > 1.0 {
+            let sb_cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, sb_max_y);
+            let approx_view = 460.0f32;
+            let rail_h = 440.0f32;
+            let thumb_h = ((approx_view / (approx_view + sb_max_y)) * rail_h).clamp(24.0, rail_h);
+            let ratio = (sb_cur_y / sb_max_y).clamp(0.0, 1.0);
+            let thumb_top = 4.0 + ratio * (rail_h - thumb_h).max(0.0);
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(list)
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(thumb_top))
+                                .left(px(1.5))
+                                .w(px(4.0))
+                                .h(px(thumb_h))
+                                .rounded(px(2.0))
+                                .bg(rgb(t.border_subtle)),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
+
         div()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
@@ -4629,7 +4726,7 @@ impl EditorView {
                     .child(self.tab_button("大纲", 1, t, cx))
                     .child(self.tab_button("指标", 2, t, cx)),
             )
-            .child(list)
+            .child(sb_body)
             .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             // 底部架构规格卡片
             .child(
@@ -4651,33 +4748,192 @@ impl EditorView {
             )
     }
 
-    // ------------------------------------------------------------------ 画布与多行富文本渲染
+    // ------------------------------------------------------------------ 画布、右侧滚动条与多行富文本渲染
 
-    fn canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 计算主画布在窗口坐标系中的 `(top_y, viewport_height)`，供右侧滚动条点击与拖拽精确映射。
+    fn canvas_viewport_metrics(&self, window: &Window) -> (f32, f32) {
+        let mut top = MENUBAR_HEIGHT + 1.0;
+        if self.toolbar_open && !self.zen_mode {
+            top += TOOLBAR_HEIGHT + 1.0;
+        }
+        if self.pending_action.is_some() {
+            top += 36.0 + 1.0;
+        }
+        if self.search_open {
+            top += if self.replace_open { 75.0 } else { 41.0 };
+        }
+        let bottom = STATUSBAR_HEIGHT + 1.0;
+        let win_h = window.viewport_size().height.as_f32();
+        let h = (win_h - top - bottom).max(80.0);
+        (top, h)
+    }
+
+    /// 计算右侧滚动条滑块的 `(thumb_top, thumb_height, scrollable)`。
+    fn scrollbar_thumb_metrics(&self, track_h: f32) -> (f32, f32, bool) {
+        let base = self.scroll_handle.base_handle();
+        let max_y = base.max_offset().height.as_f32().max(0.0);
+        let cur_y = (-base.offset().y.as_f32()).clamp(0.0, max_y);
+        let pad = 4.0f32;
+        let rail_h = (track_h - pad * 2.0).max(28.0);
+
+        let effective_max = if max_y > 0.5 {
+            max_y
+        } else if self.doc.block_count() <= 2048 {
+            let total_h: f32 = self.item_sizes.iter().map(|s| s.height.as_f32()).sum();
+            (total_h - track_h).max(0.0)
+        } else {
+            ((self.doc.block_count() as f32) * 48.0 - track_h).max(0.0)
+        };
+
+        if effective_max <= 1.0 {
+            return (pad, rail_h, false);
+        }
+
+        let content_h = track_h + effective_max;
+        let thumb_h = ((track_h / content_h) * rail_h).clamp(28.0, rail_h);
+        let ratio = if max_y > 0.5 {
+            (cur_y / max_y).clamp(0.0, 1.0)
+        } else {
+            let v_start = self.visible_window.0.load(Ordering::Relaxed);
+            let denom = self.doc.block_count().saturating_sub(1).max(1) as f32;
+            (v_start as f32 / denom).clamp(0.0, 1.0)
+        };
+        let travel = (rail_h - thumb_h).max(0.0);
+        (pad + ratio * travel, thumb_h, true)
+    }
+
+    /// 按 `[0.0, 1.0]` 比例将画布滚动到目标位置（支持 50 万块极速拖拽与小文档亚像素平滑定位）。
+    fn scroll_canvas_to_ratio(&mut self, ratio: f32) {
+        let clamped = ratio.clamp(0.0, 1.0);
+        let base = self.scroll_handle.base_handle();
+        let max_y = base.max_offset().height.as_f32().max(0.0);
+        if max_y > 0.5 {
+            base.set_offset(Point::new(px(0.0), px(-(clamped * max_y))));
+        } else if self.doc.block_count() > 1 {
+            let last = self.doc.block_count() - 1;
+            let target = ((clamped * last as f32).round() as usize).min(last);
+            let strategy = if clamped >= 0.995 {
+                ScrollStrategy::Bottom
+            } else {
+                ScrollStrategy::Top
+            };
+            self.scroll_handle.scroll_to_item(target, strategy);
+        }
+    }
+
+    fn canvas_scrollbar(&self, track_h: f32, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (thumb_top, thumb_h, scrollable) = self.scrollbar_thumb_metrics(track_h);
+        let dragging = self.scrollbar_drag_grab.is_some();
+        let active = dragging || self.scrollbar_hovered;
+        let thumb_w = if active { 8.0 } else { 6.0 };
+        let thumb_color = if !scrollable {
+            t.border_hairline
+        } else if dragging {
+            t.accent
+        } else if self.scrollbar_hovered {
+            t.text_secondary
+        } else {
+            t.text_muted
+        };
+
+        div()
+            .id("canvas-scrollbar-rail")
+            .w(px(14.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(t.bg_frame))
+            .flex()
+            .flex_row()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.scrollbar_hovered != *hovered {
+                    this.scrollbar_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    let (canvas_top, track_h) = this.canvas_viewport_metrics(window);
+                    let (thumb_top, thumb_h, scrollable) = this.scrollbar_thumb_metrics(track_h);
+                    if !scrollable {
+                        cx.notify();
+                        return;
+                    }
+                    let local_y = (ev.position.y.as_f32() - canvas_top).clamp(0.0, track_h);
+                    if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
+                        this.scrollbar_drag_grab = Some(local_y - thumb_top);
+                    } else {
+                        let grab = thumb_h * 0.5;
+                        this.scrollbar_drag_grab = Some(grab);
+                        let travel = (track_h - 8.0 - thumb_h).max(1.0);
+                        let ratio = (local_y - 4.0 - grab) / travel;
+                        this.scroll_canvas_to_ratio(ratio);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(thumb_top))
+                            .left(px((13.0 - thumb_w) * 0.5))
+                            .w(px(thumb_w))
+                            .h(px(thumb_h))
+                            .rounded(px(4.0))
+                            .bg(rgb(thumb_color)),
+                    ),
+            )
+    }
+
+    fn canvas(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let entity = cx.entity();
         let item_sizes = self.item_sizes.clone();
+        let (_, track_h) = self.canvas_viewport_metrics(window);
 
         div()
-            .id("canvas-backdrop")
             .flex_1()
+            .min_w_0()
             .h_full()
+            .flex()
+            .flex_row()
             .bg(rgb(t.bg_canvas))
-            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                // 点击 780px 栏宽之外的画布留白区 -> 立即提交当前激活块。
-                if this.active_block.is_some() {
-                    this.commit_active_block(Some(window), cx);
-                }
-            }))
             .child(
-                v_virtual_list(
-                    entity,
-                    "velo-md-blocks",
-                    item_sizes,
-                    move |this: &mut Self,
-                          range: Range<usize>,
-                          window: &mut Window,
-                          cx: &mut Context<Self>| {
+                div()
+                    .id("canvas-backdrop")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .on_scroll_wheel(cx.listener(|_this, _ev: &ScrollWheelEvent, _window, cx| {
+                        // 滚轮滚动时通知视图重绘，保证右侧滚动条滑块 120Hz 实时跟随。
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        // 点击 780px 栏宽之外的画布留白区 -> 立即提交当前激活块。
+                        if this.active_block.is_some() {
+                            this.commit_active_block(Some(window), cx);
+                        }
+                    }))
+                    .child(
+                        v_virtual_list(
+                            entity,
+                            "velo-md-blocks",
+                            item_sizes,
+                            move |this: &mut Self,
+                                  range: Range<usize>,
+                                  window: &mut Window,
+                                  cx: &mut Context<Self>| {
                         let t = this.theme();
                         let scale_factor = window.scale_factor().clamp(1.0, 4.0);
                         this.last_scale_factor = scale_factor;
@@ -4813,8 +5069,10 @@ impl EditorView {
                             .collect::<Vec<_>>()
                     },
                 )
-                .track_scroll(&self.scroll_handle),
+                                .track_scroll(&self.scroll_handle),
+                    ),
             )
+            .child(self.canvas_scrollbar(track_h, t, cx))
     }
 
     /// 渲染纯源码块卡片（供「纯源码模式」与「分栏对照模式」左侧窗格使用）。
@@ -4847,7 +5105,7 @@ impl EditorView {
             if body.trim().is_empty() {
                 "（空白段落 — 点击编辑源码）".to_owned()
             } else {
-                truncate(&body, 900)
+                truncate(&body, 4096)
             }
         };
 
@@ -5156,7 +5414,8 @@ impl EditorView {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_hard_split = self.doc.hard_splits.get(ix).copied().unwrap_or(false);
+        let is_code_chunk = self.doc.code_chunks.get(ix).copied().unwrap_or(false);
+        let is_hard_split = self.doc.hard_splits.get(ix).copied().unwrap_or(false) && !is_code_chunk;
         let is_current_match = current_match_block == Some(ix);
         let is_search_hit = self.search_open && self.match_set.contains(&ix);
         let is_selected = self.selected_block == Some(ix);
@@ -5242,6 +5501,14 @@ impl EditorView {
                         .child("空白段落 — 点击输入 Markdown 正文、代码块或 $LaTeX$ 公式…"),
                 )
                 .into_any_element();
+        }
+
+        if block.nodes.len() == 1 {
+            if let Some(RichNode::CodeBlock { code, .. }) = block.nodes.first() {
+                if self.maybe_expand_code_block_height(ix, code) {
+                    cx.notify();
+                }
+            }
         }
 
         let is_single_math =
@@ -6545,6 +6812,33 @@ impl Render for EditorView {
             .flex_col()
             .bg(rgb(t.bg_canvas))
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(grab) = this.scrollbar_drag_grab {
+                    if !ev.dragging() {
+                        this.scrollbar_drag_grab = None;
+                        cx.notify();
+                        return;
+                    }
+                    let (canvas_top, track_h) = this.canvas_viewport_metrics(window);
+                    let (_, thumb_h, scrollable) = this.scrollbar_thumb_metrics(track_h);
+                    if scrollable {
+                        let local_y = ev.position.y.as_f32() - canvas_top;
+                        let travel = (track_h - 8.0 - thumb_h).max(1.0);
+                        let ratio = (local_y - 4.0 - grab) / travel;
+                        this.scroll_canvas_to_ratio(ratio);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.scrollbar_drag_grab.is_some() {
+                        this.scrollbar_drag_grab = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_shortcut(ev, window, cx);
             }));
@@ -6572,7 +6866,7 @@ impl Render for EditorView {
                 .overflow_hidden()
                 .child(self.sidebar(cx))
                 .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
-                .child(self.canvas(cx))
+                .child(self.canvas(window, cx))
         } else {
             div()
                 .flex_1()
@@ -6580,7 +6874,7 @@ impl Render for EditorView {
                 .flex()
                 .flex_row()
                 .overflow_hidden()
-                .child(self.canvas(cx))
+                .child(self.canvas(window, cx))
         };
 
         let mut tree = root
@@ -6879,6 +7173,29 @@ fn first_latex_in_text(text: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// 判断块文本首行（忽略前导空格/制表符）是否以围栏代码块起始标记开头。
+fn starts_with_fence_marker(text: &str) -> bool {
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// 剥离超长围栏代码块末尾续块上的结束围栏行（如 ```` ``` ```` 或 `~~~`），保留真实代码内容。
+fn strip_trailing_closing_fence(text: &str) -> String {
+    let body = text.trim_end_matches(['\n', '\r']);
+    let mut lines: Vec<&str> = body.lines().collect();
+    if let Some(last) = lines.last() {
+        let trimmed = last.trim();
+        let is_backtick_fence =
+            trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'`');
+        let is_tilde_fence =
+            trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'~');
+        if is_backtick_fence || is_tilde_fence {
+            lines.pop();
+        }
+    }
+    lines.join("\n")
 }
 
 /// 千分位格式化（用于大文档块号与字节数展示）。

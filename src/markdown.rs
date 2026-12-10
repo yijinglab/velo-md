@@ -709,12 +709,9 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
     let rest = &body[i..];
 
     match first {
-        // 围栏代码块：卡片顶栏 + 内行数 * 19.5
-        b'`' if rest.starts_with(b"```") => {
-            let lines = memchr::memchr_iter(b'\n', rest).count() + 1;
-            let inner = lines.saturating_sub(2).max(1);
-            (54.0 + inner as f32 * 19.5).clamp(76.0, 420.0)
-        }
+        // 围栏代码块（支持 ``` 与 ~~~）：按视觉折行数估算，允许长代码块完整展示不截断
+        b'`' if rest.starts_with(b"```") => estimate_fenced_code_height(rest),
+        b'~' if rest.starts_with(b"~~~") => estimate_fenced_code_height(rest),
         // 块级公式卡片（渲染完成后若实际矩阵更高还会按真实像素微调）
         b'$' if rest.starts_with(b"$$") => 104.0,
         // 标题：H1..H6 递减字号 + 底部留白
@@ -750,29 +747,61 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
         b'|' => {
             let raw_rows = memchr::memchr_iter(b'\n', rest).count() + 1;
             let visible_rows = if raw_rows >= 2 { raw_rows - 1 } else { raw_rows };
-            (visible_rows as f32 * 30.0 + 20.0).clamp(64.0, 420.0)
+            (visible_rows as f32 * 30.0 + 20.0).clamp(64.0, 2400.0)
         }
         // 引用块：按显式行数 + 长行折行估算
         b'>' => {
             let lines = estimate_wrapped_lines(rest, 96, 76);
-            (26.0 + lines as f32 * 23.0).clamp(48.0, 400.0)
+            (26.0 + lines as f32 * 23.0).clamp(48.0, 2400.0)
         }
         // 无序列表 / 任务列表
         b'-' | b'*' | b'+' if rest.get(1) == Some(&b' ') => {
             let lines = estimate_wrapped_lines(rest, 100, 80);
-            (20.0 + lines as f32 * 24.5).clamp(40.0, 420.0)
+            (20.0 + lines as f32 * 24.5).clamp(40.0, 2400.0)
         }
         // 有序列表 `1. `
         b'0'..=b'9' if is_ordered_list_prefix(rest) => {
             let lines = estimate_wrapped_lines(rest, 100, 80);
-            (20.0 + lines as f32 * 24.5).clamp(40.0, 420.0)
+            (20.0 + lines as f32 * 24.5).clamp(40.0, 2400.0)
         }
         // 普通段落：中英混排按字节宽度估算折行（快路径，O(1) 抽样 + 单趟换行统计）
         _ => {
             let lines = estimate_wrapped_lines(rest, 112, 86);
-            (20.0 + lines as f32 * 23.5).clamp(38.0, 400.0)
+            (20.0 + lines as f32 * 23.5).clamp(38.0, 2400.0)
         }
     }
+}
+
+/// 估算围栏代码块（含 >4096B 切分后的续块）渲染高度，防止长代码块在底部被裁切。
+pub fn estimate_code_chunk_height(raw: &[u8]) -> f32 {
+    let mut end = raw.len();
+    while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let body = &raw[..end];
+    if body.is_empty() {
+        return 76.0;
+    }
+    estimate_fenced_code_height(body)
+}
+
+fn estimate_fenced_code_height(rest: &[u8]) -> f32 {
+    // 剥离首行 opening fence（若有）后按 12px 等宽字体估算折行数，保留充足留白。
+    let inner = if rest.starts_with(b"```") || rest.starts_with(b"~~~") {
+        if let Some(nl) = memchr::memchr(b'\n', rest) {
+            &rest[nl + 1..]
+        } else {
+            b""
+        }
+    } else {
+        rest
+    };
+    let visual_lines = if inner.is_empty() {
+        1
+    } else {
+        estimate_wrapped_lines(inner, 104, 84)
+    };
+    (60.0 + visual_lines as f32 * 19.2).clamp(76.0, 3600.0)
 }
 
 fn is_ordered_list_prefix(bytes: &[u8]) -> bool {
@@ -1041,5 +1070,16 @@ mod tests {
     fn hard_split_height_is_bounded() {
         let big = vec![b'A'; 4096];
         assert_eq!(estimate_block_height_with_flag(&big, true), 118.0);
+    }
+
+    #[test]
+    fn long_fenced_code_block_height_is_not_clipped_at_420() {
+        let mut block = String::from("```shell\n");
+        for i in 0..26 {
+            block.push_str(&format!("line {i}: 22/tcp open ssh OpenSSH 7.1\n"));
+        }
+        block.push_str("```\n");
+        let h = estimate_block_height(block.as_bytes());
+        assert!(h > 500.0, "26 行代码块估算高度 {h} 不应被旧上限 420px 裁切");
     }
 }
