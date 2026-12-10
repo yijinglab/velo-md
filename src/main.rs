@@ -13,6 +13,7 @@ mod document;
 mod editor_view;
 mod file_io;
 mod formatting;
+mod image_engine;
 mod markdown;
 mod stress_gen;
 mod theme;

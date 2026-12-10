@@ -625,6 +625,25 @@ impl Document {
             .position(|(i, h)| *h && !self.code_chunks.get(i).copied().unwrap_or(false))
     }
 
+    /// 零分配 SIMD 预筛第 `ix` 块是否可能包含 Markdown / HTML 图片标记（供 Lookahead-3 预加载使用）。
+    pub fn block_may_have_image(&self, ix: usize) -> bool {
+        let Some(b) = self.blocks.get(ix) else {
+            return false;
+        };
+        if self.code_chunks.get(ix).copied().unwrap_or(false)
+            || self.hard_splits.get(ix).copied().unwrap_or(false)
+        {
+            return false;
+        }
+        let slice = self.rope.byte_slice(b.start..b.end);
+        for chunk in slice.chunks() {
+            if memchr::memchr2(b'!', b'<', chunk.as_bytes()).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 构建内置交互功能演示文档：展示多行富文本、任务清单、GFM 表格、
     /// 代码块一键复制、Typst 公式、带色 BGRA 校验、残缺公式降级与 4096B 硬截断。
     pub fn showcase_document() -> Self {
@@ -1874,6 +1893,20 @@ msf5 >\n\
         assert_contiguous(src.as_bytes(), &blocks);
         assert!(blocks.len() >= 3);
         assert!(blocks.iter().all(|b| b.code_chunk));
+    }
+
+    #[test]
+    fn block_may_have_image_skips_code_blocks_and_matches_images() {
+        let src = "普通文本段落\n\n\
+```markdown\n![not_a_real_img](foo.png)\n```\n\n\
+![1554871479817](F:\\我的坚果云\\Typora\\MSF 3rd\\1554871479817.png)\n\n\
+<img src=\"assets/logo.png\" width=\"200\" />\n\n";
+        let doc = Document::from_bytes(src.as_bytes());
+        assert_eq!(doc.block_count(), 4);
+        assert!(!doc.block_may_have_image(0));
+        assert!(!doc.block_may_have_image(1), "围栏代码块内的图片语法不应触发预加载");
+        assert!(doc.block_may_have_image(2));
+        assert!(doc.block_may_have_image(3));
     }
 
     #[test]

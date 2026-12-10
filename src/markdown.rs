@@ -6,6 +6,7 @@
 //! 实现上刻意只匹配 `Event::Start(tag)` / `Event::End(_)` / 文本与公式事件，
 //! 样式由标签栈推导，从而不依赖 `TagEnd` 各变体的具体形状。
 
+use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
@@ -219,11 +220,16 @@ pub fn parse_block(text: &str) -> Vec<Segment> {
     out
 }
 
-/// 富文本块内的行内元素：要么是带样式文本，要么是行内/嵌入公式。
+/// 富文本块内的行内元素：带样式文本、行内/嵌入公式、或嵌套图片（如列表项/引用/表格内的截图）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum InlineItem {
     Text { text: String, style: SpanStyle },
     Math { latex: String, display: bool },
+    Image {
+        alt: String,
+        src: String,
+        width_hint: Option<f32>,
+    },
 }
 
 /// 列表项前缀标记。
@@ -268,6 +274,12 @@ pub enum RichNode {
     DisplayMath {
         latex: String,
     },
+    /// 块级图片卡片（兼容 Windows 含空格/反斜杠路径、相对路径、`file://`、`data:` URI 与 HTML `<img>`）。
+    Image {
+        alt: String,
+        src: String,
+        width_hint: Option<f32>,
+    },
     Table {
         headers: Vec<Vec<InlineItem>>,
         rows: Vec<Vec<Vec<InlineItem>>>,
@@ -311,13 +323,400 @@ fn push_inline_text(target: &mut Vec<InlineItem>, text: &str, style: SpanStyle) 
     });
 }
 
+/// 预处理 Markdown 图片语法，使 `pulldown-cmark` 能够无损解析含空格、反斜杠与括号的
+/// Windows/Typora 路径（如 `![1554871479817](F:\我的坚果云\Typora\MSF 3rd\1554871479817.png)`）。
+///
+/// 不含 `![` 的普通段落零分配直接借用返回，对 50MB 文档零开销。
+pub fn normalize_markdown_images_for_cmark(text: &str) -> Cow<'_, str> {
+    if !text.contains("![") {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut changed = false;
+    let mut in_fence: Option<(u8, usize)> = None;
+
+    for segment in text.split_inclusive('\n') {
+        let line_no_nl = segment.trim_end_matches(&['\n', '\r'][..]);
+        let nl_suffix = &segment[line_no_nl.len()..];
+
+        // 跳过围栏代码块内部，避免改写示例代码里的 Markdown 图片语法。
+        let trimmed_lead = line_no_nl.trim_start_matches(' ');
+        let lead_spaces = line_no_nl.len() - trimmed_lead.len();
+        if let Some((marker, min_len)) = in_fence {
+            if lead_spaces <= 3 {
+                let run = trimmed_lead.bytes().take_while(|&b| b == marker).count();
+                if run >= min_len && trimmed_lead[run..].bytes().all(|b| b == b' ' || b == b'\t') {
+                    in_fence = None;
+                }
+            }
+            out.push_str(segment);
+            continue;
+        } else if lead_spaces <= 3 {
+            if let Some(&first) = trimmed_lead.as_bytes().first() {
+                if first == b'`' || first == b'~' {
+                    let run = trimmed_lead.bytes().take_while(|&b| b == first).count();
+                    if run >= 3 && !(first == b'`' && trimmed_lead[run..].as_bytes().contains(&b'`')) {
+                        in_fence = Some((first, run));
+                        out.push_str(segment);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if !line_no_nl.contains("![") {
+            out.push_str(segment);
+            continue;
+        }
+
+        if rewrite_images_on_line(line_no_nl, &mut out) {
+            changed = true;
+        }
+        out.push_str(nl_suffix);
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn rewrite_images_on_line(line: &str, out: &mut String) -> bool {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut code_ticks = 0usize;
+    let mut changed = false;
+
+    while i < len {
+        // 追踪行内反引号代码段，避免改写 `` `![alt](path)` ``。
+        if bytes[i] == b'`' {
+            let mut run = 0usize;
+            while i + run < len && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            out.push_str(&line[i..i + run]);
+            i += run;
+            continue;
+        }
+
+        if code_ticks == 0 && bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some((alt_end, dest_start, dest_end, raw_dest, title_part)) =
+                parse_inline_image_span(line, i)
+            {
+                let needs_wrap = raw_dest.bytes().any(|b| {
+                    b == b' ' || b == b'\\' || b == b'(' || b == b')' || b == b'<' || b == b'>'
+                });
+                if needs_wrap || bytes.get(dest_start) == Some(&b'<') {
+                    changed = true;
+                    // 复制 `![alt](`
+                    out.push_str(&line[i..=alt_end + 1]);
+                    out.push('<');
+                    for ch in raw_dest.chars() {
+                        match ch {
+                            '\\' => out.push_str("\\\\"),
+                            '<' => out.push_str("%3C"),
+                            '>' => out.push_str("%3E"),
+                            _ => out.push(ch),
+                        }
+                    }
+                    out.push('>');
+                    if !title_part.is_empty() {
+                        out.push(' ');
+                        out.push_str(title_part);
+                    }
+                    out.push(')');
+                    i = dest_end + 1;
+                    continue;
+                }
+            }
+        }
+
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&line[i..i + ch_len]);
+        i += ch_len;
+    }
+
+    changed
+}
+
+/// 尝试在单行 `line` 的 `start`（指向 `![`）处匹配 `![alt](dest [title])`。
+/// 返回 `(closing_bracket_idx, dest_open_after_paren, closing_paren_idx, raw_dest, title_part)`。
+fn parse_inline_image_span<'a>(
+    line: &'a str,
+    start: usize,
+) -> Option<(usize, usize, usize, &'a str, &'a str)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    // 1) 找匹配的 `]`（支持嵌套 `[...]` 与 `\]` 转义）
+    let mut j = start + 2;
+    let mut bracket_depth = 1usize;
+    while j < len {
+        if bytes[j] == b'\\' && j + 1 < len {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'[' {
+            bracket_depth += 1;
+        } else if bytes[j] == b']' {
+            bracket_depth -= 1;
+            if bracket_depth == 0 {
+                break;
+            }
+        }
+        j += 1;
+    }
+    if j >= len || bytes.get(j + 1) != Some(&b'(') {
+        return None;
+    }
+
+    let alt_end = j;
+    let dest_open = j + 2;
+    let mut k = dest_open;
+    while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
+        k += 1;
+    }
+    if k >= len {
+        return None;
+    }
+
+    // 情况 A：已经用 `<...>` 包裹
+    if bytes[k] == b'<' {
+        let inner_start = k + 1;
+        let mut m = inner_start;
+        while m < len && bytes[m] != b'>' {
+            m += 1;
+        }
+        if m >= len {
+            return None;
+        }
+        let raw_dest = &line[inner_start..m];
+        let mut close_p = m + 1;
+        while close_p < len && bytes[close_p] != b')' {
+            close_p += 1;
+        }
+        if close_p >= len {
+            return None;
+        }
+        let title_part = line[m + 1..close_p].trim();
+        return Some((alt_end, k, close_p, raw_dest, title_part));
+    }
+
+    // 情况 B：裸路径（支持含空格如 `MSF 3rd`、反斜杠与成对括号如 `img (1).png`）
+    let mut m = k;
+    let mut paren_depth = 0usize;
+    while m < len {
+        match bytes[m] {
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+        m += 1;
+    }
+    if m >= len {
+        return None;
+    }
+
+    let inner = line[k..m].trim();
+    if inner.is_empty() {
+        return None;
+    }
+
+    // 检查尾部是否带可选引号标题：`path/to/img.png "title"` 或 `'title'`
+    let (raw_dest, title_part) = split_optional_image_title(inner);
+    if raw_dest.is_empty() {
+        return None;
+    }
+    Some((alt_end, k, m, raw_dest, title_part))
+}
+
+fn split_optional_image_title(inner: &str) -> (&str, &str) {
+    let trimmed = inner.trim();
+    for quote in ['"', '\''] {
+        if trimmed.ends_with(quote) && trimmed.len() >= 4 {
+            let without_last = &trimmed[..trimmed.len() - 1];
+            if let Some(open_q) = without_last.rfind(quote) {
+                if open_q >= 2 && trimmed.as_bytes()[open_q - 1] == b' ' {
+                    let dest = trimmed[..open_q].trim_end();
+                    let title = &trimmed[open_q..];
+                    if !dest.is_empty() {
+                        return (dest, title);
+                    }
+                }
+            }
+        }
+    }
+    (trimmed, "")
+}
+
+/// 解析 Typora / Markdown 中常见的 HTML `<img src="..." alt="..." width="..." style="zoom:50%;" />`。
+fn parse_html_img_tag(html: &str) -> Option<(String, String, Option<f32>)> {
+    let lower = html.to_ascii_lowercase();
+    let img_pos = lower.find("<img")?;
+    let after = html.as_bytes().get(img_pos + 4)?;
+    if !after.is_ascii_whitespace() {
+        return None;
+    }
+    let tag_slice = &html[img_pos + 4..];
+    let tag_end = tag_slice.find('>')?;
+    let attrs = &tag_slice[..tag_end];
+
+    let src = extract_html_attr(attrs, "src")?;
+    if src.trim().is_empty() {
+        return None;
+    }
+    let alt = extract_html_attr(attrs, "alt").unwrap_or_default();
+    let mut width_hint = extract_html_attr(attrs, "width").and_then(|w| parse_width_or_zoom(&w));
+    if width_hint.is_none() {
+        if let Some(style) = extract_html_attr(attrs, "style") {
+            width_hint = parse_style_zoom_or_width(&style);
+        }
+    }
+    Some((src, alt, width_hint))
+}
+
+fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(name) {
+        let pos = search_from + rel;
+        let prev_ok = pos == 0
+            || attrs.as_bytes()[pos - 1].is_ascii_whitespace()
+            || attrs.as_bytes()[pos - 1] == b';';
+        let after_name = pos + name.len();
+        search_from = after_name;
+        if !prev_ok {
+            continue;
+        }
+        let rest = attrs[after_name..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let val_start = after_eq.trim_start();
+        if let Some(q) = val_start.chars().next() {
+            if q == '"' || q == '\'' {
+                let inner = &val_start[1..];
+                let end = inner.find(q)?;
+                return Some(inner[..end].to_owned());
+            }
+            let end = val_start
+                .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .unwrap_or(val_start.len());
+            return Some(val_start[..end].to_owned());
+        }
+    }
+    None
+}
+
+fn parse_width_or_zoom(raw: &str) -> Option<f32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(pct) = s.strip_suffix('%') {
+        let v = pct.trim().parse::<f32>().ok()?;
+        if v > 0.0 && v <= 400.0 {
+            return Some((v / 100.0).clamp(0.05, 1.0));
+        }
+        return None;
+    }
+    let clean = s.strip_suffix("px").unwrap_or(&s).trim();
+    let v = clean.parse::<f32>().ok()?;
+    if v > 0.0 { Some(v) } else { None }
+}
+
+fn parse_style_zoom_or_width(style: &str) -> Option<f32> {
+    for decl in style.split(';') {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if key == "zoom" {
+            let val = v.trim();
+            if let Some(pct) = val.strip_suffix('%') {
+                if let Ok(p) = pct.trim().parse::<f32>() {
+                    if p > 0.0 {
+                        return Some((p / 100.0).clamp(0.05, 1.0));
+                    }
+                }
+            } else if let Ok(z) = val.parse::<f32>() {
+                if z > 0.0 {
+                    return Some(z.clamp(0.05, 1.0));
+                }
+            }
+        } else if key == "width" {
+            if let Some(w) = parse_width_or_zoom(v) {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// 按文档阅读顺序收集块内全部图片引用 `(src, width_hint)`，供行高联动与 Lookahead-3 预加载使用。
+pub fn collect_block_images<'a>(block: &'a RichBlock, out: &mut Vec<(&'a str, Option<f32>)>) {
+    fn collect_inline<'a>(items: &'a [InlineItem], out: &mut Vec<(&'a str, Option<f32>)>) {
+        for item in items {
+            if let InlineItem::Image {
+                src, width_hint, ..
+            } = item
+            {
+                out.push((src.as_str(), *width_hint));
+            }
+        }
+    }
+
+    for node in &block.nodes {
+        match node {
+            RichNode::Image {
+                src, width_hint, ..
+            } => out.push((src.as_str(), *width_hint)),
+            RichNode::Heading { content, .. } | RichNode::Paragraph { content } => {
+                collect_inline(content, out)
+            }
+            RichNode::Quote { lines } => {
+                for line in lines {
+                    collect_inline(line, out);
+                }
+            }
+            RichNode::List { items } => {
+                for item in items {
+                    collect_inline(&item.content, out);
+                }
+            }
+            RichNode::Table { headers, rows } => {
+                for cell in headers {
+                    collect_inline(cell, out);
+                }
+                for row in rows {
+                    for cell in row {
+                        collect_inline(cell, out);
+                    }
+                }
+            }
+            RichNode::CodeBlock { .. } | RichNode::DisplayMath { .. } | RichNode::Rule => {}
+        }
+    }
+}
+
 /// 多行块级解析：完整支持标题、段落、引用、嵌套列表、任务框、围栏代码块、
-/// GFM 表格、水平分割线与行内/块级公式。
+/// GFM 表格、水平分割线、行内/块级公式与 Windows/HTML 图片。
 pub fn parse_rich_block(text: &str) -> RichBlock {
     let trimmed = text.trim_end_matches(&['\n', '\r'][..]);
     if trimmed.trim().is_empty() {
         return RichBlock::default();
     }
+
+    let normalized = normalize_markdown_images_for_cmark(trimmed);
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_MATH);
@@ -329,6 +728,7 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
     let mut stack: Vec<Tag<'_>> = Vec::new();
     let mut inline_buf: Vec<InlineItem> = Vec::new();
     let mut code: Option<(String, String)> = None;
+    let mut active_image: Option<(String, String)> = None;
     let mut in_heading: Option<u8> = None;
     let mut quote_depth: usize = 0;
     let mut quote_lines: Vec<Vec<InlineItem>> = Vec::new();
@@ -338,7 +738,7 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
     let mut task_ordinal: usize = 0;
     let mut table: Option<TableBuilder> = None;
 
-    for ev in Parser::new_ext(trimmed, opts) {
+    for ev in Parser::new_ext(&normalized, opts) {
         match ev {
             Event::Start(tag) => {
                 match &tag {
@@ -401,15 +801,8 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                             tb.current_cell.clear();
                         }
                     }
-                    Tag::Image { .. } => {
-                        let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
-                            &mut tb.current_cell
-                        } else if let Some(item) = current_item.as_mut() {
-                            &mut item.content
-                        } else {
-                            &mut inline_buf
-                        };
-                        push_inline_text(target, "🖼 ", SpanStyle::Link);
+                    Tag::Image { dest_url, .. } => {
+                        active_image = Some((dest_url.to_string(), String::new()));
                     }
                     _ => {}
                 }
@@ -518,12 +911,48 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                             }
                         }
                     }
+                    Tag::Image { .. } => {
+                        if let Some((src, alt)) = active_image.take() {
+                            if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                                tb.current_cell.push(InlineItem::Image {
+                                    alt,
+                                    src,
+                                    width_hint: None,
+                                });
+                            } else if let Some(item) = current_item.as_mut() {
+                                item.content.push(InlineItem::Image {
+                                    alt,
+                                    src,
+                                    width_hint: None,
+                                });
+                            } else if in_heading.is_some() || quote_depth > 0 {
+                                inline_buf.push(InlineItem::Image {
+                                    alt,
+                                    src,
+                                    width_hint: None,
+                                });
+                            } else {
+                                if !inline_buf.is_empty() {
+                                    nodes.push(RichNode::Paragraph {
+                                        content: std::mem::take(&mut inline_buf),
+                                    });
+                                }
+                                nodes.push(RichNode::Image {
+                                    alt,
+                                    src,
+                                    width_hint: None,
+                                });
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::Text(s) => {
                 if let Some((_, body)) = code.as_mut() {
                     body.push_str(&s);
+                } else if let Some((_, alt)) = active_image.as_mut() {
+                    alt.push_str(&s);
                 } else {
                     let style = style_of(&stack);
                     let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
@@ -537,14 +966,52 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                 }
             }
             Event::Code(s) => {
-                let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
-                    &mut tb.current_cell
-                } else if let Some(item) = current_item.as_mut() {
-                    &mut item.content
+                if let Some((_, alt)) = active_image.as_mut() {
+                    alt.push_str(&s);
                 } else {
-                    &mut inline_buf
-                };
-                push_inline_text(target, &s, SpanStyle::Code);
+                    let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                        &mut tb.current_cell
+                    } else if let Some(item) = current_item.as_mut() {
+                        &mut item.content
+                    } else {
+                        &mut inline_buf
+                    };
+                    push_inline_text(target, &s, SpanStyle::Code);
+                }
+            }
+            Event::Html(h) | Event::InlineHtml(h) => {
+                if let Some((src, alt, width_hint)) = parse_html_img_tag(&h) {
+                    if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
+                        tb.current_cell.push(InlineItem::Image {
+                            alt,
+                            src,
+                            width_hint,
+                        });
+                    } else if let Some(item) = current_item.as_mut() {
+                        item.content.push(InlineItem::Image {
+                            alt,
+                            src,
+                            width_hint,
+                        });
+                    } else if in_heading.is_some() || quote_depth > 0 {
+                        inline_buf.push(InlineItem::Image {
+                            alt,
+                            src,
+                            width_hint,
+                        });
+                    } else {
+                        if !inline_buf.is_empty() {
+                            nodes.push(RichNode::Paragraph {
+                                content: std::mem::take(&mut inline_buf),
+                            });
+                        }
+                        nodes.push(RichNode::Image {
+                            alt,
+                            src,
+                            width_hint,
+                        });
+                    }
+                }
             }
             Event::TaskListMarker(done) => {
                 if let Some(item) = current_item.as_mut() {
@@ -708,12 +1175,12 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
     };
     let rest = &body[i..];
 
-    match first {
+    let base_h = match first {
         // 围栏代码块（支持 ``` 与 ~~~）：按视觉折行数估算，允许长代码块完整展示不截断
-        b'`' if rest.starts_with(b"```") => estimate_fenced_code_height(rest),
-        b'~' if rest.starts_with(b"~~~") => estimate_fenced_code_height(rest),
+        b'`' if rest.starts_with(b"```") => return estimate_fenced_code_height(rest),
+        b'~' if rest.starts_with(b"~~~") => return estimate_fenced_code_height(rest),
         // 块级公式卡片（渲染完成后若实际矩阵更高还会按真实像素微调）
-        b'$' if rest.starts_with(b"$$") => 104.0,
+        b'$' if rest.starts_with(b"$$") => return 104.0,
         // 标题：H1..H6 递减字号 + 底部留白
         b'#' => {
             let mut level = 0usize;
@@ -769,7 +1236,44 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
             let lines = estimate_wrapped_lines(rest, 112, 86);
             (20.0 + lines as f32 * 23.5).clamp(38.0, 2400.0)
         }
+    };
+
+    let img_count = count_image_markers(rest);
+    if img_count > 0 {
+        (base_h + (img_count as f32) * 260.0).clamp(120.0, 3600.0)
+    } else {
+        base_h
     }
+}
+
+/// 快速纯字节统计块内图片标记数量（`![...](` 或 `<img `），仅在命中 `!` / `<` 时触发。
+fn count_image_markers(bytes: &[u8]) -> usize {
+    if memchr::memchr2(b'!', b'<', bytes).is_none() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            if let Some(rel) = memchr::memchr(b']', &bytes[i + 2..]) {
+                if bytes.get(i + 2 + rel + 1) == Some(&b'(') {
+                    count += 1;
+                    i += 2 + rel + 2;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'<'
+            && bytes[i + 1..].len() >= 4
+            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"img")
+            && bytes[i + 4].is_ascii_whitespace()
+        {
+            count += 1;
+            i += 5;
+            continue;
+        }
+        i += 1;
+    }
+    count
 }
 
 /// 估算围栏代码块（含 >4096B 切分后的续块）渲染高度，防止长代码块在底部被裁切。
@@ -1081,5 +1585,71 @@ mod tests {
         block.push_str("```\n");
         let h = estimate_block_height(block.as_bytes());
         assert!(h > 500.0, "26 行代码块估算高度 {h} 不应被旧上限 420px 裁切");
+    }
+
+    #[test]
+    fn windows_image_path_with_spaces_backslashes_and_cjk_parses_cleanly() {
+        let raw = r"![1554871479817](F:\我的坚果云\Typora\MSF 3rd\1554871479817.png)";
+        let block = parse_rich_block(raw);
+        assert_eq!(block.nodes.len(), 1);
+        match &block.nodes[0] {
+            RichNode::Image {
+                alt,
+                src,
+                width_hint,
+            } => {
+                assert_eq!(alt, "1554871479817");
+                assert_eq!(src, r"F:\我的坚果云\Typora\MSF 3rd\1554871479817.png");
+                assert_eq!(*width_hint, None);
+            }
+            other => panic!("期望 RichNode::Image，实际得到: {other:?}"),
+        }
+        assert!(
+            estimate_block_height(raw.as_bytes()) >= 280.0,
+            "图片块初始估算高度应预留卡片空间"
+        );
+    }
+
+    #[test]
+    fn windows_image_path_with_underscore_brackets_and_parens_preserves_every_char() {
+        let raw = r"![scan](F:\notes\_archive\[2026]\img (1).png)";
+        let block = parse_rich_block(raw);
+        assert_eq!(block.nodes.len(), 1);
+        match &block.nodes[0] {
+            RichNode::Image { alt, src, .. } => {
+                assert_eq!(alt, "scan");
+                assert_eq!(src, r"F:\notes\_archive\[2026]\img (1).png");
+            }
+            other => panic!("期望 RichNode::Image，实际得到: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn html_img_tag_with_typora_zoom_and_width_parses_cleanly() {
+        let raw = r#"<img src="F:\我的坚果云\Typora\MSF 3rd\1554871479817.png" alt="nmap" style="zoom:50%;" />"#;
+        let block = parse_rich_block(raw);
+        assert_eq!(block.nodes.len(), 1);
+        match &block.nodes[0] {
+            RichNode::Image {
+                alt,
+                src,
+                width_hint,
+            } => {
+                assert_eq!(alt, "nmap");
+                assert_eq!(src, r"F:\我的坚果云\Typora\MSF 3rd\1554871479817.png");
+                assert!((width_hint.unwrap() - 0.5).abs() < 1e-4);
+            }
+            other => panic!("期望 HTML <img> 解析为 RichNode::Image，实际得到: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_item_containing_image_renders_inline_image_item() {
+        let raw = "1. 执行扫描：\n   ![1554871479817](F:\\我的坚果云\\Typora\\MSF 3rd\\1554871479817.png)";
+        let block = parse_rich_block(raw);
+        let mut imgs = Vec::new();
+        collect_block_images(&block, &mut imgs);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].0, r"F:\我的坚果云\Typora\MSF 3rd\1554871479817.png");
     }
 }

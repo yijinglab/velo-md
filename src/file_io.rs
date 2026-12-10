@@ -972,11 +972,12 @@ fn render_markdown_block_to_html<W: Write>(
     rendered_unique: &mut usize,
     w: &mut W,
 ) -> io::Result<()> {
+    let normalized = crate::markdown::normalize_markdown_images_for_cmark(src);
     let mut stack: Vec<Tag<'_>> = Vec::new();
     let mut in_head = false;
     let mut img_alt: Option<(String, String)> = None;
 
-    for ev in Parser::new_ext(src, opts) {
+    for ev in Parser::new_ext(&normalized, opts) {
         match ev {
             Event::Start(tag) => {
                 match &tag {
@@ -1049,10 +1050,20 @@ fn render_markdown_block_to_html<W: Write>(
                     Tag::Link { .. } => w.write_all(b"</a>")?,
                     Tag::Image { .. } => {
                         if let Some((url, alt)) = img_alt.take() {
+                            let b = url.as_bytes();
+                            let html_url = if b.len() >= 3
+                                && b[0].is_ascii_alphabetic()
+                                && b[1] == b':'
+                                && (b[2] == b'\\' || b[2] == b'/')
+                            {
+                                format!("file:///{}", url.replace('\\', "/"))
+                            } else {
+                                url
+                            };
                             write!(
                                 w,
                                 "<img src=\"{}\" alt=\"{}\" />",
-                                escape_html(&url),
+                                escape_html(&html_url),
                                 escape_html(&alt)
                             )?;
                         }
