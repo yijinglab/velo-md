@@ -252,48 +252,54 @@ impl Document {
         let (blocks, hard_splits, rope, index_ms, rope_ms) = {
             let bytes: &[u8] = &mmap;
 
-            // 校验与分块互不依赖，放两条线程并行，省掉一次串行等待。
-            let t_index = Instant::now();
-            let (valid, info) = std::thread::scope(|scope| {
-                let indexer = scope.spawn(|| index_blocks(bytes));
-                let valid = validate_utf8_parallel(bytes);
-                let info = indexer.join().expect("index thread panicked");
-                (valid, info)
-            });
-            // lossy 只做一次：50MB 文档上重复转换等于白烧上百毫秒。
-            let lossy = if valid {
-                None
+            // 分块建表与「UTF-8 校验 + Rope 构建」并行重叠，且一次性预留 EDIT_HEADROOM，
+            // 彻底省去 `collect()` 之后的二次 16 MiB 重分配与 8 MiB memcpy。
+            let ((idx_blocks, idx_hard, idx_ms), (valid, maybe_rope, r_ms)) =
+                std::thread::scope(|scope| {
+                    let indexer = scope.spawn(|| {
+                        let ti = Instant::now();
+                        let info = index_blocks(bytes);
+                        let (b, h) = split_block_infos(info);
+                        (b, h, ms(ti))
+                    });
+
+                    let valid = validate_utf8_parallel(bytes);
+                    let tr = Instant::now();
+                    let maybe_rope = if valid {
+                        // SAFETY: `validate_utf8_parallel` 已在字符边界处分片校验通过；
+                        // 「非续接字节即字符起点」保证没有字符被切开，故整段必为合法 UTF-8。
+                        Some(unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) })
+                    } else {
+                        None
+                    };
+                    let r_ms = ms(tr);
+                    let idx_res = indexer.join().expect("index thread panicked");
+                    (idx_res, (valid, maybe_rope, r_ms))
+                });
+
+            if valid {
+                (
+                    idx_blocks,
+                    idx_hard,
+                    maybe_rope.expect("valid UTF-8 must produce Rope"),
+                    idx_ms,
+                    r_ms,
+                )
             } else {
-                Some(String::from_utf8_lossy(bytes).into_owned())
-            };
-            let info = match &lossy {
-                None => info,
-                Some(text) => index_blocks(text.as_bytes()),
-            };
-            let index_ms = ms(t_index);
-
-            let t_rope = Instant::now();
-            let rope = match &lossy {
-                // SAFETY: `validate_utf8_parallel` 已在字符边界处分片校验通过；
-                // 「非续接字节即字符起点」保证没有字符被切开，故整段必为合法 UTF-8。
-                None => unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) },
-                Some(text) => Rope::from_str(text),
-            };
-            let rope_ms = ms(t_rope);
-
-            let blocks: Vec<BlockRange> = info.iter().map(BlockInfo::range).collect();
-            let hard_splits: Vec<bool> = info.iter().map(|b| b.hard_split).collect();
-            (blocks, hard_splits, rope, index_ms, rope_ms)
+                // 非法 UTF-8 仅做一次 lossy 转换，并在转换后的字节上重建索引与 Rope。
+                drop(idx_blocks);
+                drop(idx_hard);
+                let ti = Instant::now();
+                let lossy = String::from_utf8_lossy(bytes).into_owned();
+                let info = index_blocks(lossy.as_bytes());
+                let (b, h) = split_block_infos(info);
+                let ims = ms(ti);
+                let tr = Instant::now();
+                let rope = Rope::from_str(&lossy);
+                (b, h, rope, ims, ms(tr))
+            }
         };
         drop(mmap);
-
-        let mut blocks = blocks;
-        let mut hard_splits = hard_splits;
-        // `collect` 按精确长度分配容量，编辑时一次 `resize` 就会触发重新分配
-        // 并整表拷贝（12MB 量级，实测把写回从 0.8ms 推到 1.8ms）。
-        // 预留一段余量，让后续切分只做原地搬移。
-        blocks.reserve(EDIT_HEADROOM);
-        hard_splits.reserve(EDIT_HEADROOM);
 
         Ok(Self {
             rope,
@@ -318,26 +324,24 @@ impl Document {
         let t0 = Instant::now();
         let t_index = Instant::now();
         let valid = validate_utf8_parallel(bytes);
-        let info = if valid {
-            index_blocks(bytes)
+        let lossy = if valid {
+            None
         } else {
-            index_blocks(String::from_utf8_lossy(bytes).as_bytes())
+            Some(String::from_utf8_lossy(bytes).into_owned())
         };
-        let blocks: Vec<BlockRange> = info.iter().map(BlockInfo::range).collect();
-        let hard_splits: Vec<bool> = info.iter().map(|b| b.hard_split).collect();
+        let info = match &lossy {
+            None => index_blocks(bytes),
+            Some(text) => index_blocks(text.as_bytes()),
+        };
+        let (blocks, hard_splits) = split_block_infos(info);
         let index_ms = ms(t_index);
         let t_rope = Instant::now();
-        let rope = if valid {
+        let rope = match &lossy {
             // SAFETY: 同 `Document::open`。
-            unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) }
-        } else {
-            Rope::from_str(&String::from_utf8_lossy(bytes))
+            None => unsafe { Rope::from_str(std::str::from_utf8_unchecked(bytes)) },
+            Some(text) => Rope::from_str(text),
         };
         let rope_ms = ms(t_rope);
-        let mut blocks = blocks;
-        let mut hard_splits = hard_splits;
-        blocks.reserve(EDIT_HEADROOM);
-        hard_splits.reserve(EDIT_HEADROOM);
         Self {
             rope,
             blocks,
@@ -869,6 +873,19 @@ impl Document {
 #[inline]
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// 单趟将 `Vec<BlockInfo>` 拆分为连续热路径 `Vec<BlockRange>` 与硬切标记 `Vec<bool>`，
+/// 同时一次性预留 `EDIT_HEADROOM`，避免二次扩容搬移 8 MiB 块表。
+fn split_block_infos(info: Vec<BlockInfo>) -> (Vec<BlockRange>, Vec<bool>) {
+    let cap = info.len() + EDIT_HEADROOM;
+    let mut blocks = Vec::with_capacity(cap);
+    let mut hard_splits = Vec::with_capacity(cap);
+    for b in &info {
+        blocks.push(b.range());
+        hard_splits.push(b.hard_split);
+    }
+    (blocks, hard_splits)
 }
 
 /// 用 `replacement` 替换第 `ix` 块，并把其后所有块搬移 `new_count - 1` 个槽位、

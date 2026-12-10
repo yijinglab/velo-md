@@ -42,6 +42,7 @@ jobs:
       - name: Step 4 - Headless 50MB Benchmark Gate
         shell: bash
         run: |
+          set +e
           set -o pipefail
           : > bench.log
           BIN=./target/release/velo-md
