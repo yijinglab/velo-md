@@ -366,7 +366,46 @@ jobs:
             fi
           done
 
+          # 生成防劫持更新校验清单（SHA256SUMS.txt + update-manifest.json）供官方通道与中国大陆镜像交叉核验
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          out_dir = pathlib.Path("release-out")
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag[1:] if tag.startswith(("v", "V")) else tag
+          commit = os.environ["GITHUB_SHA"]
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          assets = []
+          sum_lines = []
+          for p in sorted(out_dir.iterdir(), key=lambda x: x.name):
+              if not p.is_file() or p.name in ("SHA256SUMS.txt", "update-manifest.json"):
+                  continue
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              size = p.stat().st_size
+              sum_lines.append(f"{digest}  {p.name}\n")
+              assets.append({"name": p.name, "size": size, "sha256": digest})
+
+          (out_dir / "SHA256SUMS.txt").write_text("".join(sum_lines), encoding="utf-8")
+          manifest = {
+              "repo": "yijinglab/velo-md",
+              "tag": tag,
+              "version": version,
+              "commit": commit,
+              "published_at": published_at,
+              "assets": assets,
+          }
+          (out_dir / "update-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
           ls -lh release-out/
+          cat release-out/SHA256SUMS.txt
 
       - name: Publish to GitHub Releases
         shell: bash

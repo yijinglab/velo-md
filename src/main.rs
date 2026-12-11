@@ -19,6 +19,7 @@ mod settings;
 mod stress_gen;
 mod theme;
 mod typst_engine;
+mod updater;
 mod uploader;
 
 use std::path::PathBuf;
@@ -45,14 +46,11 @@ const GATE_TYPST_WARM_MS: f64 = 0.5;
 /// 首屏可见块数量。
 const FIRST_SCREEN_BLOCKS: usize = 25;
 
-const USAGE: &str = "\
-velo-md v1.1.0
-
-USAGE:
-    velo-md [FILE]                  以 GUI 模式打开 FILE（缺省为内置演示文档）
-    velo-md --gen-stress [OUT]      生成 50MB 压力测试文档（默认 50MB_stress.md）
-    velo-md --headless-bench [FILE] 云端无头验收：加载 / 索引 / 首屏 / 驻留内存
-    velo-md --help                  显示本帮助";
+const USAGE: &str = concat!(
+    "velo-md v",
+    env!("CARGO_PKG_VERSION"),
+    "\n\nUSAGE:\n    velo-md [FILE]                  以 GUI 模式打开 FILE（缺省为内置演示文档）\n    velo-md --gen-stress [OUT]      生成 50MB 压力测试文档（默认 50MB_stress.md）\n    velo-md --headless-bench [FILE] 云端无头验收：加载 / 索引 / 首屏 / 驻留内存\n    velo-md --help                  显示本帮助"
+);
 
 fn main() {
     if let Err(err) = run() {

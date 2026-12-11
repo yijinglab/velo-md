@@ -292,6 +292,87 @@ impl Default for CustomWebBedConfig {
     }
 }
 
+/// 软件更新通道策略（严格限定在预设 HTTPS 官方源与大陆加速镜像白名单内）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateChannelMode {
+    /// 智能自动（推荐）：优先探测 GitHub 官方源，超时或下载过慢自动切换中国大陆镜像加速通道。
+    #[default]
+    Auto,
+    /// 仅使用 GitHub 官方直连通道（`api.github.com` / `github.com`）。
+    GithubDirect,
+    /// 优先使用中国大陆镜像加速通道（强制配合官方源或双独立源 SHA-256 交叉核验防劫持）。
+    ChinaMirror,
+}
+
+impl UpdateChannelMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GithubDirect => "github",
+            Self::ChinaMirror => "china_mirror",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "github" | "github_direct" | "official" => Self::GithubDirect,
+            "china_mirror" | "mirror" | "cn" | "china" => Self::ChinaMirror,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "智能自动",
+            Self::GithubDirect => "GitHub 官方",
+            Self::ChinaMirror => "中国大陆镜像",
+        }
+    }
+}
+
+/// 预设中国大陆镜像加速节点（硬编码白名单 HTTPS 节点，杜绝任意 URL 注入劫持）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChinaMirrorId {
+    /// 自动优选：按顺序在多独立大陆加速节点间自动测速与故障转移。
+    #[default]
+    AutoFastest,
+    /// 腾讯云 EdgeOne 加速节点（`edgeone.gh-proxy.org`）。
+    EdgeOne,
+    /// GHFast 独立加速源（`ghfast.top`）。
+    GhFast,
+    /// GH-Proxy 亚洲主干节点（`gh-proxy.com`）。
+    GhProxy,
+}
+
+impl ChinaMirrorId {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AutoFastest => "auto_fastest",
+            Self::EdgeOne => "edgeone",
+            Self::GhFast => "ghfast",
+            Self::GhProxy => "ghproxy",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "edgeone" => Self::EdgeOne,
+            "ghfast" => Self::GhFast,
+            "ghproxy" | "gh-proxy" => Self::GhProxy,
+            _ => Self::AutoFastest,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AutoFastest => "自动优选",
+            Self::EdgeOne => "EdgeOne 专线",
+            Self::GhFast => "GHFast 独立源",
+            Self::GhProxy => "GH-Proxy 主干",
+        }
+    }
+}
+
 /// Velo-MD 完整持久化设置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
@@ -315,6 +396,14 @@ pub struct AppSettings {
     pub tencent_cos: TencentCosConfig,
     pub aliyun_oss: AliyunOssConfig,
     pub custom_web: CustomWebBedConfig,
+    /// 启动时后台自动检测更新并提示（默认开启；离线或无更新静默不打扰）。
+    pub auto_check_updates: bool,
+    /// 软件更新通道策略（智能自动 / GitHub 官方 / 中国大陆镜像）。
+    pub update_channel: UpdateChannelMode,
+    /// 预设中国大陆镜像加速节点偏好。
+    pub update_mirror: ChinaMirrorId,
+    /// 用户点击「忽略此版本」后记录的版本号（如 `1.2.0`），启动自动提示跳过该版。
+    pub skipped_update_version: String,
 }
 
 impl Default for AppSettings {
@@ -332,6 +421,10 @@ impl Default for AppSettings {
             tencent_cos: TencentCosConfig::default(),
             aliyun_oss: AliyunOssConfig::default(),
             custom_web: CustomWebBedConfig::default(),
+            auto_check_updates: true,
+            update_channel: UpdateChannelMode::Auto,
+            update_mirror: ChinaMirrorId::AutoFastest,
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -401,6 +494,11 @@ impl AppSettings {
         self.custom_web.json_path = self.custom_web.json_path.trim().to_owned();
         self.custom_web.custom_headers = self.custom_web.custom_headers.trim().to_owned();
         self.custom_web.custom_body = self.custom_web.custom_body.trim().to_owned();
+        self.skipped_update_version = self
+            .skipped_update_version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
     }
 
     /// 重置排版参数为出厂默认值（保留临时目录与图床凭证）。
@@ -616,7 +714,36 @@ impl AppSettings {
             &self.custom_web.custom_body,
             false,
         );
-        out.push_str("  }\n");
+        out.push_str("  },\n");
+        out.push_str(&format!(
+            "  \"auto_check_updates\": {},\n",
+            if self.auto_check_updates {
+                "true"
+            } else {
+                "false"
+            }
+        ));
+        push_kv_str(
+            &mut out,
+            "  ",
+            "update_channel",
+            self.update_channel.as_str(),
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "  ",
+            "update_mirror",
+            self.update_mirror.as_str(),
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "  ",
+            "skipped_update_version",
+            &self.skipped_update_version,
+            false,
+        );
         out.push_str("}\n");
         out
     }
@@ -738,6 +865,19 @@ impl AppSettings {
             if let Some(s) = obj_str(web, "custom_body") {
                 settings.custom_web.custom_body = s.to_owned();
             }
+        }
+
+        if let Some(b) = obj_bool(&root, "auto_check_updates") {
+            settings.auto_check_updates = b;
+        }
+        if let Some(s) = obj_str(&root, "update_channel") {
+            settings.update_channel = UpdateChannelMode::from_str(s);
+        }
+        if let Some(s) = obj_str(&root, "update_mirror") {
+            settings.update_mirror = ChinaMirrorId::from_str(s);
+        }
+        if let Some(s) = obj_str(&root, "skipped_update_version") {
+            settings.skipped_update_version = s.to_owned();
         }
 
         settings.sanitize();
@@ -1128,6 +1268,10 @@ mod tests {
         orig.custom_web.json_path = "data.links.url".to_owned();
         orig.custom_web.custom_headers = r#"{"Authorization": "Bearer tok_123"}"#.to_owned();
         orig.custom_web.custom_body = r#"{"strategy_id": 1}"#.to_owned();
+        orig.auto_check_updates = false;
+        orig.update_channel = UpdateChannelMode::ChinaMirror;
+        orig.update_mirror = ChinaMirrorId::GhFast;
+        orig.skipped_update_version = "1.2.0".to_owned();
 
         let json = orig.to_json_string();
         let parsed = AppSettings::from_json_str(&json);
@@ -1152,6 +1296,10 @@ mod tests {
         assert_eq!(parsed.image_bed_provider, ImageBedProvider::AliyunOss);
         assert_eq!(parsed.github.branch, "main");
         assert!(parsed.dark_mode);
+        assert!(parsed.auto_check_updates);
+        assert_eq!(parsed.update_channel, UpdateChannelMode::Auto);
+        assert_eq!(parsed.update_mirror, ChinaMirrorId::AutoFastest);
+        assert!(parsed.skipped_update_version.is_empty());
     }
 
     #[test]
