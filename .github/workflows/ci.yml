@@ -324,6 +324,24 @@ jobs:
           path: dist-linux/*
           if-no-files-found: error
 
+  # 推送 main 时同步更新现有 GitHub Releases 的中文更新说明与全平台下载选型表（约 8 秒完成，不阻塞构建）。
+  sync-release-notes:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Sync GitHub Release Descriptions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 packaging/sync-release-notes.py sync --repo "${GITHUB_REPOSITORY}"
+
   # 打 v* tag 时把全平台安装包发到 GitHub Releases。
   # 用 runner 自带的 gh CLI，不引入第三方 action。
   release:
@@ -333,6 +351,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -414,6 +435,11 @@ jobs:
         run: |
           set -euo pipefail
           RELEASE_TITLE="Release ${GITHUB_REF_NAME/#v/V}"
+          python3 packaging/sync-release-notes.py render \
+            "${GITHUB_REF_NAME}" \
+            release-notes.md \
+            --has-updater true \
+            --repo "${GITHUB_REPOSITORY}"
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release delete "${GITHUB_REF_NAME}" --yes --repo "${GITHUB_REPOSITORY}"
           fi
@@ -421,4 +447,4 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --title "${RELEASE_TITLE}" \
-            --generate-notes
+            --notes-file release-notes.md

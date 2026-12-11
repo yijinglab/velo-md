@@ -49,6 +49,7 @@
 | **多云图床直传（纯 Rust）** | ✅ | 零 OpenSSL 依赖，原生支持 **仅本地保存**、**GitHub 图床**、**腾讯云 COS**（XML V5 签名 + 可选数据万象「网址后缀」）、**阿里云 OSS / COS**（V1 HMAC 签名 + 可选图片处理「网址后缀」）、**自定义 Web 图床**（API 地址 / POST 参数 / 可选 JSON 路径 / 请求头 / 自定义请求体）；支持密钥掩码保护与 `1×1 PNG` 一键连通性测试 |
 | **原子保存与块级撤销重做** | ✅ | `.tmp` → `sync_all` → `rename` 原子落盘防损坏、脏文档保护条、块级成组撤销/重做（精确追踪保存点）、全文查找与批量替换（`Ctrl+F` / `Ctrl+H`） |
 | **120Hz 滚动条与性能 HUD** | ✅ | 顶栏 240 帧 `p99` 实时性能探针 + 捕获期 120Hz 节流拖拽滚动条，50 万块文档自由拖拽零卡顿 |
+| **防劫持安全更新中心** | ✅ | 启动异步静默检测并顶部提示更新；「关于」内置通道切换（智能自动 / GitHub 官方 / 中国大陆镜像加速），检测 GitHub 过慢（`>2.5s` 或下载 `<128 KB/s`）自动换大陆镜像，强制官方源或双独立源 SHA-256 交叉核验 + 二进制文件头校验 |
 
 ---
 
@@ -110,6 +111,7 @@ src/markdown.rs     视口级多行 Markdown 解析（parse_rich_block）+ 自�
 src/typst_engine.rs MiTeX 0.2 + Typst 0.13 内存公式管线 + BGRA 2x 超采样 + 同步 LRU + OnceLock 字体册
 src/image_engine.rs Lookahead-3 渐进式图片引擎（本地 / Data URI / 远程 ureq 单飞磁盘缓存）+ 128 MiB LRU
 src/uploader.rs     纯 Rust 多云图床引擎（GitHub / 腾讯云 COS V5 / 阿里云 OSS V1 / 自定义 Web API）
+src/updater.rs      纯 Rust 防劫持安全更新引擎（FIPS 180-4 SHA-256 / 双独立源交叉核验 / 智能大陆镜像自动切换）
 src/settings.rs     零依赖 RFC 8259 JSON 配置编解码、原子持久化与全局线程安全临时目录管理
 src/file_io.rs      原生文件/文件夹选择、最近文件、剪贴板图片落盘、HTML/文本导入导出与打印预览
 src/formatting.rs   块级与行内 Markdown 快捷格式化引擎
