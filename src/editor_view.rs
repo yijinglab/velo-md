@@ -220,6 +220,8 @@ pub struct EditorView {
     last_typst_warm_ms: Option<f64>,
     /// 最近一次渲染时的窗口缩放因子（默认 1.0）。
     last_scale_factor: f32,
+    /// 最近一次主画布预览栏的实际内容宽度（逻辑像素），供异步图片/公式回写行高复用。
+    last_preview_content_w: f32,
     /// 240 帧环形缓冲区：记录 `EditorView::render` 主线程耗时（微秒），计算实时 p99。
     frame_times_us: [u32; FRAME_RING_LEN],
     frame_cursor: usize,
@@ -330,6 +332,7 @@ impl EditorView {
             last_typst_cold_ms: None,
             last_typst_warm_ms: None,
             last_scale_factor: window.scale_factor().clamp(1.0, 4.0),
+            last_preview_content_w: COLUMN_WIDTH - 26.0,
             frame_times_us: [0u32; FRAME_RING_LEN],
             frame_cursor: 0,
             frame_samples: 0,
@@ -967,10 +970,12 @@ impl EditorView {
         cx.notify();
     }
 
-    /// 尝试从剪贴板拦截并粘贴图片（供编辑态 `Paste` action / `capture_key_down` / 冒泡兜底调用）。
-    /// 返回 `true` 表示已处理图片（或触发了防重入窗口 / 错误提示），调用方应停止传播；
-    /// 返回 `false` 表示剪贴板中无图片，交由 `Textarea` 原生粘贴纯文本。
-    fn try_paste_image_from_clipboard(
+    /// 尝试在源码编辑卡片内拦截剪贴板粘贴（供 `Paste` action / `capture_key_down` / 冒泡兜底调用）：
+    /// 1) 剪贴板含图片时直接落盘并插入渲染；
+    /// 2) 流式模式下，若当前编辑块为空且粘贴的是多段/结构化 Markdown（含标题、列表、表格、分割线等），
+    ///    直接写入并提交渲染，避免几百行 Markdown 挤在未提交的原始输入框里；
+    /// 3) 其余纯文本仍交由 `Textarea` 原生粘贴。
+    fn try_intercept_active_paste(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -987,16 +992,44 @@ impl EditorView {
             Ok((images, hint)) if !images.is_empty() => {
                 self.last_image_paste_at = Some(Instant::now());
                 self.insert_pasted_images(images, hint, window, cx);
-                true
+                return true;
             }
-            Ok(_) => false,
+            Ok(_) => {}
             Err(err) => {
                 self.last_image_paste_at = Some(Instant::now());
                 self.show_toast(err, true);
                 cx.notify();
-                true
+                return true;
             }
         }
+
+        if let Some(ix) = self.active_block {
+            if self.view_mode == ViewMode::Live
+                && self.input.read(cx).value().trim().is_empty()
+            {
+                if let Some(raw_text) = item.text() {
+                    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+                    if is_structured_multiline_markdown(&normalized) {
+                        self.last_image_paste_at = Some(Instant::now());
+                        self.input.update(cx, |state, cx| {
+                            state.set_value(normalized, &mut *window, cx);
+                        });
+                        self.commit_active_block(Some(window), cx);
+                        self.selected_block =
+                            Some(ix.min(self.doc.block_count().saturating_sub(1)));
+                        self.scroll_handle
+                            .scroll_to_item(ix, ScrollStrategy::Top);
+                        self.show_toast(
+                            "✓ 已粘贴并渲染 Markdown 内容（单击任意段落可编辑源码，Ctrl+Z 撤销）",
+                            false,
+                        );
+                        cx.notify();
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// 通用剪贴板粘贴（预览态 Ctrl/Cmd+V、Shift+Insert、菜单「粘贴 / 粘贴剪贴板图片」）：
@@ -1031,12 +1064,31 @@ impl EditorView {
         let Some(raw_text) = item.text() else {
             return;
         };
-        let normalized = raw_text.replace("\r\n", "\n");
-        if normalized.is_empty() || self.welcome {
+        let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
             return;
+        }
+        if self.welcome {
+            self.suggested_save_name = None;
+            self.replace_document(Document::from_bytes(b"\n\n"), window, cx);
         }
 
         if let Some(ix) = self.active_block {
+            if self.view_mode == ViewMode::Live
+                && self.input.read(cx).value().trim().is_empty()
+                && is_structured_multiline_markdown(&normalized)
+            {
+                self.last_image_paste_at = Some(Instant::now());
+                self.input.update(cx, |state, cx| {
+                    state.set_value(normalized, &mut *window, cx);
+                });
+                self.commit_active_block(Some(window), cx);
+                self.selected_block = Some(ix.min(self.doc.block_count().saturating_sub(1)));
+                self.scroll_handle.scroll_to_item(ix, ScrollStrategy::Top);
+                self.show_toast("✓ 已粘贴并渲染 Markdown 内容", false);
+                cx.notify();
+                return;
+            }
             self.input
                 .update(cx, |state, cx| state.replace(normalized, &mut *window, cx));
             let next_val = self.input.read(cx).value().to_string();
@@ -1059,11 +1111,15 @@ impl EditorView {
             .selected_block
             .unwrap_or_else(|| self.doc.block_count().saturating_sub(1))
             .min(self.doc.block_count().saturating_sub(1));
+        let scroll_strategy = if normalized.contains('\n') {
+            ScrollStrategy::Top
+        } else {
+            ScrollStrategy::Center
+        };
         if self.doc.edit_text(target).trim().is_empty() {
             self.commit_block_body(target, &normalized, cx);
             self.selected_block = Some(target);
-            self.scroll_handle
-                .scroll_to_item(target, ScrollStrategy::Center);
+            self.scroll_handle.scroll_to_item(target, scroll_strategy);
         } else {
             let has_hash = normalized.contains('#');
             let (new_ix, inserted) = self.doc.insert_blocks_after(Some(target), &normalized);
@@ -1078,11 +1134,14 @@ impl EditorView {
                     }
                 }
             }
-            let last_ix = (new_ix + inserted.saturating_sub(1))
-                .min(self.doc.block_count().saturating_sub(1));
-            self.selected_block = Some(last_ix);
-            self.scroll_handle
-                .scroll_to_item(new_ix, ScrollStrategy::Center);
+            let landed = if inserted > 1 {
+                new_ix
+            } else {
+                (new_ix + inserted.saturating_sub(1))
+                    .min(self.doc.block_count().saturating_sub(1))
+            };
+            self.selected_block = Some(landed);
+            self.scroll_handle.scroll_to_item(new_ix, scroll_strategy);
         }
         self.show_toast("✓ 已从剪贴板粘贴内容", false);
         cx.notify();
@@ -1533,30 +1592,327 @@ impl EditorView {
             .max(base_h.min(620.0))
     }
 
-    /// 块级代码在窄栏或超长单行折行时若实际视觉高度高于初始估算，原地平滑抬高行高避免裁切。
-    fn maybe_expand_code_block_height(&mut self, ix: usize, code: &str) -> bool {
-        let chars_per_line = if self.view_mode == ViewMode::Split {
-            46usize
+    /// 计算当前预览栏的实际内部排版宽度（逻辑像素），随窗口宽度、侧栏开关与分栏模式自适应。
+    fn preview_content_width(&self, window: &Window) -> f32 {
+        let win_w = window.viewport_size().width.as_f32();
+        let sidebar_w = if self.sidebar_open && !self.zen_mode {
+            SIDEBAR_WIDTH + 1.0
         } else {
-            84usize
+            0.0
         };
-        let mut visual_lines = 0usize;
-        for line in code.lines() {
-            visual_lines += line.len().div_ceil(chars_per_line).max(1);
+        let canvas_w = (win_w - sidebar_w - 16.0).max(260.0);
+        match self.view_mode {
+            ViewMode::Split => {
+                let pane_outer = ((canvas_w - 53.0) * 0.5).max(180.0);
+                (pane_outer - 26.0).max(150.0)
+            }
+            ViewMode::Live | ViewMode::Source => {
+                let col_outer = (canvas_w - 32.0).clamp(220.0, COLUMN_WIDTH);
+                (col_outer - 26.0).max(180.0)
+            }
         }
-        let needed = (visual_lines.max(1) as f32 * 19.0 + 62.0).clamp(76.0, 3600.0);
+    }
+
+    fn image_card_height(&self, src: &str, width_hint: Option<f32>) -> f32 {
+        let (col_max_w, col_max_h) = self.image_column_limits();
+        let scale_factor = self.last_scale_factor;
+        let (_source, mkey, key, _target_px_w) = self.resolve_image_keys(src, scale_factor);
+        if let Some(meta) = self.image_metas.get(&mkey) {
+            let (_, lh) = image_engine::compute_logical_size(
+                meta.orig_w,
+                meta.orig_h,
+                col_max_w,
+                col_max_h,
+                width_hint,
+            );
+            lh + 58.0
+        } else if let Some(entry) = self.images.peek(&key) {
+            let (_, lh) = image_engine::compute_logical_size(
+                entry.orig_w,
+                entry.orig_h,
+                col_max_w,
+                col_max_h,
+                width_hint,
+            );
+            lh + 58.0
+        } else if self.image_errors.contains_key(&key) {
+            108.0
+        } else {
+            248.0
+        }
+    }
+
+    /// 精确测量一段行内元素在 `avail_w` 逻辑像素宽度下的视觉折行数与附加图片/公式高度。
+    fn measure_inline_metrics(
+        &self,
+        items: &[InlineItem],
+        avail_w: f32,
+        font_px: f32,
+        bold_base: bool,
+    ) -> (usize, f32, bool) {
+        if items.is_empty() {
+            return (1, 0.0, false);
+        }
+        let eff_w = (avail_w * 0.92).max(36.0);
+        let mut cur_w = 0.0f32;
+        let mut lines = 1usize;
+        let mut extra_h = 0.0f32;
+        let mut has_img = false;
+        let mut has_text = false;
+
+        for item in items {
+            match item {
+                InlineItem::Text { text, style } => {
+                    has_text = true;
+                    let weight_factor = if bold_base
+                        || matches!(
+                            style,
+                            SpanStyle::Bold | SpanStyle::BoldItalic | SpanStyle::Heading(_)
+                        ) {
+                        1.06
+                    } else {
+                        1.0
+                    };
+                    if matches!(style, SpanStyle::Code) {
+                        cur_w += 8.0;
+                    }
+                    for ch in text.chars() {
+                        if ch == '\n' {
+                            lines += 1;
+                            cur_w = 0.0;
+                        } else if ch != '\r' {
+                            let ch_w = if ch.is_ascii() {
+                                font_px * 0.58
+                            } else {
+                                font_px * 1.04
+                            } * weight_factor;
+                            if cur_w + ch_w > eff_w && cur_w > 0.0 {
+                                lines += 1;
+                                cur_w = ch_w;
+                            } else {
+                                cur_w += ch_w;
+                            }
+                        }
+                    }
+                }
+                InlineItem::Math { latex, display } => {
+                    has_text = true;
+                    let key =
+                        typst_engine::formula_key(latex, *display, self.last_scale_factor, self.dark);
+                    let (mw, mh) = if let Some(e) = self.formulas.get(&key) {
+                        (e.logical_w + 10.0, e.logical_h + 4.0)
+                    } else {
+                        (
+                            (latex.len() as f32 * 7.5 + 18.0).clamp(26.0, 260.0),
+                            font_px * 1.4,
+                        )
+                    };
+                    if cur_w + mw > eff_w && cur_w > 0.0 {
+                        lines += 1;
+                        cur_w = mw;
+                    } else {
+                        cur_w += mw;
+                    }
+                    if mh > font_px * 1.65 {
+                        extra_h += (mh - font_px * 1.55).min(32.0);
+                    }
+                }
+                InlineItem::Image {
+                    src, width_hint, ..
+                } => {
+                    has_img = true;
+                    extra_h += self.image_card_height(src, *width_hint) + 8.0;
+                    if cur_w > 0.0 {
+                        lines += 1;
+                        cur_w = 0.0;
+                    }
+                }
+            }
+        }
+
+        if !has_text && has_img {
+            return (0, extra_h, true);
+        }
+        (lines.max(1), extra_h, has_img)
+    }
+
+    /// 按已解析的 `RichBlock` AST 与当前实际栏宽精确计算块渲染高度，彻底杜绝多行表格/列表/混合块裁切。
+    fn compute_rich_block_height(&self, block: &RichBlock, content_w: f32) -> (f32, bool) {
+        let mut total = 18.0f32;
+        let mut has_images = false;
+        if block.nodes.len() > 1 {
+            total += (block.nodes.len() - 1) as f32 * 6.0;
+        }
+
+        for node in &block.nodes {
+            match node {
+                RichNode::Heading { level, content } => {
+                    let (size, line_h) = match *level {
+                        1 => (23.0, 31.0),
+                        2 => (19.0, 26.0),
+                        3 => (16.5, 23.0),
+                        4 => (14.5, 21.0),
+                        5 => (13.5, 20.0),
+                        _ => (12.5, 19.0),
+                    };
+                    let (lines, extra, img) =
+                        self.measure_inline_metrics(content, content_w, size, true);
+                    has_images |= img;
+                    let underline = if *level <= 2 { 8.0 } else { 2.0 };
+                    total += lines as f32 * line_h + underline + extra;
+                }
+                RichNode::Paragraph { content } => {
+                    let (lines, extra, img) =
+                        self.measure_inline_metrics(content, content_w, 14.5, false);
+                    has_images |= img;
+                    total += lines as f32 * 22.5 + 2.0 + extra;
+                }
+                RichNode::List { items } => {
+                    let mut list_h = (items.len().saturating_sub(1) as f32) * 5.0;
+                    for item in items {
+                        let indent = f32::from(item.depth) * 18.0 + 28.0;
+                        let item_w = (content_w - indent).max(64.0);
+                        let (lines, extra, img) =
+                            self.measure_inline_metrics(&item.content, item_w, 14.0, false);
+                        has_images |= img;
+                        let text_h = if lines == 0 && img {
+                            0.0
+                        } else {
+                            (lines as f32 * 22.0).max(22.0)
+                        };
+                        list_h += text_h + extra;
+                    }
+                    total += list_h + 4.0;
+                }
+                RichNode::Quote { lines } => {
+                    let quote_w = (content_w - 33.0).max(64.0);
+                    let mut q_h = 16.0 + (lines.len().saturating_sub(1) as f32) * 4.0;
+                    for line in lines {
+                        let (l_count, extra, img) =
+                            self.measure_inline_metrics(line, quote_w, 13.5, false);
+                        has_images |= img;
+                        q_h += l_count as f32 * 21.5 + extra;
+                    }
+                    total += q_h;
+                }
+                RichNode::Table { headers, rows } => {
+                    let col_count = headers
+                        .len()
+                        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                        .max(1);
+                    let cell_w = ((content_w - (col_count + 1) as f32) / col_count as f32 - 20.0)
+                        .max(36.0);
+                    let mut tbl_h = 6.0f32;
+                    if !headers.is_empty() {
+                        let mut row_h = 30.0f32;
+                        for cell in headers {
+                            let (l_count, extra, img) =
+                                self.measure_inline_metrics(cell, cell_w, 12.5, true);
+                            has_images |= img;
+                            row_h = row_h.max(l_count as f32 * 18.0 + 13.0 + extra);
+                        }
+                        tbl_h += row_h;
+                    }
+                    for (ri, row) in rows.iter().enumerate() {
+                        let mut row_h = 29.5f32;
+                        for cell in row {
+                            let (l_count, extra, img) =
+                                self.measure_inline_metrics(cell, cell_w, 12.5, false);
+                            has_images |= img;
+                            row_h = row_h.max(l_count as f32 * 18.5 + 12.0 + extra);
+                        }
+                        if !headers.is_empty() || ri > 0 {
+                            tbl_h += 1.0;
+                        }
+                        tbl_h += row_h;
+                    }
+                    total += tbl_h;
+                }
+                RichNode::CodeBlock { code, .. } => {
+                    let code_w = (content_w - 26.0).max(80.0);
+                    let chars_per_line = ((code_w / 7.4).floor() as usize).max(12);
+                    let mut visual_lines = 0usize;
+                    for line in code.lines() {
+                        visual_lines += line.chars().count().div_ceil(chars_per_line).max(1);
+                    }
+                    total += (visual_lines.max(1) as f32 * 18.5 + 50.0).clamp(76.0, 4800.0);
+                }
+                RichNode::DisplayMath { latex } => {
+                    let key =
+                        typst_engine::formula_key(latex, true, self.last_scale_factor, self.dark);
+                    let mh = self
+                        .formulas
+                        .get(&key)
+                        .map(|e| (e.logical_h + 44.0).clamp(84.0, 440.0))
+                        .unwrap_or(104.0);
+                    total += mh;
+                }
+                RichNode::Image {
+                    src, width_hint, ..
+                } => {
+                    has_images = true;
+                    total += self.image_card_height(src, *width_hint);
+                }
+                RichNode::Rule => {
+                    total += 18.0;
+                }
+            }
+        }
+
+        (total.clamp(28.0, 4800.0), has_images)
+    }
+
+    /// 视口级 AST 精确行高自校准：涵盖多行 GFM 表格、嵌套列表、混合节点块、代码块、公式与 0-CLS 图片。
+    fn maybe_sync_rich_block_height(
+        &mut self,
+        ix: usize,
+        block: &RichBlock,
+        content_w: f32,
+    ) -> bool {
+        if self.active_block == Some(ix) || self.view_mode == ViewMode::Source {
+            return false;
+        }
+        let (mut target_h, has_images) = self.compute_rich_block_height(block, content_w);
+        if self.view_mode == ViewMode::Split {
+            let raw = self.doc.edit_text(ix);
+            let src_w = (content_w - 46.0).max(80.0);
+            let src_lines: usize = raw
+                .lines()
+                .map(|l| {
+                    let mut ascii = 0usize;
+                    let mut non_ascii = 0usize;
+                    for ch in l.chars() {
+                        if ch.is_ascii() {
+                            ascii += 1;
+                        } else {
+                            non_ascii += 1;
+                        }
+                    }
+                    let w = (non_ascii as f32) * 13.0 + (ascii as f32) * 7.5;
+                    ((w / (src_w * 0.92).max(36.0)).ceil() as usize).max(1)
+                })
+                .sum::<usize>()
+                .max(1);
+            let src_h = (src_lines as f32 * 19.0 + 30.0).clamp(52.0, 4800.0);
+            target_h = target_h.max(src_h);
+        }
         let current = self
             .item_sizes
             .get(ix)
             .map(|s| s.height.as_f32())
             .unwrap_or(0.0);
-        if needed > current + 4.0 && self.active_block != Some(ix) {
-            if let Some(slot) = self.base_heights.get_mut(ix) {
-                if needed > *slot {
-                    *slot = needed;
+        let should_update = if has_images {
+            (target_h - current).abs() > 6.0
+        } else {
+            target_h > current + 3.0 || current > target_h + 32.0
+        };
+        if should_update {
+            if self.view_mode == ViewMode::Live {
+                if let Some(slot) = self.base_heights.get_mut(ix) {
+                    *slot = target_h;
                 }
             }
-            self.set_item_height(ix, needed);
+            self.set_item_height(ix, target_h);
             return true;
         }
         false
@@ -1605,6 +1961,29 @@ impl EditorView {
                     code,
                 }],
             })
+        } else if !is_code_chunk
+            && ix > 0
+            && self.doc.hard_splits.get(ix - 1).copied().unwrap_or(false)
+        {
+            let prev_cols = self
+                .parsed_cache
+                .peek(&(ix - 1, self.doc.revision))
+                .and_then(|prev| {
+                    prev.nodes.last().and_then(|n| match n {
+                        RichNode::Table { headers, rows } => {
+                            let c = headers
+                                .len()
+                                .max(rows.first().map(|r| r.len()).unwrap_or(0));
+                            (c > 0).then_some(c)
+                        }
+                        _ => None,
+                    })
+                });
+            if let Some(cont_tbl) = markdown::parse_headless_table_continuation(&text, prev_cols) {
+                Arc::new(cont_tbl)
+            } else {
+                Arc::new(markdown::parse_rich_block(&text))
+            }
         } else {
             Arc::new(markdown::parse_rich_block(&text))
         };
@@ -2021,7 +2400,7 @@ impl EditorView {
                         && self.image_modal.is_none()
                     {
                         if self.active_block.is_some() {
-                            self.try_paste_image_from_clipboard(window, cx);
+                            self.try_intercept_active_paste(window, cx);
                         } else {
                             self.paste_from_clipboard(window, cx);
                         }
@@ -2121,7 +2500,7 @@ impl EditorView {
                 && self.image_modal.is_none()
             {
                 if self.active_block.is_some() {
-                    self.try_paste_image_from_clipboard(window, cx);
+                    self.try_intercept_active_paste(window, cx);
                 } else {
                     self.paste_from_clipboard(window, cx);
                 }
@@ -2712,66 +3091,8 @@ impl EditorView {
             return false;
         }
         let block = self.rich_block_for(ix);
-        self.maybe_sync_image_block_height(ix, &block)
-    }
-
-    /// 根据已知图片头部尺寸（或错误/占位状态）精确对齐虚拟列表行高，实现 0-CLS 无跳动加载。
-    fn maybe_sync_image_block_height(&mut self, ix: usize, block: &RichBlock) -> bool {
-        if self.active_block == Some(ix) || self.view_mode == ViewMode::Source {
-            return false;
-        }
-        let mut imgs = Vec::new();
-        markdown::collect_block_images(block, &mut imgs);
-        if imgs.is_empty() {
-            return false;
-        }
-
-        let (col_max_w, col_max_h) = self.image_column_limits();
-        let scale_factor = self.last_scale_factor;
-        let mut total_img_h = 0.0f32;
-
-        for (src, width_hint) in imgs {
-            let (_source, mkey, key, _target_px_w) = self.resolve_image_keys(src, scale_factor);
-            if let Some(meta) = self.image_metas.get(&mkey) {
-                let (_, lh) = image_engine::compute_logical_size(
-                    meta.orig_w,
-                    meta.orig_h,
-                    col_max_w,
-                    col_max_h,
-                    width_hint,
-                );
-                total_img_h += lh + 58.0;
-            } else if let Some(entry) = self.images.peek(&key) {
-                let (_, lh) = image_engine::compute_logical_size(
-                    entry.orig_w,
-                    entry.orig_h,
-                    col_max_w,
-                    col_max_h,
-                    width_hint,
-                );
-                total_img_h += lh + 58.0;
-            } else if self.image_errors.contains_key(&key) {
-                total_img_h += 108.0;
-            } else {
-                total_img_h += 248.0;
-            }
-        }
-
-        let text_extra = estimate_non_image_nodes_height(block);
-        let needed = (total_img_h + text_extra + 24.0).clamp(112.0, 3600.0);
-        let current = self
-            .item_sizes
-            .get(ix)
-            .map(|s| s.height.as_f32())
-            .unwrap_or(0.0);
-        if (needed - current).abs() > 6.0 {
-            if let Some(slot) = self.base_heights.get_mut(ix) {
-                *slot = needed;
-            }
-            self.set_item_height(ix, needed);
-            return true;
-        }
-        false
+        let content_w = self.last_preview_content_w;
+        self.maybe_sync_rich_block_height(ix, &block, content_w)
     }
 
     /// 打开高清 Retina 原图放大灯箱（最高 2400px 宽，按需后台解码）。
@@ -6236,6 +6557,8 @@ impl EditorView {
                         let t = this.theme();
                         let scale_factor = window.scale_factor().clamp(1.0, 4.0);
                         this.last_scale_factor = scale_factor;
+                        let content_w = this.preview_content_width(window);
+                        this.last_preview_content_w = content_w;
                         this.visible_window.0.store(range.start, Ordering::Relaxed);
                         this.visible_window.1.store(range.end, Ordering::Relaxed);
 
@@ -6260,6 +6583,7 @@ impl EditorView {
                                             this.render_preview_block(
                                                 ix,
                                                 scale_factor,
+                                                content_w,
                                                 current_match_block,
                                                 t,
                                                 cx,
@@ -6330,6 +6654,7 @@ impl EditorView {
                                             this.render_preview_block(
                                                 ix,
                                                 scale_factor,
+                                                content_w,
                                                 current_match_block,
                                                 t,
                                                 cx,
@@ -6485,8 +6810,7 @@ impl EditorView {
             .bg(rgb(t.bg_elevated))
             .flex()
             .flex_col()
-            .justify_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .overflow_hidden();
 
         if block.nodes.is_empty() {
@@ -6547,7 +6871,7 @@ impl EditorView {
             .h_full()
             .py(px(4.0))
             .capture_action(cx.listener(|this, _action: &Paste, window, cx| {
-                if this.try_paste_image_from_clipboard(window, cx) {
+                if this.try_intercept_active_paste(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -6557,7 +6881,7 @@ impl EditorView {
                 let cmd = m.control || m.platform;
                 let is_paste = (cmd && !m.alt && key == "v")
                     || (m.shift && !cmd && !m.alt && key == "insert");
-                if is_paste && this.try_paste_image_from_clipboard(window, cx) {
+                if is_paste && this.try_intercept_active_paste(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -6735,12 +7059,15 @@ impl EditorView {
         &mut self,
         ix: usize,
         scale_factor: f32,
+        content_w: f32,
         current_match_block: Option<usize>,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_code_chunk = self.doc.code_chunks.get(ix).copied().unwrap_or(false);
-        let is_hard_split = self.doc.hard_splits.get(ix).copied().unwrap_or(false) && !is_code_chunk;
+        let is_hard_split = self.doc.hard_splits.get(ix).copied().unwrap_or(false)
+            && !is_code_chunk
+            && markdown::is_unbroken_hard_chunk(self.doc.block_text(ix).as_bytes());
         let is_current_match = current_match_block == Some(ix);
         let is_search_hit = self.search_open && self.match_set.contains(&ix);
         let is_selected = self.selected_block == Some(ix);
@@ -6763,8 +7090,7 @@ impl EditorView {
             .py(px(6.0))
             .flex()
             .flex_col()
-            .justify_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .overflow_hidden()
             .rounded(px(8.0))
             .border_1()
@@ -6828,17 +7154,10 @@ impl EditorView {
                 .into_any_element();
         }
 
-        if self.scrollbar_drag.is_none() {
-            if block.nodes.len() == 1 {
-                if let Some(RichNode::CodeBlock { code, .. }) = block.nodes.first() {
-                    if self.maybe_expand_code_block_height(ix, code) {
-                        cx.notify();
-                    }
-                }
-            }
-            if self.maybe_sync_image_block_height(ix, &block) {
-                cx.notify();
-            }
+        if self.scrollbar_drag.is_none()
+            && self.maybe_sync_rich_block_height(ix, &block, content_w)
+        {
+            cx.notify();
         }
 
         let is_single_math =
@@ -6951,7 +7270,7 @@ impl EditorView {
                     .into_any_element()
             }
             RichNode::List { items } => {
-                let mut col = div().w_full().flex().flex_col().gap(px(4.0));
+                let mut col = div().w_full().flex().flex_col().gap(px(5.0));
                 for (li, item) in items.iter().enumerate() {
                     let indent = f32::from(item.depth) * 18.0;
                     let marker_el: AnyElement = match item.marker {
@@ -7017,7 +7336,7 @@ impl EditorView {
                             .flex_row()
                             .items_start()
                             .gap(px(6.0))
-                            .child(marker_el)
+                            .child(div().flex_shrink_0().child(marker_el))
                             .child(div().flex_1().min_w_0().child(content_el)),
                     );
                 }
@@ -7159,6 +7478,10 @@ impl EditorView {
                 cx,
             ),
             RichNode::Table { headers, rows } => {
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                    .max(1);
                 let mut tbl = div()
                     .w_full()
                     .rounded(px(7.0))
@@ -7174,57 +7497,75 @@ impl EditorView {
                         .flex()
                         .flex_row()
                         .bg(rgb(t.bg_table_header));
-                    for (ci, cell) in headers.iter().enumerate() {
+                    for ci in 0..col_count {
+                        if ci > 0 {
+                            hrow = hrow.child(div().w(px(1.0)).bg(rgb(t.border_hairline)));
+                        }
+                        let cell_el: AnyElement = if let Some(cell) = headers.get(ci) {
+                            self.render_inline_items(
+                                ix,
+                                (node_idx << 8) ^ ci,
+                                cell,
+                                12.5,
+                                18.0,
+                                FontWeight::SEMIBOLD,
+                                t.text_primary,
+                                scale_factor,
+                                t,
+                                cx,
+                            )
+                        } else {
+                            div().into_any_element()
+                        };
                         hrow = hrow.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(10.0))
                                 .py(px(6.0))
-                                .child(self.render_inline_items(
-                                    ix,
-                                    (node_idx << 8) ^ ci,
-                                    cell,
-                                    12.5,
-                                    18.0,
-                                    FontWeight::SEMIBOLD,
-                                    t.text_primary,
-                                    scale_factor,
-                                    t,
-                                    cx,
-                                )),
+                                .child(cell_el),
                         );
                     }
                     tbl = tbl.child(hrow);
                 }
 
                 for (ri, row) in rows.iter().enumerate() {
-                    tbl = tbl.child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
+                    if !headers.is_empty() || ri > 0 {
+                        tbl = tbl.child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
+                    }
                     let row_bg = if ri % 2 == 1 {
                         t.bg_table_alt
                     } else {
                         t.bg_canvas
                     };
                     let mut rdiv = div().w_full().flex().flex_row().bg(rgb(row_bg));
-                    for (ci, cell) in row.iter().enumerate() {
+                    for ci in 0..col_count {
+                        if ci > 0 {
+                            rdiv = rdiv.child(div().w(px(1.0)).bg(rgb(t.border_hairline)));
+                        }
+                        let cell_el: AnyElement = if let Some(cell) = row.get(ci) {
+                            self.render_inline_items(
+                                ix,
+                                (node_idx << 8) ^ ((ri + 1) << 4) ^ ci,
+                                cell,
+                                12.5,
+                                18.5,
+                                FontWeight::NORMAL,
+                                t.text_secondary,
+                                scale_factor,
+                                t,
+                                cx,
+                            )
+                        } else {
+                            div().into_any_element()
+                        };
                         rdiv = rdiv.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(10.0))
                                 .py(px(5.5))
-                                .child(self.render_inline_items(
-                                    ix,
-                                    (node_idx << 8) ^ ((ri + 1) << 4) ^ ci,
-                                    cell,
-                                    12.5,
-                                    18.5,
-                                    FontWeight::NORMAL,
-                                    t.text_secondary,
-                                    scale_factor,
-                                    t,
-                                    cx,
-                                )),
+                                .child(cell_el),
                         );
                     }
                     tbl = tbl.child(rdiv);
@@ -7302,7 +7643,8 @@ impl EditorView {
         for (item_i, item) in items.iter().enumerate() {
             match item {
                 InlineItem::Text { text, style } => {
-                    for chunk in split_wrap_chunks(text, 22) {
+                    let chunk_chars = if base_size <= 13.0 { 8 } else { 18 };
+                    for chunk in split_wrap_chunks(text, chunk_chars) {
                         flow = flow.child(render_inline_text_span(
                             chunk,
                             *style,
@@ -8744,6 +9086,26 @@ impl Render for EditorView {
             }
         }
 
+        // 激活态编辑卡片实时按当前输入行数自适应撑高，防止粘贴多行源码被固定 84px 输入框裁切。
+        if let Some(ix) = self.active_block {
+            if ix < self.doc.block_count() {
+                let live_lines = self.input.read(cx).value().lines().count().max(1);
+                let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
+                let disp_h = self.display_height_for(ix, base_h);
+                let desired_h = ((live_lines as f32) * 21.0 + 96.0)
+                    .clamp(140.0, 620.0)
+                    .max(disp_h.min(620.0));
+                let cur_h = self
+                    .item_sizes
+                    .get(ix)
+                    .map(|s| s.height.as_f32())
+                    .unwrap_or(0.0);
+                if (desired_h - cur_h).abs() > 2.0 {
+                    self.set_item_height(ix, desired_h);
+                }
+            }
+        }
+
         let root = div()
             .id("editor-root")
             .relative()
@@ -9040,34 +9402,50 @@ fn to_image_view_entry(decoded: &DecodedImage) -> Option<ImageViewEntry> {
     })
 }
 
-/// 估算混合图文块中除图片外的文字/列表/表格行高，避免列表内插图（`1. 步骤\n ![...](...)`）被裁切。
-fn estimate_non_image_nodes_height(block: &RichBlock) -> f32 {
-    let mut h = 0.0f32;
-    for node in &block.nodes {
-        match node {
-            RichNode::Image { .. } => {}
-            RichNode::Heading { .. } => h += 44.0,
-            RichNode::Paragraph { content } => {
-                let chars: usize = content
-                    .iter()
-                    .filter_map(|it| match it {
-                        InlineItem::Text { text, .. } => Some(text.chars().count()),
-                        _ => None,
-                    })
-                    .sum();
-                if chars > 0 {
-                    h += (chars.div_ceil(48).max(1) as f32) * 23.0 + 8.0;
+/// 判断粘贴文本是否为多段 / 结构化 Markdown（如多段落、标题、列表、表格、分割线、代码块或公式块），
+/// 供流式模式空白激活块粘贴时自动提交并即时富文本渲染。
+fn is_structured_multiline_markdown(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.contains('\n') {
+        return false;
+    }
+    if trimmed.contains("\n\n") {
+        return true;
+    }
+    let mut structural_lines = 0usize;
+    for line in trimmed.lines() {
+        let t = line.trim_start();
+        if t.is_empty() {
+            continue;
+        }
+        let is_struct = t.starts_with('#')
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("+ ")
+            || t.starts_with("> ")
+            || t.starts_with('|')
+            || t.starts_with("```")
+            || t.starts_with("~~~")
+            || t.starts_with("$$")
+            || t == "---"
+            || t == "***"
+            || t == "___"
+            || {
+                let bytes = t.as_bytes();
+                let mut k = 0usize;
+                while k < bytes.len() && k < 6 && bytes[k].is_ascii_digit() {
+                    k += 1;
                 }
+                k > 0 && bytes.get(k) == Some(&b'.') && bytes.get(k + 1) == Some(&b' ')
+            };
+        if is_struct {
+            structural_lines += 1;
+            if structural_lines >= 2 {
+                return true;
             }
-            RichNode::Quote { lines } => h += (lines.len().max(1) as f32) * 24.0 + 16.0,
-            RichNode::List { items } => h += (items.len().max(1) as f32) * 26.0 + 10.0,
-            RichNode::Table { rows, .. } => h += ((rows.len() + 1) as f32) * 30.0 + 12.0,
-            RichNode::CodeBlock { code, .. } => h += (code.lines().count().max(1) as f32) * 19.0 + 48.0,
-            RichNode::DisplayMath { .. } => h += 104.0,
-            RichNode::Rule => h += 24.0,
         }
     }
-    h
+    false
 }
 
 /// 零延迟包装编译期预烘焙的 256×256 BGRA 品牌图标为 GPUI `RenderImage`（不再做 R/B 交换）。

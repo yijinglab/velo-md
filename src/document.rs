@@ -206,20 +206,28 @@ impl Document {
             if out.len() >= limit {
                 break;
             }
-            if b.start >= b.end || self.rope.byte(b.start) != b'#' {
+            if b.start >= b.end {
+                continue;
+            }
+            let first_byte = self.rope.byte(b.start);
+            if first_byte != b'#' && first_byte != b' ' {
                 continue;
             }
             let text = self.rope.byte_slice(b.start..b.end).to_string();
-            let level = text.bytes().take_while(|c| *c == b'#').count();
+            let first_line = text.lines().next().unwrap_or("");
+            let trimmed_lead = first_line.trim_start_matches(' ');
+            if first_line.len() - trimmed_lead.len() > 3 || !trimmed_lead.starts_with('#') {
+                continue;
+            }
+            let level = trimmed_lead.bytes().take_while(|c| *c == b'#').count();
             if level == 0 || level > 6 {
                 continue;
             }
-            let title: String = text
-                .trim_start_matches('#')
-                .trim()
-                .chars()
-                .take(40)
-                .collect();
+            let after = &trimmed_lead[level..];
+            if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+                continue;
+            }
+            let title: String = after.trim().chars().take(40).collect();
             if title.is_empty() {
                 continue;
             }
@@ -563,23 +571,19 @@ impl Document {
 
     /// 单趟为全文估算预览行高（GUI 打开文档时调用一次，不影响 `--headless-bench`）。
     ///
-    /// 非代码硬切块（如超长 Base64）直接 O(1) 返回紧凑卡片高度；围栏代码块与续块按实际多行估算。
+    /// 无换行超长硬切块（如 Base64）返回固定摘要高度；超长多行表格/列表与围栏代码块按实际内容估算。
     pub fn estimate_all_heights(&self) -> Vec<f32> {
         let mut heights = Vec::with_capacity(self.blocks.len());
         for (ix, block) in self.blocks.iter().enumerate() {
             let is_code = self.code_chunks.get(ix).copied().unwrap_or(false);
             let is_hard = self.hard_splits.get(ix).copied().unwrap_or(false);
-            if is_hard && !is_code {
-                heights.push(118.0);
-                continue;
-            }
             let slice = self.rope.byte_slice(block.start..block.end);
             let h = match slice.as_str() {
                 Some(text) => {
                     if is_code {
                         crate::markdown::estimate_code_chunk_height(text.as_bytes())
                     } else {
-                        crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false)
+                        crate::markdown::estimate_block_height_with_flag(text.as_bytes(), is_hard)
                     }
                 }
                 None => {
@@ -587,7 +591,7 @@ impl Document {
                     if is_code {
                         crate::markdown::estimate_code_chunk_height(owned.as_bytes())
                     } else {
-                        crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                        crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), is_hard)
                     }
                 }
             };
@@ -603,16 +607,13 @@ impl Document {
         };
         let is_code = self.code_chunks.get(ix).copied().unwrap_or(false);
         let is_hard = self.hard_splits.get(ix).copied().unwrap_or(false);
-        if is_hard && !is_code {
-            return 118.0;
-        }
         let slice = self.rope.byte_slice(block.start..block.end);
         match slice.as_str() {
             Some(text) => {
                 if is_code {
                     crate::markdown::estimate_code_chunk_height(text.as_bytes())
                 } else {
-                    crate::markdown::estimate_block_height_with_flag(text.as_bytes(), false)
+                    crate::markdown::estimate_block_height_with_flag(text.as_bytes(), is_hard)
                 }
             }
             None => {
@@ -620,7 +621,7 @@ impl Document {
                 if is_code {
                     crate::markdown::estimate_code_chunk_height(owned.as_bytes())
                 } else {
-                    crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), false)
+                    crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), is_hard)
                 }
             }
         }
@@ -639,9 +640,7 @@ impl Document {
         let Some(b) = self.blocks.get(ix) else {
             return false;
         };
-        if self.code_chunks.get(ix).copied().unwrap_or(false)
-            || self.hard_splits.get(ix).copied().unwrap_or(false)
-        {
+        if self.code_chunks.get(ix).copied().unwrap_or(false) {
             return false;
         }
         let slice = self.rope.byte_slice(b.start..b.end);
@@ -1194,6 +1193,52 @@ fn is_fence_close(line: &[u8], f: ActiveFence) -> bool {
     }
 }
 
+/// 判定单行是否为 CommonMark ATX 标题（允许 0..=3 个前导空格，1..=6 个 `#` 后接空白或行尾）。
+fn is_atx_heading_line(line: &[u8]) -> bool {
+    let mut spaces = 0usize;
+    while spaces < line.len() && line[spaces] == b' ' {
+        spaces += 1;
+        if spaces > 3 {
+            return false;
+        }
+    }
+    let trimmed = &line[spaces..];
+    let hashes = trimmed.iter().take_while(|&&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    matches!(trimmed.get(hashes), None | Some(b' ' | b'\t'))
+}
+
+/// 判定单行是否为 CommonMark 水平分割线（`---` / `***` / `___`，允许 0..=3 前导空格与内部空格）。
+fn is_thematic_break_line(line: &[u8]) -> Option<u8> {
+    let mut spaces = 0usize;
+    while spaces < line.len() && line[spaces] == b' ' {
+        spaces += 1;
+        if spaces > 3 {
+            return None;
+        }
+    }
+    let trimmed = &line[spaces..];
+    let &marker = trimmed.first()?;
+    if !matches!(marker, b'-' | b'*' | b'_') {
+        return None;
+    }
+    let mut count = 0usize;
+    for &b in trimmed {
+        if b == marker {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return None;
+        }
+    }
+    if count >= 3 {
+        Some(marker)
+    } else {
+        None
+    }
+}
+
 /// 建立块索引。纯函数，便于单测直接喂字节。
 ///
 /// 只对全文做**一趟** `memchr` 换行扫描，并在单趟中感知 CommonMark 围栏代码块
@@ -1261,7 +1306,10 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
                 continue;
             }
         } else if line_start == raw_line_start
-            && matches!(line.first(), Some(b'`' | b'~' | b'$' | b'\\' | b' '))
+            && matches!(
+                line.first(),
+                Some(b'`' | b'~' | b'$' | b'\\' | b'#' | b'-' | b'*' | b'_' | b' ')
+            )
         {
             if let Some((marker, min_len)) = detect_fence_open(line) {
                 // 围栏紧跟在正文后（无空行分隔）时，先把前面的正文独立成块，让围栏从新块字节 0 开始。
@@ -1303,6 +1351,63 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
                     pos = cut;
                 }
                 continue;
+            } else {
+                // 紧凑 Markdown（无空行紧接列表/表格/正文）中，将独立 ATX 标题与独立分割线切为独立块，
+                // 既保证大纲精确提取，又彻底消除标题与后续列表/表格挤在同一块中被压扁裁切的问题。
+                let atx_heading = is_atx_heading_line(line);
+                let standalone_rule = !atx_heading
+                    && is_thematic_break_line(line)
+                        .is_some_and(|m| line_start == pos || m != b'-');
+                if atx_heading || standalone_rule {
+                    if line_start > pos {
+                        while line_start - pos > MAX_BLOCK_BYTES {
+                            let cut = hard_split_point(bytes, pos);
+                            blocks.push(BlockInfo {
+                                start: pos,
+                                end: cut,
+                                hard_split: true,
+                                code_chunk: false,
+                            });
+                            pos = cut;
+                        }
+                        if line_start > pos {
+                            blocks.push(BlockInfo {
+                                start: pos,
+                                end: line_start,
+                                hard_split: false,
+                                code_chunk: false,
+                            });
+                            pos = line_start;
+                        }
+                    }
+                    let end = if bytes.get(i + 1) == Some(&b'\n') {
+                        i + 2
+                    } else if bytes[i + 1..].starts_with(b"\r\n") {
+                        i + 3
+                    } else {
+                        i + 1
+                    };
+                    while end - pos > MAX_BLOCK_BYTES {
+                        let cut = hard_split_point(bytes, pos);
+                        blocks.push(BlockInfo {
+                            start: pos,
+                            end: cut,
+                            hard_split: true,
+                            code_chunk: false,
+                        });
+                        pos = cut;
+                    }
+                    if pos < end {
+                        blocks.push(BlockInfo {
+                            start: pos,
+                            end,
+                            hard_split: false,
+                            code_chunk: false,
+                        });
+                        pos = end;
+                    }
+                    continue;
+                }
             }
         }
 
@@ -1968,6 +2073,47 @@ msf5 >\n\
         assert_eq!(doc.block_count(), 4);
         assert!(doc.block_text(1).contains("![a](assets/a.png)"));
         assert!(doc.block_text(2).contains("![b](assets/b.png)"));
+    }
+
+    #[test]
+    fn tight_llm_markdown_splits_headings_rules_and_roundtrips() {
+        let src = "\
+以下分为两部分：**第一部分**为你搜集整理 **Apache HTTP Server 2.4.72（14 个漏洞与 `CVE-2026-137827`）** 的核心技术情报。\n\
+\n\
+---\n\
+\n\
+## 一、资讯核心整理\n\
+\n\
+### 1. 发布概况与漏洞分布\n\
+* **发布时间与版本**：Apache 软件基金会（ASF）于 **2026 年 12 月 9 日** 发布 **Apache HTTP Server 2.4.72**，一次性修复 **14 个安全漏洞**。\n\
+* **时间背景**：这是 Apache HTTP/2 代码在短短四周内披露的第二个严重（Critical）级漏洞。\n\
+### 2. 分镜表格\n\
+| 分镜与画面建议 | 口播文案 |\n\
+| --- | --- |\n\
+| 【镜1 \\| 信息总览卡】白底蓝字卡片依次淡出：Apache HTTP Server 2.4.72 | 2026 年 12 月 9 号，Apache 发布了 HTTP Server 2.4.72，一次性修复了 14 个安全漏洞。 |\n\n";
+
+        let blocks = index_blocks(src.as_bytes());
+        assert_contiguous(src.as_bytes(), &blocks);
+        let mut rebuilt = Vec::with_capacity(src.len());
+        for b in &blocks {
+            rebuilt.extend_from_slice(&src.as_bytes()[b.start..b.end]);
+        }
+        assert_eq!(rebuilt, src.as_bytes(), "分块拼接必须 100% 还原原始 Markdown");
+
+        let doc = Document::from_bytes(src.as_bytes());
+        assert_eq!(doc.block_count(), 7);
+        assert_eq!(doc.edit_text(1), "---");
+        assert_eq!(doc.edit_text(2), "## 一、资讯核心整理");
+        assert_eq!(doc.edit_text(3), "### 1. 发布概况与漏洞分布");
+        assert!(doc.edit_text(4).starts_with("* **发布时间与版本**"));
+        assert_eq!(doc.edit_text(5), "### 2. 分镜表格");
+        assert!(doc.edit_text(6).starts_with("| 分镜与画面建议 |"));
+
+        let headings = doc.headings(64);
+        assert_eq!(headings.len(), 3);
+        assert_eq!(headings[0].title, "一、资讯核心整理");
+        assert_eq!(headings[1].title, "1. 发布概况与漏洞分布");
+        assert_eq!(headings[2].title, "2. 分镜表格");
     }
 }
 

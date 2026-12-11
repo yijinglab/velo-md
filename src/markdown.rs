@@ -11,6 +11,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use smallvec::SmallVec;
 
 /// 单个文本段的样式。字重/字号由 UI 层按此映射到 gpui 样式链。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1358,6 +1359,99 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
     RichBlock { nodes }
 }
 
+/// 判断 4096B 硬切块是否属于「无正常换行的超长单行载荷」（如 5MB Base64 或压缩单行 JSON）。
+///
+/// 若硬切块内部拥有正常的多行换行结构（如 >4096B 的大表格或长列表在行尾 `\n` 处被安全切分），
+/// 返回 `false`，以便 UI 层继续按富文本 / 续接表格完整渲染，而非折叠成 190 字摘要卡片。
+pub fn is_unbroken_hard_chunk(raw: &[u8]) -> bool {
+    let mut end = raw.len();
+    while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let body = &raw[..end];
+    if body.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(b'\n', body) {
+        if nl - start > 1400 {
+            return true;
+        }
+        start = nl + 1;
+    }
+    body.len() - start > 1400
+}
+
+/// 尝试将超过 4096B 硬切后的 GFM 表格续块（纯 `| col1 | col2 |` 数据行，表头位于上一块）
+/// 解析为无表头的 `RichNode::Table { headers: [], rows }`，保证大表格跨块连续完整展示。
+pub fn parse_headless_table_continuation(
+    text: &str,
+    expected_cols: Option<usize>,
+) -> Option<RichBlock> {
+    let trimmed = text.trim_end_matches(&['\n', '\r'][..]);
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    // 若本身已含表头分隔行（`| --- | --- |`），走标准 `parse_rich_block` 即可。
+    if lines.len() >= 2 && is_gfm_table_delimiter(lines[1].as_bytes()) {
+        return None;
+    }
+    for &line in &lines {
+        let lb = trim_ascii_ws(line.as_bytes());
+        if lb.is_empty()
+            || matches!(lb[0], b'#' | b'>' | b'`' | b'~' | b'$')
+            || !has_unescaped_pipe(lb)
+        {
+            return None;
+        }
+        let cells = split_gfm_table_cells(lb);
+        if cells.len() < 2 && lb[0] != b'|' {
+            return None;
+        }
+    }
+
+    let first_cols = split_gfm_table_cells(lines[0].as_bytes()).len();
+    let cols = expected_cols.unwrap_or(first_cols).clamp(1, 32);
+    if cols < 2 && !lines[0].trim_start().starts_with('|') {
+        return None;
+    }
+
+    let mut synth = String::with_capacity(trimmed.len() + cols * 8 + 8);
+    for _ in 0..cols {
+        synth.push_str("| h ");
+    }
+    synth.push_str("|\n");
+    for _ in 0..cols {
+        synth.push_str("|---");
+    }
+    synth.push_str("|\n");
+    synth.push_str(trimmed);
+
+    let mut parsed = parse_rich_block(&synth);
+    let mut found_rows = false;
+    for node in &mut parsed.nodes {
+        if let RichNode::Table { headers, rows } = node {
+            headers.clear();
+            if !rows.is_empty() {
+                found_rows = true;
+            }
+        }
+    }
+    if found_rows {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
 /// 行高估算：纯字节扫描，不跑 `pulldown-cmark`，供 50 万块行高表初始化与增量更新使用。
 pub fn estimate_block_height(raw: &[u8]) -> f32 {
     estimate_block_height_with_flag(raw, false)
@@ -1365,10 +1459,12 @@ pub fn estimate_block_height(raw: &[u8]) -> f32 {
 
 /// 带硬切标记的行高估算。
 ///
-/// 返回逻辑像素高度（已含上下留白）。普通段落按中英字节宽度启发式估算折行数，
-/// 4096B 硬切块收口为固定摘要卡片高度，避免超长 Base64 在滚动时撑出巨型空白。
+/// 返回逻辑像素高度（已含上下留白）：
+/// - 无换行超长硬切块（如 5MB Base64）收口为固定 `118.0px` 摘要卡片；
+/// - 单行块走零分配快路径，按 UTF-8 视觉像素宽度精确估算中英混排折行；
+/// - 多行块（紧凑列表、多行 GFM 表格、引用、混合节点块）逐行累算真实高度，杜绝表格与列表裁切。
 pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
-    if hard_split {
+    if hard_split && is_unbroken_hard_chunk(raw) {
         return 118.0;
     }
 
@@ -1392,67 +1488,22 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
     };
     let rest = &body[i..];
 
-    let base_h = match first {
-        // 围栏代码块（支持 ``` 与 ~~~）：按视觉折行数估算，允许长代码块完整展示不截断
-        b'`' if rest.starts_with(b"```") => return estimate_fenced_code_height(rest),
-        b'~' if rest.starts_with(b"~~~") => return estimate_fenced_code_height(rest),
-        // 块级公式卡片（渲染完成后若实际矩阵更高还会按真实像素微调）
-        b'$' if rest.starts_with(b"$$") => return 104.0,
-        // 标题：H1..H6 递减字号 + 底部留白
-        b'#' => {
-            let mut level = 0usize;
-            while level < 6 && rest.get(level) == Some(&b'#') {
-                level += 1;
-            }
-            if rest.get(level) == Some(&b' ') {
-                let base: f32 = match level {
-                    1 => 56.0,
-                    2 => 50.0,
-                    3 => 44.0,
-                    4 => 40.0,
-                    5 => 38.0,
-                    _ => 36.0,
-                };
-                let extra: f32 = if rest.len() > 110 { 24.0 } else { 0.0 };
-                (base + extra).clamp(36.0, 120.0)
-            } else {
-                38.0
-            }
+    // 围栏代码块（支持 ``` 与 ~~~）：按视觉折行数估算，允许长代码块完整展示不截断
+    if (first == b'`' && rest.starts_with(b"```")) || (first == b'~' && rest.starts_with(b"~~~")) {
+        return estimate_fenced_code_height(rest);
+    }
+    // 独立块级公式卡片（渲染完成后若实际矩阵更高还会按真实像素微调）
+    if first == b'$' && rest.starts_with(b"$$") {
+        let trimmed_end = trim_ascii_ws(rest);
+        if trimmed_end.len() <= 2 || trimmed_end.ends_with(b"$$") {
+            return 104.0;
         }
-        // 水平分割线（`---` / `***` / `___`）
-        b'-' | b'*' | b'_'
-            if rest.len() >= 3
-                && rest.len() <= 12
-                && rest.iter().all(|b| *b == first || *b == b' ') =>
-        {
-            28.0
-        }
-        // GFM 表格：首行表头 + 数据行（跳过分隔线那一行）
-        b'|' => {
-            let raw_rows = memchr::memchr_iter(b'\n', rest).count() + 1;
-            let visible_rows = if raw_rows >= 2 { raw_rows - 1 } else { raw_rows };
-            (visible_rows as f32 * 30.0 + 20.0).clamp(64.0, 2400.0)
-        }
-        // 引用块：按显式行数 + 长行折行估算
-        b'>' => {
-            let lines = estimate_wrapped_lines(rest, 96, 76);
-            (26.0 + lines as f32 * 23.0).clamp(48.0, 2400.0)
-        }
-        // 无序列表 / 任务列表
-        b'-' | b'*' | b'+' if rest.get(1) == Some(&b' ') => {
-            let lines = estimate_wrapped_lines(rest, 100, 80);
-            (20.0 + lines as f32 * 24.5).clamp(40.0, 2400.0)
-        }
-        // 有序列表 `1. `
-        b'0'..=b'9' if is_ordered_list_prefix(rest) => {
-            let lines = estimate_wrapped_lines(rest, 100, 80);
-            (20.0 + lines as f32 * 24.5).clamp(40.0, 2400.0)
-        }
-        // 普通段落：中英混排按字节宽度估算折行（快路径，O(1) 抽样 + 单趟换行统计）
-        _ => {
-            let lines = estimate_wrapped_lines(rest, 112, 86);
-            (20.0 + lines as f32 * 23.5).clamp(38.0, 2400.0)
-        }
+    }
+
+    let base_h = if rest.contains(&b'\n') {
+        estimate_multiline_markdown_height(rest)
+    } else {
+        estimate_single_line_markdown_height(first, rest)
     };
 
     let img_count = count_image_markers(rest);
@@ -1461,6 +1512,435 @@ pub fn estimate_block_height_with_flag(raw: &[u8], hard_split: bool) -> f32 {
     } else {
         base_h
     }
+}
+
+fn estimate_single_line_markdown_height(first: u8, rest: &[u8]) -> f32 {
+    match first {
+        // 标题：H1..H6 递减字号 + 超长标题折行留白
+        b'#' => {
+            let mut level = 0usize;
+            while level < 6 && rest.get(level) == Some(&b'#') {
+                level += 1;
+            }
+            if matches!(rest.get(level), Some(b' ' | b'\t')) {
+                let (base, font_px, line_h): (f32, f32, f32) = match level {
+                    1 => (56.0, 23.0, 31.0),
+                    2 => (50.0, 19.0, 26.0),
+                    3 => (44.0, 16.5, 23.0),
+                    4 => (40.0, 14.5, 21.0),
+                    5 => (38.0, 13.5, 20.0),
+                    _ => (36.0, 12.5, 19.0),
+                };
+                let title_bytes = trim_ascii_ws(&rest[level..]);
+                let lines = estimate_visual_lines_px(title_bytes, 748.0, font_px * 1.04);
+                let extra = lines.saturating_sub(1) as f32 * line_h;
+                (base + extra).clamp(36.0, 240.0)
+            } else {
+                38.0
+            }
+        }
+        // 水平分割线（`---` / `***` / `___`）
+        b'-' | b'*' | b'_' if is_thematic_break_bytes(rest) => 28.0,
+        // 单行表格（或续块单行）
+        b'|' => {
+            let cols = split_gfm_table_cells(rest).len().max(1);
+            let cell_w = (750.0 / cols as f32 - 22.0).max(36.0);
+            let rows_lines = estimate_table_row_lines(rest, cols, cell_w);
+            (rows_lines as f32 * 19.0 + 32.0).clamp(46.0, 600.0)
+        }
+        // 单行引用块
+        b'>' => {
+            let content = strip_blockquote_prefix(rest).unwrap_or(rest);
+            let lines = estimate_visual_lines_px(content, 714.0, 13.5);
+            (26.0 + lines as f32 * 22.0).clamp(48.0, 1200.0)
+        }
+        // 无序列表 / 任务列表
+        b'-' | b'*' | b'+' if rest.get(1) == Some(&b' ') => {
+            let lines = estimate_visual_lines_px(&rest[2..], 722.0, 14.0);
+            (20.0 + lines as f32 * 23.0).clamp(40.0, 1200.0)
+        }
+        // 有序列表 `1. `
+        b'0'..=b'9' if is_ordered_list_prefix(rest) => {
+            let lines = estimate_visual_lines_px(rest, 720.0, 14.0);
+            (20.0 + lines as f32 * 23.0).clamp(40.0, 1200.0)
+        }
+        // 普通单行段落：按 UTF-8 视觉宽度精确估算中英混排折行
+        _ => {
+            let lines = estimate_visual_lines_px(rest, 748.0, 14.5);
+            (20.0 + lines as f32 * 23.0).clamp(38.0, 2400.0)
+        }
+    }
+}
+
+/// 多行块级高度精确估算：逐行识别 GFM 表格（按列宽折行）、紧凑列表、引用、标题、分割线与混合节点块。
+fn estimate_multiline_markdown_height(rest: &[u8]) -> f32 {
+    let mut lines: SmallVec<[&[u8]; 32]> = SmallVec::new();
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(b'\n', rest) {
+        let mut end = nl;
+        if end > start && rest[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(&rest[start..end]);
+        start = nl + 1;
+    }
+    if start < rest.len() {
+        let mut end = rest.len();
+        if end > start && rest[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(&rest[start..end]);
+    }
+    if lines.is_empty() {
+        return 38.0;
+    }
+
+    // 判定整块是否为 4096B 硬切出来的「无表头 GFM 表格续块」。
+    let pure_table_continuation = lines.len() >= 2
+        && !is_gfm_table_delimiter(lines[1])
+        && lines.iter().all(|&l| {
+            let t = trim_ascii_ws(l);
+            t.is_empty()
+                || (!matches!(t[0], b'#' | b'>' | b'`' | b'~' | b'$')
+                    && has_unescaped_pipe(t)
+                    && (t[0] == b'|' || split_gfm_table_cells(t).len() >= 2))
+        });
+
+    let mut total_h = 18.0f32;
+    let mut idx = 0usize;
+    let mut in_quote = false;
+
+    if pure_table_continuation {
+        let first_non_empty = lines
+            .iter()
+            .copied()
+            .find(|l| !trim_ascii_ws(l).is_empty())
+            .unwrap_or(lines[0]);
+        let num_cols = split_gfm_table_cells(first_non_empty).len().clamp(1, 32);
+        let cell_avail_w = (750.0 / num_cols as f32 - 22.0).max(36.0);
+        for &row in &lines {
+            let t = trim_ascii_ws(row);
+            if t.is_empty() {
+                continue;
+            }
+            let row_lines = estimate_table_row_lines(t, num_cols, cell_avail_w);
+            total_h += 1.0 + row_lines as f32 * 19.0 + 13.0;
+        }
+        total_h += 8.0;
+        return total_h.clamp(46.0, 3600.0);
+    }
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = trim_ascii_ws(line);
+        if trimmed.is_empty() {
+            in_quote = false;
+            idx += 1;
+            continue;
+        }
+
+        // 1) GFM 表格（当前行含未转义 `|` 且下一行是 `| --- | --- |` 分隔行）
+        if idx + 1 < lines.len()
+            && has_unescaped_pipe(trimmed)
+            && is_gfm_table_delimiter(lines[idx + 1])
+        {
+            in_quote = false;
+            let header_cols = split_gfm_table_cells(trimmed).len();
+            let delim_cols = split_gfm_table_cells(lines[idx + 1]).len();
+            let num_cols = header_cols.max(delim_cols).clamp(1, 32);
+            let cell_avail_w = (750.0 / num_cols as f32 - 22.0).max(36.0);
+            let hdr_lines = estimate_table_row_lines(trimmed, num_cols, cell_avail_w);
+            total_h += hdr_lines as f32 * 18.5 + 14.0;
+            idx += 2;
+            while idx < lines.len() {
+                let row_t = trim_ascii_ws(lines[idx]);
+                if row_t.is_empty() || !has_unescaped_pipe(row_t) {
+                    break;
+                }
+                let row_lines = estimate_table_row_lines(row_t, num_cols, cell_avail_w);
+                total_h += 1.0 + row_lines as f32 * 19.0 + 13.0;
+                idx += 1;
+            }
+            total_h += 10.0;
+            continue;
+        }
+
+        // 2) ATX 标题
+        if let Some((level, title_bytes)) = parse_atx_heading_bytes(trimmed) {
+            in_quote = false;
+            let (font_px, line_h, extra_gap): (f32, f32, f32) = match level {
+                1 => (23.0, 31.0, 12.0),
+                2 => (19.0, 26.0, 10.0),
+                3 => (16.5, 23.0, 8.0),
+                4 => (14.5, 21.0, 6.0),
+                5 => (13.5, 20.0, 5.0),
+                _ => (12.5, 19.0, 4.0),
+            };
+            let w_lines = estimate_visual_lines_px(title_bytes, 748.0, font_px * 1.04);
+            total_h += w_lines as f32 * line_h + extra_gap;
+            idx += 1;
+            continue;
+        }
+
+        // 3) 水平分割线
+        if is_thematic_break_bytes(trimmed) {
+            in_quote = false;
+            total_h += 24.0;
+            idx += 1;
+            continue;
+        }
+
+        // 4) 引用块
+        if let Some(q_content) = strip_blockquote_prefix(trimmed) {
+            if !in_quote {
+                total_h += 16.0;
+                in_quote = true;
+            }
+            let w_lines = estimate_visual_lines_px(q_content, 714.0, 13.5);
+            total_h += w_lines as f32 * 22.0 + 4.0;
+            idx += 1;
+            continue;
+        }
+        in_quote = false;
+
+        // 5) 有序 / 无序 / 嵌套列表项
+        if let Some((indent_px, item_content)) = strip_list_item_prefix(line) {
+            let avail_w = (748.0 - indent_px).max(80.0);
+            let w_lines = estimate_visual_lines_px(item_content, avail_w, 14.0);
+            total_h += w_lines as f32 * 22.5 + 5.0;
+            idx += 1;
+            continue;
+        }
+
+        // 6) 普通正文行或列表续行
+        let w_lines = estimate_visual_lines_px(trimmed, 748.0, 14.5);
+        total_h += w_lines as f32 * 23.0 + 2.0;
+        idx += 1;
+    }
+
+    total_h.clamp(38.0, 3600.0)
+}
+
+fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first == b' ' || first == b'\t' || first == b'\r' {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last == b' ' || last == b'\t' || last == b'\r' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn has_unescaped_pipe(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut code_ticks = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut run = 0usize;
+            while i + run < bytes.len() && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            i += run;
+            continue;
+        }
+        if code_ticks == 0 && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if code_ticks == 0 && bytes[i] == b'|' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 按未转义 `|` 拆分 GFM 表格行（正确跳过 `\|` 转义与行内 `` `code` ``）。
+fn split_gfm_table_cells(line: &[u8]) -> SmallVec<[&[u8]; 8]> {
+    let mut inner = trim_ascii_ws(line);
+    if inner.first() == Some(&b'|') {
+        inner = &inner[1..];
+    }
+    if inner.last() == Some(&b'|') && !preceded_by_odd_backslashes(inner, inner.len() - 1) {
+        inner = &inner[..inner.len() - 1];
+    }
+
+    let mut cells: SmallVec<[&[u8]; 8]> = SmallVec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut code_ticks = 0usize;
+    while i < inner.len() {
+        if inner[i] == b'`' {
+            let mut run = 0usize;
+            while i + run < inner.len() && inner[i + run] == b'`' {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            i += run;
+            continue;
+        }
+        if code_ticks == 0 && inner[i] == b'\\' && i + 1 < inner.len() {
+            i += 2;
+            continue;
+        }
+        if code_ticks == 0 && inner[i] == b'|' {
+            cells.push(trim_ascii_ws(&inner[start..i]));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    cells.push(trim_ascii_ws(&inner[start..]));
+    cells
+}
+
+fn is_gfm_table_delimiter(line: &[u8]) -> bool {
+    let trimmed = trim_ascii_ws(line);
+    if trimmed.is_empty() || !trimmed.contains(&b'-') {
+        return false;
+    }
+    if !trimmed.contains(&b'|') {
+        return false;
+    }
+    if !trimmed
+        .iter()
+        .all(|&b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+    {
+        return false;
+    }
+    let cells = split_gfm_table_cells(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let c = trim_ascii_ws(c);
+            if c.is_empty() {
+                return false;
+            }
+            let inner = c.strip_prefix(b":").unwrap_or(c);
+            let inner = inner.strip_suffix(b":").unwrap_or(inner);
+            !inner.is_empty() && inner.iter().all(|&b| b == b'-')
+        })
+}
+
+fn estimate_table_row_lines(row: &[u8], num_cols: usize, cell_avail_w: f32) -> usize {
+    let cells = split_gfm_table_cells(row);
+    let mut max_lines = 1usize;
+    for cell in cells.iter().take(num_cols.max(1)) {
+        let l = estimate_visual_lines_px(cell, cell_avail_w, 12.5);
+        if l > max_lines {
+            max_lines = l;
+        }
+    }
+    max_lines
+}
+
+fn parse_atx_heading_bytes(trimmed: &[u8]) -> Option<(usize, &[u8])> {
+    if trimmed.first() != Some(&b'#') {
+        return None;
+    }
+    let mut level = 0usize;
+    while level < 6 && trimmed.get(level) == Some(&b'#') {
+        level += 1;
+    }
+    if level == 0 {
+        return None;
+    }
+    match trimmed.get(level) {
+        None => Some((level, b"")),
+        Some(b' ' | b'\t') => Some((level, trim_ascii_ws(&trimmed[level..]))),
+        _ => None,
+    }
+}
+
+fn is_thematic_break_bytes(trimmed: &[u8]) -> bool {
+    let Some(&marker) = trimmed.first() else {
+        return false;
+    };
+    if !matches!(marker, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for &b in trimmed {
+        if b == marker {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn strip_blockquote_prefix(trimmed: &[u8]) -> Option<&[u8]> {
+    let rest = trimmed.strip_prefix(b">")?;
+    Some(rest.strip_prefix(b" ").unwrap_or(rest))
+}
+
+fn strip_list_item_prefix(line: &[u8]) -> Option<(f32, &[u8])> {
+    let mut spaces = 0usize;
+    let mut byte_idx = 0usize;
+    while byte_idx < line.len() {
+        match line[byte_idx] {
+            b' ' => {
+                spaces += 1;
+                byte_idx += 1;
+            }
+            b'\t' => {
+                spaces += 4;
+                byte_idx += 1;
+            }
+            _ => break,
+        }
+    }
+    let rest = &line[byte_idx..];
+    let depth = (spaces / 2).min(6) as f32;
+    let indent_px = depth * 18.0 + 26.0;
+    if matches!(rest.first(), Some(b'-' | b'*' | b'+')) && rest.get(1) == Some(&b' ') {
+        return Some((indent_px, &rest[2..]));
+    }
+    if is_ordered_list_prefix(rest) {
+        let mut k = 0usize;
+        while k < rest.len() && rest[k].is_ascii_digit() {
+            k += 1;
+        }
+        return Some((indent_px + 4.0, &rest[k + 2..]));
+    }
+    None
+}
+
+/// 零解码 UTF-8 字节视觉像素折行估算：
+/// - 非 ASCII 首字节 `(b & 0xC0) == 0xC0` 按全角字宽 `1.04 * font_px` 计；
+/// - ASCII 字节 `< 0x80` 按半角字宽 `0.58 * font_px` 计；
+/// - UTF-8 续接字节 `(b & 0xC0) == 0x80` 计 0。
+fn estimate_visual_lines_px(bytes: &[u8], avail_w: f32, font_px: f32) -> usize {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for &b in bytes {
+        if b < 0x80 {
+            if b != b'\r' && b != b'\n' {
+                ascii += 1;
+            }
+        } else if (b & 0xC0) == 0xC0 {
+            non_ascii += 1;
+        }
+    }
+    let visual_w = (non_ascii as f32) * (font_px * 1.04) + (ascii as f32) * (font_px * 0.58);
+    let eff_w = (avail_w * 0.93).max(36.0);
+    ((visual_w / eff_w).ceil() as usize).max(1)
 }
 
 /// 快速纯字节统计块内图片标记数量（`![...](` 或 `<img `），仅在命中 `!` / `<` 时触发。
@@ -1912,6 +2392,72 @@ mod tests {
                 assert!(content.iter().all(|it| !matches!(it, InlineItem::Math { .. })));
             }
             other => panic!("期望普通段落，实际得到: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tight_heading_list_and_multiline_table_heights_are_never_underestimated() {
+        let heading_plus_list = "\
+### 1. 发布概况与漏洞分布\n\
+* **发布时间与版本**：Apache 软件基金会（ASF）于 **2026 年 12 月 9 日** 发布 **Apache HTTP Server 2.4.72**，一次性修复 **14 个安全漏洞**（1 个严重 Critical、4 个重要 Important、4 个中等 Moderate、5 个低危 Low），其中 **8 个位于 HTTP/2 相关代码路径**。\n\
+* **时间背景**：这是 Apache HTTP/2 代码在短短四周内披露的第二个严重（Critical）级漏洞（11 月 11 日的 2.4.71 刚修复过 `CVE-2026-119618`）。";
+        let h_mixed = estimate_block_height(heading_plus_list.as_bytes());
+        assert!(
+            h_mixed >= 150.0,
+            "紧凑标题+多行列表高度 {h_mixed} 绝不能再被误判为单行标题 68px"
+        );
+
+        let storyboard_table = "\
+| 分镜与画面建议 | 口播文案 |\n\
+| --- | --- |\n\
+| 【镜1 \\| 信息总览卡】白底蓝字卡片依次淡出：`Apache HTTP Server 2.4.72 (2026.12.09)`，下方横向条形图展示 14 个漏洞分布（1 Critical / 4 Important / 4 Moderate / 5 Low），高亮其中 8 个位于 HTTP/2 路径。 | 2026 年 12 月 9 号，Apache 发布了 HTTP Server 2.4.72，一次性修复了 14 个安全漏洞。在这 14 个漏洞里，有 8 个集中在 HTTP/2 相关代码路径上，这也是短短四周内 Apache HTTP/2 披露的第二个严重级漏洞。 |\n\
+| 【镜2 \\| 配置盲区动画】左侧展示 `HostnameLookups Off` 灰色开关，右侧弹出 `.htaccess` 中的 `Require host` 规则并亮起红色路径箭头直连反向 DNS 解析器。 | 很多运维觉得默认关闭了 HostnameLookups 就安全了，但只要目录或 htaccess 里配置了 Require host 访问控制规则，请求照样会触发反向 DNS 解析，踩进这个严重漏洞的触发条件。 |";
+
+        let parsed = parse_rich_block(storyboard_table);
+        match parsed.nodes.as_slice() {
+            [RichNode::Table { headers, rows }] => {
+                assert_eq!(headers.len(), 2);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].len(), 2);
+                assert_eq!(rows[1].len(), 2);
+            }
+            other => panic!("期望 2x2 GFM 表格，实际: {other:?}"),
+        }
+
+        let h_table = estimate_block_height(storyboard_table.as_bytes());
+        assert!(
+            h_table >= 260.0,
+            "2 行多行中文分镜表格估算高度 {h_table} 必须覆盖多行单元格折行（旧值仅 110px）"
+        );
+    }
+
+    #[test]
+    fn oversized_gfm_table_continuation_parses_as_headless_table() {
+        let mut big_table = String::from("| 分镜 | 口播文案 |\n| --- | --- |\n");
+        for i in 0..30 {
+            big_table.push_str(&format!(
+                "| 【镜{i} \\| 画面说明】展示 Apache HTTP/2 第 {i} 帧状态机转换与内存布局 | 第 {i} 段口播内容详细拆解底层原理与防御配置步骤，确保运维能直接照着排查。 |\n"
+            ));
+        }
+        assert!(big_table.len() > 4096);
+        assert!(
+            !is_unbroken_hard_chunk(big_table.as_bytes()),
+            "含正常换行的超长表格不应被折叠为 Base64 防崩摘要卡"
+        );
+        assert!(is_unbroken_hard_chunk(&vec![b'A'; 4096]));
+
+        let cont = "\
+| 【镜15 \\| 续块首行】展示 **修补补丁** 对比 | 升级到 `2.4.72` 并核对发行版安全公告。 |\n\
+| 【镜16 \\| 续块次行】总结防御清单 | 检查 `.htaccess` 与 `Require host` 配置。 |\n";
+        let parsed = parse_headless_table_continuation(cont, Some(2))
+            .expect("无表头续块应解析为续接表格");
+        match parsed.nodes.as_slice() {
+            [RichNode::Table { headers, rows }] => {
+                assert!(headers.is_empty(), "续接表格不应重复渲染表头");
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].len(), 2);
+            }
+            other => panic!("期望无表头续接表格，实际: {other:?}"),
         }
     }
 }
