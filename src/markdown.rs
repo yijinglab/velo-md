@@ -1624,7 +1624,7 @@ fn estimate_multiline_markdown_height(rest: &[u8]) -> f32 {
                 continue;
             }
             let row_lines = estimate_table_row_lines(t, num_cols, cell_avail_w);
-            total_h += 1.0 + row_lines as f32 * 19.0 + 13.0;
+            total_h += 1.0 + row_lines as f32 * 19.5 + 14.0;
         }
         total_h += 8.0;
         return total_h.clamp(46.0, 3600.0);
@@ -1658,7 +1658,7 @@ fn estimate_multiline_markdown_height(rest: &[u8]) -> f32 {
                     break;
                 }
                 let row_lines = estimate_table_row_lines(row_t, num_cols, cell_avail_w);
-                total_h += 1.0 + row_lines as f32 * 19.0 + 13.0;
+                total_h += 1.0 + row_lines as f32 * 19.5 + 14.0;
                 idx += 1;
             }
             total_h += 10.0;
@@ -1939,7 +1939,7 @@ fn estimate_visual_lines_px(bytes: &[u8], avail_w: f32, font_px: f32) -> usize {
         }
     }
     let visual_w = (non_ascii as f32) * (font_px * 1.04) + (ascii as f32) * (font_px * 0.58);
-    let eff_w = (avail_w * 0.93).max(36.0);
+    let eff_w = (avail_w * 0.88).max(36.0);
     ((visual_w / eff_w).ceil() as usize).max(1)
 }
 

@@ -1653,7 +1653,7 @@ impl EditorView {
         if items.is_empty() {
             return (1, 0.0, false);
         }
-        let eff_w = (avail_w * 0.92).max(36.0);
+        let eff_w = (avail_w * 0.88).max(36.0);
         let mut cur_w = 0.0f32;
         let mut lines = 1usize;
         let mut extra_h = 0.0f32;
