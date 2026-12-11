@@ -252,10 +252,11 @@ pub fn normalize_tencent_bucket_region(raw_bucket: &str, raw_region: &str) -> (S
         .to_owned();
 
     if let Some((b_part, rest)) = bucket.split_once(".cos.") {
-        bucket = b_part.to_owned();
+        let new_bucket = b_part.to_owned();
         if region.is_empty() {
             region = rest.to_owned();
         }
+        bucket = new_bucket;
     }
     if let Some(stripped) = region.strip_prefix("cos.") {
         region = stripped.to_owned();

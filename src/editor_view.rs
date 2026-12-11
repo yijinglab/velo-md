@@ -10777,14 +10777,14 @@ impl EditorView {
                             .w_full()
                             .p(px(9.0))
                             .rounded(px(6.0))
-                            .bg(rgb(if *is_err {
+                            .bg(rgb(if is_err {
                                 t.danger_bg
                             } else {
                                 t.emerald_soft_bg
                             }))
                             .text_size(px(11.0))
                             .line_height(px(16.5))
-                            .text_color(rgb(if *is_err { t.danger } else { t.emerald }))
+                            .text_color(rgb(if is_err { t.danger } else { t.emerald }))
                             .child(StyledText::new(msg.clone())),
                     );
                 }
