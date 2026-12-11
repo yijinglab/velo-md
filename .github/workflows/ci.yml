@@ -26,7 +26,7 @@ jobs:
           - os: windows-latest
             label: windows-x86_64
           - os: macos-latest
-            label: macos-universal-12.3
+            label: macos-12.3
           - os: ubuntu-22.04
             label: linux-x86_64
             linux_arch: x86_64
@@ -72,7 +72,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          else
+            rustup target add aarch64-apple-darwin
+          fi
 
       - name: Cache Cargo Registry & Build Artifacts
         uses: Swatinem/rust-cache@v2
@@ -86,10 +90,14 @@ jobs:
           set -o pipefail
           if [ "${{ runner.os }}" = "macOS" ]; then
             export MACOSX_DEPLOYMENT_TARGET=12.3
-            (
-              cargo check --release --target aarch64-apple-darwin &&
-              cargo check --release --target x86_64-apple-darwin
-            ) 2>&1 | tee step1.log
+            if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+              (
+                cargo check --release --target aarch64-apple-darwin &&
+                cargo check --release --target x86_64-apple-darwin
+              ) 2>&1 | tee step1.log
+            else
+              cargo check --release --target aarch64-apple-darwin 2>&1 | tee step1.log
+            fi
           else
             cargo check --release 2>&1 | tee step1.log
           fi
@@ -127,16 +135,25 @@ jobs:
           set -o pipefail
           if [ "${{ runner.os }}" = "macOS" ]; then
             export MACOSX_DEPLOYMENT_TARGET=12.3
-            (
-              cargo build --release --target aarch64-apple-darwin &&
-              cargo build --release --target x86_64-apple-darwin &&
-              mkdir -p target/release &&
-              lipo -create \
-                -output target/release/velo-md \
-                target/aarch64-apple-darwin/release/velo-md \
-                target/x86_64-apple-darwin/release/velo-md &&
-              chmod +x target/release/velo-md
-            ) 2>&1 | tee step3.log
+            if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+              (
+                cargo build --release --target aarch64-apple-darwin &&
+                cargo build --release --target x86_64-apple-darwin &&
+                mkdir -p target/release &&
+                lipo -create \
+                  -output target/release/velo-md \
+                  target/aarch64-apple-darwin/release/velo-md \
+                  target/x86_64-apple-darwin/release/velo-md &&
+                chmod +x target/release/velo-md
+              ) 2>&1 | tee step3.log
+            else
+              (
+                cargo build --release --target aarch64-apple-darwin &&
+                mkdir -p target/release &&
+                cp target/aarch64-apple-darwin/release/velo-md target/release/velo-md &&
+                chmod +x target/release/velo-md
+              ) 2>&1 | tee step3.log
+            fi
           else
             cargo build --release 2>&1 | tee step3.log
           fi
@@ -182,21 +199,28 @@ jobs:
           if [ "$gen_rc" -ne 0 ]; then exit "$gen_rc"; fi
           exit "$bench_rc"
 
-      - name: Step 5 - Verify macOS 12.3+ Universal2 Binary & Package .app Bundles
+      - name: Step 5 - Verify macOS 12.3+ Binary & Package .app Bundles
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          IS_RELEASE_TAG="${{ startsWith(github.ref, 'refs/tags/v') }}"
 
-          echo "=== Verifying Universal2 architectures ==="
+          echo "=== Verifying macOS architectures (release_tag=${IS_RELEASE_TAG}) ==="
           ARCHS=$(lipo -archs target/release/velo-md)
           echo "lipo -archs: ${ARCHS}"
-          echo "${ARCHS}" | grep -qw x86_64
           echo "${ARCHS}" | grep -qw arm64
+          if [ "${IS_RELEASE_TAG}" = "true" ]; then
+            echo "${ARCHS}" | grep -qw x86_64
+          fi
 
           echo "=== Verifying macOS 12.3 deployment target (LC_BUILD_VERSION) ==="
-          for slice in target/aarch64-apple-darwin/release/velo-md target/x86_64-apple-darwin/release/velo-md; do
+          SLICES=(target/aarch64-apple-darwin/release/velo-md)
+          if [ "${IS_RELEASE_TAG}" = "true" ]; then
+            SLICES+=(target/x86_64-apple-darwin/release/velo-md)
+          fi
+          for slice in "${SLICES[@]}"; do
             echo "--- ${slice} ---"
             vtool -show-build "${slice}" | tee /tmp/vtool.out
             grep -qE 'minos[[:space:]]+12\.3' /tmp/vtool.out
@@ -284,9 +308,11 @@ jobs:
             ditto -c -k --sequesterRsrc --keepParent Velo-MD.app "${out_zip}"
           }
 
-          build_macos_bundle target/release/velo-md Velo-MD-macOS-universal.zip
           build_macos_bundle target/aarch64-apple-darwin/release/velo-md Velo-MD-macOS-arm64.zip
-          build_macos_bundle target/x86_64-apple-darwin/release/velo-md Velo-MD-macOS-x86_64.zip
+          if [ "${IS_RELEASE_TAG}" = "true" ]; then
+            build_macos_bundle target/release/velo-md Velo-MD-macOS-universal.zip
+            build_macos_bundle target/x86_64-apple-darwin/release/velo-md Velo-MD-macOS-x86_64.zip
+          fi
 
           ls -lh AppIcon.icns Velo-MD-macOS-*.zip
 
