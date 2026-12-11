@@ -196,12 +196,25 @@ pub struct HeadingEntry {
 }
 
 impl Document {
-    /// 扫描 `#`~`######` 标题块，生成大纲。
+    /// 扫描全文档标题（支持 ATX `#`~`######` 与 Setext `===`/`---`），生成大纲。
     ///
-    /// 用 `rope.byte()` 做首字节预筛，只有候选块才真正取文本，
-    /// 避免为 50 万块各分配一个 String。
+    /// 性能优化与可靠性修复：
+    /// 1. 跳过围栏代码块续块（`code_chunks`），绝不把代码注释 `# comment` 误判为标题；
+    /// 2. 跳过文档顶部 YAML Frontmatter（`---\nkey: val\n---`），绝不把 Frontmatter 误判为 Setext H2；
+    /// 3. 兼容 UTF-8 BOM（`\u{FEFF}`）、前导空行/空白、单块内多行标题与行内格式剥离（`**`/`\``/`[text](url)`）；
+    /// 4. 用 `RopeSlice::chunks()` + `memchr3` 做零分配预筛，50MB 文档仅对候选块分配字符串。
     pub fn headings(&self, limit: usize) -> Vec<HeadingEntry> {
         let mut out = Vec::new();
+        if limit == 0 || self.blocks.is_empty() {
+            return out;
+        }
+
+        let block0_is_yaml_open = self.blocks.first().is_some_and(|b0| {
+            let s0 = self.rope.byte_slice(b0.start..b0.end).to_string();
+            let trimmed = s0.strip_prefix('\u{FEFF}').unwrap_or(&s0).trim();
+            trimmed == "---"
+        });
+
         for (ix, b) in self.blocks.iter().enumerate() {
             if out.len() >= limit {
                 break;
@@ -209,36 +222,274 @@ impl Document {
             if b.start >= b.end {
                 continue;
             }
-            let first_byte = self.rope.byte(b.start);
-            if first_byte != b'#' && first_byte != b' ' {
+            if self.code_chunks.get(ix).copied().unwrap_or(false) {
                 continue;
             }
-            let text = self.rope.byte_slice(b.start..b.end).to_string();
-            let first_line = text.lines().next().unwrap_or("");
-            let trimmed_lead = first_line.trim_start_matches(' ');
-            if first_line.len() - trimmed_lead.len() > 3 || !trimmed_lead.starts_with('#') {
+            let slice = self.rope.byte_slice(b.start..b.end);
+            let mut maybe_heading = false;
+            for chunk in slice.chunks() {
+                if memchr::memchr3(b'#', b'=', b'-', chunk.as_bytes()).is_some() {
+                    maybe_heading = true;
+                    break;
+                }
+            }
+            if !maybe_heading {
                 continue;
             }
-            let level = trimmed_lead.bytes().take_while(|c| *c == b'#').count();
-            if level == 0 || level > 6 {
+
+            let text = slice.to_string();
+            if ix == 1 && block0_is_yaml_open && is_yaml_frontmatter_block(&text) {
                 continue;
             }
-            let after = &trimmed_lead[level..];
-            if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
-                continue;
-            }
-            let title: String = after.trim().chars().take(40).collect();
-            if title.is_empty() {
-                continue;
-            }
-            out.push(HeadingEntry {
-                block: ix,
-                level: level as u8,
-                title,
-            });
+            Self::extract_headings_from_str(&text, ix, ix == 0, &mut out, limit);
         }
         out
     }
+
+    /// 从单块（或编辑态实时草稿）提取所有标题条目，供全量扫描与侧栏实时大纲复用。
+    pub fn extract_headings_from_str(
+        text: &str,
+        block_ix: usize,
+        allow_frontmatter_strip: bool,
+        out: &mut Vec<HeadingEntry>,
+        limit: usize,
+    ) {
+        if out.len() >= limit {
+            return;
+        }
+        let mut src = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        if allow_frontmatter_strip {
+            src = strip_leading_yaml_frontmatter(src);
+        }
+
+        let mut in_fence: Option<(u8, usize)> = None;
+        let mut prev_text_line: Option<&str> = None;
+
+        for raw_line in src.lines() {
+            if out.len() >= limit {
+                break;
+            }
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed_spaces = line.trim_start_matches(' ');
+            let lead_spaces = line.len() - trimmed_spaces.len();
+
+            if let Some((marker, min_len)) = in_fence {
+                if lead_spaces <= 3 {
+                    let run = trimmed_spaces
+                        .bytes()
+                        .take_while(|&b| b == marker)
+                        .count();
+                    if run >= min_len
+                        && trimmed_spaces[run..]
+                            .bytes()
+                            .all(|b| b == b' ' || b == b'\t')
+                    {
+                        in_fence = None;
+                    }
+                }
+                prev_text_line = None;
+                continue;
+            } else if lead_spaces <= 3 {
+                if let Some(&first) = trimmed_spaces.as_bytes().first() {
+                    if first == b'`' || first == b'~' {
+                        let run = trimmed_spaces
+                            .bytes()
+                            .take_while(|&b| b == first)
+                            .count();
+                        if run >= 3
+                            && !(first == b'`'
+                                && trimmed_spaces[run..].as_bytes().contains(&b'`'))
+                        {
+                            in_fence = Some((first, run));
+                            prev_text_line = None;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                prev_text_line = None;
+                continue;
+            }
+
+            // 1) ATX 标题：`#`..`######`（允许 0..=3 前导空格及常见空白/全角空格）
+            if lead_spaces <= 3 && trimmed_spaces.starts_with('#') {
+                let level = trimmed_spaces.bytes().take_while(|&c| c == b'#').count();
+                if (1..=6).contains(&level) {
+                    let after = &trimmed_spaces[level..];
+                    if after.is_empty()
+                        || after.starts_with(' ')
+                        || after.starts_with('\t')
+                        || after.starts_with('\u{3000}')
+                    {
+                        let title = clean_heading_title(after);
+                        if !title.is_empty() {
+                            out.push(HeadingEntry {
+                                block: block_ix,
+                                level: level as u8,
+                                title,
+                            });
+                        }
+                        prev_text_line = None;
+                        continue;
+                    }
+                }
+            }
+
+            // 2) Setext 标题：`Title\n===` (H1) 或 `Title\n---` (H2)
+            if let Some(prev) = prev_text_line {
+                if let Some(level) = detect_setext_underline(trimmed) {
+                    if is_valid_setext_title_line(prev) {
+                        let title = clean_heading_title(prev);
+                        if !title.is_empty() {
+                            out.push(HeadingEntry {
+                                block: block_ix,
+                                level,
+                                title,
+                            });
+                        }
+                    }
+                    prev_text_line = None;
+                    continue;
+                }
+            }
+
+            prev_text_line = Some(trimmed);
+        }
+    }
+}
+
+fn is_yaml_frontmatter_block(text: &str) -> bool {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let last = *lines.last().unwrap_or(&"");
+    if last != "---" && last != "..." {
+        return false;
+    }
+    lines[..lines.len() - 1]
+        .iter()
+        .any(|l| l.contains(':') && !l.starts_with('#'))
+}
+
+fn strip_leading_yaml_frontmatter(src: &str) -> &str {
+    let first_nl = match src.find('\n') {
+        Some(pos) => pos,
+        None => return src,
+    };
+    let first_line = src[..first_nl].trim();
+    if first_line != "---" {
+        return src;
+    }
+    let rest = &src[first_nl + 1..];
+    let mut offset = 0usize;
+    for seg in rest.split_inclusive('\n') {
+        let trimmed = seg.trim();
+        offset += seg.len();
+        if trimmed == "---" || trimmed == "..." {
+            return &rest[offset..];
+        }
+    }
+    src
+}
+
+fn detect_setext_underline(trimmed: &str) -> Option<u8> {
+    if trimmed.len() < 3 {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if trimmed.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn is_valid_setext_title_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed.as_bytes()[0];
+    if matches!(first, b'#' | b'>' | b'|' | b'`' | b'~') {
+        return false;
+    }
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with("<!--")
+        || trimmed == "---"
+        || trimmed == "***"
+        || trimmed == "___"
+    {
+        return false;
+    }
+    true
+}
+
+/// 清理大纲标题中的可选 ATX 尾部 `#` 与常见行内 Markdown 标记（粗体、斜体、删除线、行内代码、链接），
+/// 最多保留 160 个字符，供左侧大纲多行自动换行完整展示。
+fn clean_heading_title(raw: &str) -> String {
+    // 1) 剥离 CommonMark 可选尾部闭合 `#`（如 `## 标题 ##` -> `标题`）
+    let mut s = raw.trim();
+    let without_hashes = s.trim_end_matches('#');
+    if without_hashes.len() < s.len()
+        && (without_hashes.is_empty()
+            || without_hashes.ends_with(' ')
+            || without_hashes.ends_with('\t'))
+    {
+        s = without_hashes.trim_end();
+    }
+
+    // 2) 剥离 Markdown 链接 `[text](url)` / 图片 `![alt](url)` 与行内格式标记
+    let mut cleaned = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '\\' && i + 1 < n {
+            cleaned.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (chars[i] == '!' && i + 1 < n && chars[i + 1] == '[') || chars[i] == '[' {
+            let start_bracket = if chars[i] == '!' { i + 1 } else { i };
+            if let Some(close_bracket) = ((start_bracket + 1)..n).find(|&k| chars[k] == ']') {
+                if close_bracket + 1 < n && chars[close_bracket + 1] == '(' {
+                    if let Some(close_paren) = ((close_bracket + 2)..n).find(|&k| chars[k] == ')') {
+                        for &c in &chars[start_bracket + 1..close_bracket] {
+                            cleaned.push(c);
+                        }
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        if i + 1 < n
+            && ((chars[i] == '*' && chars[i + 1] == '*')
+                || (chars[i] == '_' && chars[i + 1] == '_')
+                || (chars[i] == '~' && chars[i + 1] == '~'))
+        {
+            i += 2;
+            continue;
+        }
+        cleaned.push(chars[i]);
+        i += 1;
+    }
+
+    cleaned.trim().chars().take(160).collect()
 }
 
 impl Document {
@@ -573,6 +824,14 @@ impl Document {
     ///
     /// 无换行超长硬切块（如 Base64）返回固定摘要高度；超长多行表格/列表与围栏代码块按实际内容估算。
     pub fn estimate_all_heights(&self) -> Vec<f32> {
+        self.estimate_all_heights_with_metrics(crate::settings::TypographyMetrics::default())
+    }
+
+    /// 按自定义排版设置单趟估算全文预览行高。
+    pub fn estimate_all_heights_with_metrics(
+        &self,
+        metrics: crate::settings::TypographyMetrics,
+    ) -> Vec<f32> {
         let mut heights = Vec::with_capacity(self.blocks.len());
         for (ix, block) in self.blocks.iter().enumerate() {
             let is_code = self.code_chunks.get(ix).copied().unwrap_or(false);
@@ -583,7 +842,11 @@ impl Document {
                     if is_code {
                         crate::markdown::estimate_code_chunk_height(text.as_bytes())
                     } else {
-                        crate::markdown::estimate_block_height_with_flag(text.as_bytes(), is_hard)
+                        crate::markdown::estimate_block_height_with_metrics(
+                            text.as_bytes(),
+                            is_hard,
+                            metrics,
+                        )
                     }
                 }
                 None => {
@@ -591,7 +854,11 @@ impl Document {
                     if is_code {
                         crate::markdown::estimate_code_chunk_height(owned.as_bytes())
                     } else {
-                        crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), is_hard)
+                        crate::markdown::estimate_block_height_with_metrics(
+                            owned.as_bytes(),
+                            is_hard,
+                            metrics,
+                        )
                     }
                 }
             };
@@ -602,6 +869,15 @@ impl Document {
 
     /// 估算单块预览行高，用于编辑提交、插块与任务切换后的 O(1) 增量行高刷新。
     pub fn estimate_single_height(&self, ix: usize) -> f32 {
+        self.estimate_single_height_with_metrics(ix, crate::settings::TypographyMetrics::default())
+    }
+
+    /// 按自定义排版设置估算单块预览行高。
+    pub fn estimate_single_height_with_metrics(
+        &self,
+        ix: usize,
+        metrics: crate::settings::TypographyMetrics,
+    ) -> f32 {
         let Some(block) = self.blocks.get(ix) else {
             return 38.0;
         };
@@ -613,7 +889,11 @@ impl Document {
                 if is_code {
                     crate::markdown::estimate_code_chunk_height(text.as_bytes())
                 } else {
-                    crate::markdown::estimate_block_height_with_flag(text.as_bytes(), is_hard)
+                    crate::markdown::estimate_block_height_with_metrics(
+                        text.as_bytes(),
+                        is_hard,
+                        metrics,
+                    )
                 }
             }
             None => {
@@ -621,7 +901,11 @@ impl Document {
                 if is_code {
                     crate::markdown::estimate_code_chunk_height(owned.as_bytes())
                 } else {
-                    crate::markdown::estimate_block_height_with_flag(owned.as_bytes(), is_hard)
+                    crate::markdown::estimate_block_height_with_metrics(
+                        owned.as_bytes(),
+                        is_hard,
+                        metrics,
+                    )
                 }
             }
         }
@@ -1270,7 +1554,12 @@ pub fn index_blocks(bytes: &[u8]) -> Vec<BlockInfo> {
         if line_end > line_start && bytes[line_end - 1] == b'\r' {
             line_end -= 1;
         }
-        let line = &bytes[line_start..line_end];
+        let raw_line = &bytes[line_start..line_end];
+        let line = if line_start == 0 {
+            raw_line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
 
         let mut just_closed_fence = false;
         let mut just_closed_code = false;
@@ -2114,6 +2403,62 @@ msf5 >\n\
         assert_eq!(headings[0].title, "一、资讯核心整理");
         assert_eq!(headings[1].title, "1. 发布概况与漏洞分布");
         assert_eq!(headings[2].title, "2. 分镜表格");
+    }
+
+    #[test]
+    fn headings_handles_utf8_bom_leading_blanks_setext_fences_yaml_and_inline_markup() {
+        let bom_doc = Document::from_bytes(
+            "\u{FEFF}# **一、带 BOM 与 `CVE-2026` 的超长标题（含 [链接](https://example.com)）** ###\n\
+             正文内容\n\n\
+             \n## 二、前导空行后的二级标题\n\n\
+             ```python\n\
+             # 代码块内注释绝不能进入大纲\n\
+             def foo():\n\
+                 pass\n\
+             ```\n\n\
+             三、Setext 一级标题\n\
+             ==================\n\n\
+             四、Setext 二级标题\n\
+             ------------------\n\n"
+                .as_bytes(),
+        );
+        let h = bom_doc.headings(64);
+        let titles: Vec<(u8, &str)> = h.iter().map(|e| (e.level, e.title.as_str())).collect();
+        assert_eq!(
+            titles,
+            vec![
+                (1, "一、带 BOM 与 CVE-2026 的超长标题（含 链接）"),
+                (2, "二、前导空行后的二级标题"),
+                (1, "三、Setext 一级标题"),
+                (2, "四、Setext 二级标题"),
+            ]
+        );
+
+        let yaml_top = Document::from_bytes(
+            "---\n\
+             title: 文章元信息\n\
+             date: 2026-12-11\n\
+             ---\n\n\
+             # 真正的正文标题\n\n"
+                .as_bytes(),
+        );
+        let yh = yaml_top.headings(64);
+        assert_eq!(yh.len(), 1);
+        assert_eq!(yh[0].level, 1);
+        assert_eq!(yh[0].title, "真正的正文标题");
+
+        // 直接测试单块草稿解析（未按 Esc 提交前，左侧大纲实时解析激活块内容）
+        let mut live = Vec::new();
+        Document::extract_headings_from_str(
+            "\n  ### 实时草稿标题\n```bash\n# ignore me\n```\n",
+            0,
+            true,
+            &mut live,
+            16,
+        );
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].level, 3);
+        assert_eq!(live[0].title, "实时草稿标题");
     }
 }
 

@@ -1457,6 +1457,25 @@ pub fn estimate_block_height(raw: &[u8]) -> f32 {
     estimate_block_height_with_flag(raw, false)
 }
 
+/// 按自定义排版设置估算块高度：默认设置走零回归快路径，自定义字号/行距/段距时同比缩放。
+pub fn estimate_block_height_with_metrics(
+    raw: &[u8],
+    hard_split: bool,
+    metrics: crate::settings::TypographyMetrics,
+) -> f32 {
+    if metrics.is_default() {
+        return estimate_block_height_with_flag(raw, hard_split);
+    }
+    if hard_split && is_unbroken_hard_chunk(raw) {
+        return 118.0;
+    }
+    let base_h = estimate_block_height_with_flag(raw, hard_split);
+    let font_scale = metrics.scale().max(0.75);
+    let lh_scale = (metrics.line_height_scale / crate::settings::DEFAULT_LINE_HEIGHT_SCALE).max(0.75);
+    let gap_delta = metrics.paragraph_gap - crate::settings::DEFAULT_PARAGRAPH_GAP;
+    (base_h * font_scale * lh_scale + gap_delta).clamp(28.0, 4800.0)
+}
+
 /// 带硬切标记的行高估算。
 ///
 /// 返回逻辑像素高度（已含上下留白）：

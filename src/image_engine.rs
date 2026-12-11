@@ -9,13 +9,14 @@
 //! 4. **全路径兼容**：原生支持 Windows 绝对路径（含空格与中文，如
 //!    `F:\我的坚果云\Typora\MSF 3rd\1554871479817.png`）、相对路径、`file://`、`%20` 编码与 `data:image/...;base64,...`。
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Cursor, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
@@ -31,6 +32,8 @@ const IMAGE_CACHE_MAX_ENTRIES: usize = 256;
 const META_CACHE_CAP: usize = 2048;
 /// 第一阶段渐进式预览最大宽度（像素）。
 const PREVIEW_MAX_WIDTH: u32 = 128;
+/// 单张远程网络图片拉取体积硬上限（32 MiB），防止恶意超长流打爆内存。
+const MAX_REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 解析后的图片来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +165,14 @@ pub fn resolve_image_source(
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return ImageSource::RemoteUrl(trimmed.to_owned());
+    }
+    // 兼容网页/Markdown 中的协议相对外链（如 `//cdn.example.com/a.png`），自动补全 `https:`。
+    if trimmed.starts_with("//") && !trimmed.starts_with("///") {
+        if let Some(authority) = trimmed[2..].split('/').next() {
+            if authority.contains('.') && !authority.contains('\\') {
+                return ImageSource::RemoteUrl(format!("https:{trimmed}"));
+            }
+        }
     }
 
     // 剥离 `file:///` 或 `file://` URI 前缀（如 `file:///F:/%E6%88%91.../1.png`）。
@@ -316,6 +327,48 @@ pub fn invalidate_meta(mkey: u64) {
     let _ = meta_cache().lock().pop(&mkey);
 }
 
+/// 清除指定图片来源的元数据与远程磁盘缓存（供点击「重试」强制重新拉取网络图片）。
+pub fn invalidate_source_cache(source: &ImageSource) {
+    invalidate_meta(meta_key(source));
+    if let ImageSource::RemoteUrl(url) = source {
+        let (h1, _) = remote_url_hashes(url);
+        let _guard = remote_fetch_locks()[(h1 as usize) & 31].lock();
+        let path = remote_cache_file_path(url);
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 将刚上传至云端图床的原始图片字节直接预写入本地远程磁盘缓存，避免替换链接后二次下载闪烁。
+pub fn seed_remote_cache(url: &str, bytes: &[u8]) {
+    if url.trim().is_empty() || bytes.is_empty() {
+        return;
+    }
+    let (h1, _) = remote_url_hashes(url);
+    let _guard = remote_fetch_locks()[(h1 as usize) & 31].lock();
+    let path = remote_cache_file_path(url);
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_ok() {
+            let _ = write_file_atomic(&path, bytes);
+        }
+    }
+}
+
+/// 清空远程网络图片磁盘缓存目录并返回删除的文件数量（供「设置 -> 存储与临时目录」调用）。
+pub fn clear_remote_disk_cache() -> usize {
+    let dir = remote_cache_dir();
+    let mut removed = 0usize;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    meta_cache().lock().clear();
+    removed
+}
+
 /// 同步查询 128 MiB 全局 LRU 中的已解码 BGRA 位图（回滚视口时 0.001ms 零闪烁直出）。
 pub fn lookup_cached(key: u64) -> Option<Arc<DecodedImage>> {
     pixel_cache().lock().get(&key)
@@ -370,7 +423,9 @@ pub fn probe_metadata(source: &ImageSource) -> Result<ImageMeta, String> {
     }
 
     let result = match source {
-        ImageSource::RemoteUrl(url) => Err(format!("暂不支持直接拉取远程网络图片（离线模式）: {url}")),
+        ImageSource::RemoteUrl(url) => {
+            ensure_remote_cached_file(url).and_then(|path| probe_file_meta(&path))
+        }
         ImageSource::DataUri(bytes) => probe_bytes_meta(bytes),
         ImageSource::LocalFile(path) => probe_file_meta(path),
     };
@@ -404,7 +459,8 @@ pub fn decode_stage_first(
 
     let (rgba, format_label, file_bytes) = match source {
         ImageSource::RemoteUrl(url) => {
-            return Err(format!("离线模式不自动请求外链图片: {url}"));
+            let cached_path = ensure_remote_cached_file(url)?;
+            decode_file_to_rgba(&cached_path)?
         }
         ImageSource::DataUri(bytes) => decode_bytes_to_rgba(bytes)?,
         ImageSource::LocalFile(path) => decode_file_to_rgba(path)?,
@@ -539,6 +595,130 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+// ------------------------------------------------------------ 远程网络图片拉取与磁盘缓存
+
+fn remote_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(20))
+            .redirects(5)
+            .build()
+    })
+}
+
+fn remote_fetch_locks() -> &'static [Mutex<()>; 32] {
+    static LOCKS: OnceLock<[Mutex<()>; 32]> = OnceLock::new();
+    LOCKS.get_or_init(|| std::array::from_fn(|_| Mutex::new(())))
+}
+
+fn remote_cache_dir() -> PathBuf {
+    crate::settings::effective_temp_dir().join("velo-md-remote-images")
+}
+
+fn remote_url_hashes(url: &str) -> (u64, u64) {
+    static H2: OnceLock<ahash::RandomState> = OnceLock::new();
+    let h2_state = H2.get_or_init(|| {
+        ahash::RandomState::with_seeds(0xC2B2_AE35, 0x85EB_CA6B, 0x27D4_EB2F, 0x1656_67B1)
+    });
+    let mut a = hasher().build_hasher();
+    a.write(url.as_bytes());
+    let mut b = h2_state.build_hasher();
+    b.write(url.as_bytes());
+    (a.finish(), b.finish())
+}
+
+fn remote_cache_file_path(url: &str) -> PathBuf {
+    let (h1, h2) = remote_url_hashes(url);
+    remote_cache_dir().join(format!("img-{h1:016x}{h2:016x}.bin"))
+}
+
+/// 规范化远程图片 HTTP(S) URL：保留合法 ASCII URL 结构，仅对未编码空格与非 ASCII 字节做百分比编码，
+/// 避免含中文文件名或空格的 COS/OSS/GitHub 外链解析失败。
+pub fn normalize_http_url(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    for &b in trimmed.as_bytes() {
+        if b == b' ' {
+            out.push_str("%20");
+        } else if b >= 0x80 || b < 0x20 || b == b'"' || b == b'<' || b == b'>' {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("tmp-{seq}"));
+    fs::write(&tmp, bytes)?;
+    if fs::rename(&tmp, target).is_err() {
+        fs::write(target, bytes)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+/// 单飞并发去重拉取远程图片并落盘至 `<effective_temp_dir>/velo-md-remote-images/`：
+/// Stage 0 尺寸探测、Stage 1 渐进解码与 2400px 灯箱放大共享同一本地缓存文件，绝不重复下载。
+fn ensure_remote_cached_file(url: &str) -> Result<PathBuf, String> {
+    let (h1, _) = remote_url_hashes(url);
+    let _guard = remote_fetch_locks()[(h1 as usize) & 31].lock();
+
+    let cache_path = remote_cache_file_path(url);
+    if cache_path.is_file() {
+        if let Ok(meta) = fs::metadata(&cache_path) {
+            if meta.len() > 0 {
+                return Ok(cache_path);
+            }
+        }
+    }
+
+    let dir = remote_cache_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建网络图片缓存目录: {e}"))?;
+
+    let req_url = normalize_http_url(url);
+    let resp = remote_http_agent()
+        .get(&req_url)
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Velo-MD/0.1",
+        )
+        .set("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::Status(code, _) => format!("网络图片请求返回 HTTP {code}: {url}"),
+            ureq::Error::Transport(t) => format!("拉取网络图片失败: {t}"),
+        })?;
+
+    let content_type = resp.content_type().to_ascii_lowercase();
+    let mut buf = Vec::with_capacity(64 * 1024);
+    resp.into_reader()
+        .take(MAX_REMOTE_IMAGE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取网络图片数据流失败: {e}"))?;
+
+    if buf.is_empty() {
+        return Err("网络图片返回空内容（0 字节）".to_owned());
+    }
+    if buf.len() as u64 > MAX_REMOTE_IMAGE_BYTES {
+        return Err("网络图片超过 32 MiB 安全体积上限".to_owned());
+    }
+    if content_type.starts_with("text/html") && image::guess_format(&buf).is_err() {
+        return Err("远程链接返回了 HTML 页面而非图片（可能触发防盗链或需要权限）".to_owned());
+    }
+
+    write_file_atomic(&cache_path, &buf).map_err(|e| format!("写入网络图片缓存失败: {e}"))?;
+    Ok(cache_path)
 }
 
 // ------------------------------------------------------------ 内部解码与路径工具
@@ -884,5 +1064,51 @@ mod tests {
             ImageSource::DataUri(bytes) => assert_eq!(&bytes[..4], b"\x89PNG"),
             other => panic!("期望 DataUri，实际 {other:?}"),
         }
+
+        let proto_rel = resolve_image_source(
+            "//icfh-imgs-1313391192.cos.ap-nanjing.myqcloud.com/images/202402261709085.png",
+            None,
+            None,
+        );
+        assert_eq!(
+            proto_rel,
+            ImageSource::RemoteUrl(
+                "https://icfh-imgs-1313391192.cos.ap-nanjing.myqcloud.com/images/202402261709085.png"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn remote_url_normalization_and_seeded_disk_cache_pipeline() {
+        assert_eq!(
+            normalize_http_url("https://example.com/images/测试 1.png?q=80"),
+            "https://example.com/images/%E6%B5%8B%E8%AF%95%201.png?q=80"
+        );
+
+        let url = "https://icfh-imgs-1313391192.cos.ap-nanjing.myqcloud.com/images/202402261709085.png";
+        let mut rgba = RgbaImage::new(6, 4);
+        for px in rgba.pixels_mut() {
+            px.0 = [0x10, 0x80, 0xF0, 0xFF];
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode seeded remote png");
+
+        seed_remote_cache(url, &png_bytes);
+        let src = resolve_image_source(url, None, None);
+        let meta = probe_metadata(&src).expect("应从远程磁盘缓存零解码探测宽高");
+        assert_eq!(meta.orig_w, 6);
+        assert_eq!(meta.orig_h, 4);
+        assert_eq!(meta.format_label, "PNG");
+
+        let key = image_key(&src, 128);
+        let inter = decode_stage_first(key, &src, 128).expect("应从远程磁盘缓存完成 BGRA 解码");
+        assert_eq!(inter.image.width, 6);
+        assert_eq!(inter.image.height, 4);
+        assert_eq!(&inter.image.bgra[..4], &[0xF0, 0x80, 0x10, 0xFF]);
+
+        invalidate_source_cache(&src);
     }
 }

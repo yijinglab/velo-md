@@ -274,8 +274,14 @@ pub fn save_pasted_image(
         candidates.push((ws.join("assets"), Some("assets".to_owned())));
     }
 
+    if doc_path.is_none() && workspace_dir.is_none() {
+        if let Some(custom_temp) = crate::settings::custom_temp_dir_override() {
+            candidates.push((custom_temp.join("user-images"), None));
+        }
+    }
+
     let user_dir = default_pasted_images_dir();
-    let temp_dir = std::env::temp_dir().join("velo-md-images");
+    let temp_dir = crate::settings::effective_temp_dir().join("velo-md-images");
     candidates.push((user_dir.clone(), None));
     if temp_dir != user_dir {
         candidates.push((temp_dir, None));

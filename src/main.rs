@@ -15,9 +15,11 @@ mod file_io;
 mod formatting;
 mod image_engine;
 mod markdown;
+mod settings;
 mod stress_gen;
 mod theme;
 mod typst_engine;
+mod uploader;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

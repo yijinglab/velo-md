@@ -29,8 +29,10 @@ use crate::file_io::{self, FolderEntry};
 use crate::formatting::{self, BlockFormat, BlockOutcome, InlineFormat};
 use crate::image_engine::{self, DecodedImage, ImageMeta, ImageQuality, ImageSource};
 use crate::markdown::{self, InlineItem, ListMarker, RichBlock, RichNode, SpanStyle};
+use crate::settings::{self, AppSettings, ImageBedProvider};
 use crate::theme::Theme;
 use crate::typst_engine::{self, RenderedFormula};
+use crate::uploader;
 
 const MENUBAR_HEIGHT: f32 = 38.0;
 const TOOLBAR_HEIGHT: f32 = 36.0;
@@ -38,6 +40,7 @@ const STATUSBAR_HEIGHT: f32 = 27.0;
 const SIDEBAR_WIDTH: f32 = 256.0;
 const COLUMN_WIDTH: f32 = 780.0;
 const SOURCE_COLUMN_WIDTH: f32 = 820.0;
+const MAX_OUTLINE_HEADINGS: usize = 2048;
 const MAX_IN_FLIGHT_FORMULAS: usize = 8;
 const FORMULA_VIEW_CACHE_CAP: usize = 1024;
 /// 后台并发图片解码上限，避免大量图片同时解码抢占 120Hz UI 渲染线程。
@@ -116,6 +119,37 @@ struct FormulaModalState {
     error: Option<String>,
     compile_ms: Option<f64>,
     cache_hit: bool,
+}
+
+/// 待异步上传到云端图床的本地图片任务。
+#[derive(Debug, Clone)]
+struct PendingUploadItem {
+    local_markdown_url: String,
+    local_file_path: PathBuf,
+}
+
+/// 设置面板单行文本输入集合（仅在 `settings_open == true` 时同步，日常编辑零开销）。
+struct SettingsInputs {
+    font_family: Entity<TextareaState>,
+    temp_dir: Entity<TextareaState>,
+    gh_owner: Entity<TextareaState>,
+    gh_repo: Entity<TextareaState>,
+    gh_branch: Entity<TextareaState>,
+    gh_token: Entity<TextareaState>,
+    gh_prefix: Entity<TextareaState>,
+    gh_domain: Entity<TextareaState>,
+    cos_secret_id: Entity<TextareaState>,
+    cos_secret_key: Entity<TextareaState>,
+    cos_bucket: Entity<TextareaState>,
+    cos_region: Entity<TextareaState>,
+    cos_prefix: Entity<TextareaState>,
+    cos_domain: Entity<TextareaState>,
+    oss_ak_id: Entity<TextareaState>,
+    oss_ak_secret: Entity<TextareaState>,
+    oss_bucket: Entity<TextareaState>,
+    oss_endpoint: Entity<TextareaState>,
+    oss_prefix: Entity<TextareaState>,
+    oss_domain: Entity<TextareaState>,
 }
 
 /// 已封装给 GPUI 的文档图片纹理（含渐进式质量阶段与原始分辨率）。
@@ -269,12 +303,22 @@ pub struct EditorView {
     search_ms: f64,
     match_cursor: usize,
     last_query: String,
+    /// 全局持久化设置（字体/字号/字重/行间距/段间距、自定义临时目录、图床配置）。
+    settings: AppSettings,
+    settings_open: bool,
+    settings_tab: u8,
+    settings_bed_tab: u8,
+    settings_inputs: SettingsInputs,
+    settings_test_status: Option<(String, bool)>,
+    settings_test_url: Option<String>,
+    settings_testing_bed: bool,
 }
 
 impl EditorView {
     pub fn new(doc: Option<Document>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let welcome = doc.is_none();
         let doc = doc.unwrap_or_else(|| Document::from_bytes(b"\n\n"));
+        let app_settings = AppSettings::load();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("输入 Markdown 正文、代码块或 $LaTeX$ 公式（Esc 完成，Ctrl+Enter 新建下一段）")
@@ -285,6 +329,12 @@ impl EditorView {
         let replace_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("替换为…")
         });
+        let settings_inputs = build_settings_inputs(&app_settings, window, cx);
+        let initial_bed_tab = match app_settings.image_bed_provider {
+            ImageBedProvider::TencentCos => 1,
+            ImageBedProvider::AliyunOss => 2,
+            _ => 0,
+        };
         let focus_handle = cx.focus_handle();
         let ast_cap = NonZeroUsize::new(128).unwrap_or(NonZeroUsize::MIN);
         let img_cap = NonZeroUsize::new(IMAGE_VIEW_CACHE_CAP).unwrap_or(NonZeroUsize::MIN);
@@ -362,11 +412,51 @@ impl EditorView {
             search_ms: 0.0,
             match_cursor: 0,
             last_query: String::new(),
+            settings: app_settings,
+            settings_open: false,
+            settings_tab: 0,
+            settings_bed_tab: initial_bed_tab,
+            settings_inputs,
+            settings_test_status: None,
+            settings_test_url: None,
+            settings_testing_bed: false,
         };
-        view.headings = view.doc.headings(512);
+        view.refresh_headings();
         view.rebuild_all_heights();
         view.focus_handle.focus(window, cx);
         view
+    }
+
+    /// 刷新左侧大纲缓存。
+    fn refresh_headings(&mut self) {
+        self.headings = self.doc.headings(MAX_OUTLINE_HEADINGS);
+    }
+
+    /// 在块写回/插入/删除后更新大纲：常规文档（<= 1 万块）全量重扫以杜绝索引漂移；
+    /// 50MB 级超大文档在未涉及标题标记时走 O(H) 增量平移。
+    fn refresh_headings_after_edit(
+        &mut self,
+        ix: usize,
+        old_count: usize,
+        new_count: usize,
+        maybe_changed: bool,
+    ) {
+        if self.doc.block_count() <= 10_000 || maybe_changed {
+            self.refresh_headings();
+            return;
+        }
+        let delta = new_count as isize - old_count as isize;
+        if delta == 0 {
+            return;
+        }
+        if new_count == 0 && old_count > 0 {
+            self.headings.retain(|h| h.block < ix || h.block >= ix + old_count);
+        }
+        for h in &mut self.headings {
+            if h.block >= ix + old_count {
+                h.block = h.block.saturating_add_signed(delta);
+            }
+        }
     }
 
     // ------------------------------------------------------------ 状态反馈与遥测
@@ -728,7 +818,7 @@ impl EditorView {
         }
         self.commit_active_block(Some(window), cx);
         let title = self.export_stem();
-        let preview_path = std::env::temp_dir().join("velo-md-print-preview.html");
+        let preview_path = settings::effective_temp_dir().join("velo-md-print-preview.html");
         match file_io::export_html(&self.doc, &preview_path, &title, true) {
             Ok(()) => match file_io::launch_in_system_browser(&preview_path) {
                 Ok(()) => self.show_toast("✓ 已生成印刷级打印预览并调起系统打印（支持另存为 PDF）", false),
@@ -760,7 +850,11 @@ impl EditorView {
             self.doc.path(),
             self.workspace_folder.as_deref(),
         );
-        self.apply_inline_action(InlineFormat::Image { alt, url }, window, cx);
+        let uploads = vec![PendingUploadItem {
+            local_markdown_url: url.clone(),
+            local_file_path: img_path,
+        }];
+        self.insert_pasted_images(vec![(alt, url)], None, uploads, window, cx);
     }
 
     /// 从剪贴板项提取所有可粘贴的图片（优先级：位图数据 -> 复制的本地图片文件 -> Data URI -> 可选单行图片路径）。
@@ -768,10 +862,11 @@ impl EditorView {
         &self,
         item: &ClipboardItem,
         allow_plain_path: bool,
-    ) -> Result<(Vec<(String, String)>, Option<String>), String> {
+    ) -> Result<(Vec<(String, String)>, Option<String>, Vec<PendingUploadItem>), String> {
         let doc_path = self.doc.path();
         let ws_dir = self.workspace_folder.as_deref();
         let mut images: Vec<(String, String)> = Vec::new();
+        let mut uploads: Vec<PendingUploadItem> = Vec::new();
         let mut saved_dir_hint: Option<String> = None;
 
         // 1) 系统截图 / 浏览器「复制图像」写入的原始位图（ClipboardEntry::Image）
@@ -806,11 +901,15 @@ impl EditorView {
                         .and_then(|s| s.to_str())
                         .map(str::to_owned);
                 }
+                uploads.push(PendingUploadItem {
+                    local_markdown_url: saved.markdown_url.clone(),
+                    local_file_path: saved.saved_path,
+                });
                 images.push((saved.alt, saved.markdown_url));
             }
         }
         if !images.is_empty() {
-            return Ok((images, saved_dir_hint));
+            return Ok((images, saved_dir_hint, uploads));
         }
 
         // 2) 资源管理器 / Finder 复制的本地图片文件（ClipboardEntry::ExternalPaths）
@@ -818,15 +917,19 @@ impl EditorView {
             if let ClipboardEntry::ExternalPaths(ext_paths) = entry {
                 for path in ext_paths.paths() {
                     if path.is_file() && file_io::is_supported_image_file(path) {
-                        images.push(file_io::format_local_image_markdown_link(
-                            path, doc_path, ws_dir,
-                        ));
+                        let (alt, url) =
+                            file_io::format_local_image_markdown_link(path, doc_path, ws_dir);
+                        uploads.push(PendingUploadItem {
+                            local_markdown_url: url.clone(),
+                            local_file_path: path.clone(),
+                        });
+                        images.push((alt, url));
                     }
                 }
             }
         }
         if !images.is_empty() {
-            return Ok((images, None));
+            return Ok((images, None, uploads));
         }
 
         // 3) 内联 `data:image/...;base64,...` 文本直接落盘为本地图片文件，避免超长 Base64 污染正文
@@ -843,7 +946,11 @@ impl EditorView {
                     .and_then(|p| p.file_name())
                     .and_then(|s| s.to_str())
                     .map(str::to_owned);
-                return Ok((vec![(saved.alt, saved.markdown_url)], hint));
+                let upload = PendingUploadItem {
+                    local_markdown_url: saved.markdown_url.clone(),
+                    local_file_path: saved.saved_path,
+                };
+                return Ok((vec![(saved.alt, saved.markdown_url)], hint, vec![upload]));
             }
 
             // 4) 仅在预览态 / 显式粘贴图片时，识别剪贴板里的单行本地图片路径
@@ -864,25 +971,28 @@ impl EditorView {
                 };
                 if let Some(path) = resolved {
                     if file_io::is_supported_image_file(&path) {
-                        return Ok((
-                            vec![file_io::format_local_image_markdown_link(
-                                &path, doc_path, ws_dir,
-                            )],
-                            None,
-                        ));
+                        let (alt, url) =
+                            file_io::format_local_image_markdown_link(&path, doc_path, ws_dir);
+                        let upload = PendingUploadItem {
+                            local_markdown_url: url.clone(),
+                            local_file_path: path,
+                        };
+                        return Ok((vec![(alt, url)], None, vec![upload]));
                     }
                 }
             }
         }
 
-        Ok((Vec::new(), None))
+        Ok((Vec::new(), None, Vec::new()))
     }
 
-    /// 将一张或多张已准备好的 `(alt, markdown_url)` 图片插入当前文档并即时触发渲染。
+    /// 将一张或多张已准备好的 `(alt, markdown_url)` 图片插入当前文档并即时触发渲染；
+    /// 若已启用云端图床（GitHub / 腾讯云 COS / 阿里云 OSS），后台异步上传并在完成后无缝替换为云端链接。
     fn insert_pasted_images(
         &mut self,
         images: Vec<(String, String)>,
         saved_dir_hint: Option<String>,
+        uploads: Vec<PendingUploadItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -900,6 +1010,8 @@ impl EditorView {
             .map(|(alt, url)| format!("![{alt}]({url})"))
             .collect();
         let payload = snippets.join("\n\n");
+        let cloud_enabled =
+            self.settings.image_bed_provider != ImageBedProvider::Local && !uploads.is_empty();
 
         let toast_msg = if images.len() == 1 {
             if let Some(dir) = saved_dir_hint.as_deref() {
@@ -926,15 +1038,20 @@ impl EditorView {
             } else {
                 self.input
                     .update(cx, |state, cx| state.replace(payload, &mut *window, cx));
-                let next_val = self.input.read(cx).value().to_string();
-                let lines = next_val.lines().count().max(1);
-                let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
-                let active_h = ((lines as f32) * 21.0 + 96.0)
-                    .clamp(140.0, 620.0)
-                    .max(base_h.min(620.0));
-                self.set_item_height(ix, active_h);
-                let handle = self.input.read(cx).focus_handle(cx);
-                handle.focus(window, cx);
+                if cloud_enabled {
+                    // 已启用图床时先写回文档并渲染，确保后台上传完成后能精准回写替换云端 URL。
+                    self.commit_active_block(Some(window), cx);
+                } else {
+                    let next_val = self.input.read(cx).value().to_string();
+                    let lines = next_val.lines().count().max(1);
+                    let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
+                    let active_h = ((lines as f32) * 21.0 + 96.0)
+                        .clamp(140.0, 620.0)
+                        .max(base_h.min(620.0));
+                    self.set_item_height(ix, active_h);
+                    let handle = self.input.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                }
             }
         } else if self.doc.block_count() > 0 {
             let target = self
@@ -950,11 +1067,7 @@ impl EditorView {
                 let (new_ix, inserted) = self.doc.insert_blocks_after(Some(target), &payload);
                 self.splice_heights(new_ix, 0, inserted);
                 self.parsed_cache.clear();
-                for h in &mut self.headings {
-                    if h.block >= new_ix {
-                        h.block += inserted;
-                    }
-                }
+                self.refresh_headings_after_edit(new_ix, 0, inserted, false);
                 let last_ix = (new_ix + inserted.saturating_sub(1))
                     .min(self.doc.block_count().saturating_sub(1));
                 self.selected_block = Some(last_ix);
@@ -967,7 +1080,114 @@ impl EditorView {
             self.refresh_folder_tree(cx);
         }
         self.show_toast(toast_msg, false);
+        if cloud_enabled {
+            self.spawn_cloud_uploads(uploads, cx);
+        }
         cx.notify();
+    }
+
+    /// 后台异步上传图片到当前配置的图床；上传成功后预热本地远程缓存并无感替换文档链接，失败保留本地图片。
+    fn spawn_cloud_uploads(&mut self, items: Vec<PendingUploadItem>, cx: &mut Context<Self>) {
+        if items.is_empty() || self.settings.image_bed_provider == ImageBedProvider::Local {
+            return;
+        }
+        let settings_snap = self.settings.clone();
+        let provider_label = settings_snap.image_bed_provider.label();
+        self.show_toast(
+            format!("☁ 正在上传 {} 张图片至 {provider_label} …", items.len()),
+            false,
+        );
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let outcomes: Vec<(String, Result<String, String>)> = executor
+                .spawn(async move {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let ext = item
+                            .local_file_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("png")
+                            .to_owned();
+                        let res = std::fs::read(&item.local_file_path)
+                            .map_err(|e| format!("读取本地图片失败: {e}"))
+                            .and_then(|bytes| {
+                                let url =
+                                    uploader::upload_image_bytes(&settings_snap, &ext, &bytes)?;
+                                // 预写入远程图片磁盘缓存：替换链接后 0ms 直出、不重复下载！
+                                image_engine::seed_remote_cache(&url, &bytes);
+                                Ok(url)
+                            });
+                        out.push((item.local_markdown_url, res));
+                    }
+                    out
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                let mut ok_count = 0usize;
+                let mut last_url = String::new();
+                let mut first_err: Option<String> = None;
+
+                for (local_url, res) in outcomes {
+                    match res {
+                        Ok(remote_url) => {
+                            let needle = format!("]({local_url})");
+                            let repl = format!("]({remote_url})");
+                            let (hits, _, _) = this.doc.search_blocks(&needle, 256);
+                            for &b_ix in hits.iter().rev() {
+                                let raw = this.doc.block_text(b_ix);
+                                let updated = raw.replace(&needle, &repl);
+                                if updated != raw {
+                                    let _ = this.doc.replace_block(b_ix, &updated);
+                                }
+                            }
+                            ok_count += 1;
+                            last_url = remote_url;
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+
+                if ok_count > 0 {
+                    this.parsed_cache.clear();
+                    this.rebuild_all_heights();
+                }
+
+                if let Some(err) = first_err {
+                    if ok_count > 0 {
+                        this.show_toast(
+                            format!(
+                                "⚠ 已上传 {ok_count} 张至 {provider_label}，部分失败（已保留本地图）: {err}"
+                            ),
+                            true,
+                        );
+                    } else {
+                        this.show_toast(
+                            format!("⚠ {provider_label} 上传失败（已保留本地图片）: {err}"),
+                            true,
+                        );
+                    }
+                } else if ok_count == 1 {
+                    this.show_toast(
+                        format!("✓ 已上传至 {provider_label}：{}", truncate(&last_url, 64)),
+                        false,
+                    );
+                } else if ok_count > 1 {
+                    this.show_toast(
+                        format!("✓ 已成功上传 {ok_count} 张图片至 {provider_label}"),
+                        false,
+                    );
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 尝试在源码编辑卡片内拦截剪贴板粘贴（供 `Paste` action / `capture_key_down` / 冒泡兜底调用）：
@@ -989,9 +1209,9 @@ impl EditorView {
             return false;
         };
         match self.collect_pasted_images_from_item(&item, false) {
-            Ok((images, hint)) if !images.is_empty() => {
+            Ok((images, hint, uploads)) if !images.is_empty() => {
                 self.last_image_paste_at = Some(Instant::now());
-                self.insert_pasted_images(images, hint, window, cx);
+                self.insert_pasted_images(images, hint, uploads, window, cx);
                 return true;
             }
             Ok(_) => {}
@@ -1047,9 +1267,9 @@ impl EditorView {
             return;
         };
         match self.collect_pasted_images_from_item(&item, self.active_block.is_none()) {
-            Ok((images, hint)) if !images.is_empty() => {
+            Ok((images, hint, uploads)) if !images.is_empty() => {
                 self.last_image_paste_at = Some(Instant::now());
-                self.insert_pasted_images(images, hint, window, cx);
+                self.insert_pasted_images(images, hint, uploads, window, cx);
                 return;
             }
             Ok(_) => {}
@@ -1121,19 +1341,11 @@ impl EditorView {
             self.selected_block = Some(target);
             self.scroll_handle.scroll_to_item(target, scroll_strategy);
         } else {
-            let has_hash = normalized.contains('#');
+            let maybe_heading = text_may_contain_heading(&normalized);
             let (new_ix, inserted) = self.doc.insert_blocks_after(Some(target), &normalized);
             self.splice_heights(new_ix, 0, inserted);
             self.parsed_cache.clear();
-            if has_hash {
-                self.headings = self.doc.headings(512);
-            } else {
-                for h in &mut self.headings {
-                    if h.block >= new_ix {
-                        h.block += inserted;
-                    }
-                }
-            }
+            self.refresh_headings_after_edit(new_ix, 0, inserted, maybe_heading);
             let landed = if inserted > 1 {
                 new_ix
             } else {
@@ -1156,9 +1368,9 @@ impl EditorView {
             return;
         };
         match self.collect_pasted_images_from_item(&item, true) {
-            Ok((images, hint)) if !images.is_empty() => {
+            Ok((images, hint, uploads)) if !images.is_empty() => {
                 self.last_image_paste_at = Some(Instant::now());
-                self.insert_pasted_images(images, hint, window, cx);
+                self.insert_pasted_images(images, hint, uploads, window, cx);
             }
             Ok(_) => {
                 self.show_toast(
@@ -1188,15 +1400,19 @@ impl EditorView {
         let doc_path = self.doc.path();
         let ws_dir = self.workspace_folder.as_deref();
         let mut images = Vec::new();
+        let mut uploads = Vec::new();
         for p in all {
             if p.is_file() && file_io::is_supported_image_file(p) {
-                images.push(file_io::format_local_image_markdown_link(
-                    p, doc_path, ws_dir,
-                ));
+                let (alt, url) = file_io::format_local_image_markdown_link(p, doc_path, ws_dir);
+                uploads.push(PendingUploadItem {
+                    local_markdown_url: url.clone(),
+                    local_file_path: p.clone(),
+                });
+                images.push((alt, url));
             }
         }
         if !images.is_empty() {
-            self.insert_pasted_images(images, None, window, cx);
+            self.insert_pasted_images(images, None, uploads, window, cx);
             return;
         }
         let first = &all[0];
@@ -1234,7 +1450,7 @@ impl EditorView {
         self.last_query.clear();
         self.visible_window.0.store(0, Ordering::Relaxed);
         self.visible_window.1.store(40, Ordering::Relaxed);
-        self.headings = self.doc.headings(512);
+        self.refresh_headings();
         self.rebuild_all_heights();
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self.focus_handle.focus(window, cx);
@@ -1259,7 +1475,7 @@ impl EditorView {
 
     /// 生成并加载 50MB 压测文档（内置体验）。
     fn load_stress_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = std::env::temp_dir().join("velo-md-50mb-stress.md");
+        let path = settings::effective_temp_dir().join("velo-md-50mb-stress.md");
         if let Err(err) = crate::stress_gen::generate(&path) {
             self.show_toast(format!("生成 50MB 压测文档失败: {err}"), true);
             cx.notify();
@@ -1499,15 +1715,7 @@ impl EditorView {
         let new_ix = self.doc.insert_block_after(after, tpl);
         self.splice_heights(new_ix, 0, 1);
         self.parsed_cache.clear();
-        if tpl.contains('#') {
-            self.headings = self.doc.headings(512);
-        } else {
-            for h in &mut self.headings {
-                if h.block >= new_ix {
-                    h.block += 1;
-                }
-            }
-        }
+        self.refresh_headings_after_edit(new_ix, 0, 1, text_may_contain_heading(tpl));
         self.selected_block = Some(new_ix);
         self.scroll_handle
             .scroll_to_item(new_ix, ScrollStrategy::Center);
@@ -1531,21 +1739,12 @@ impl EditorView {
         } else {
             format!("{new_body}{separator}")
         };
-        let old_has_hash = raw.contains('#');
-        let new_has_hash = new_text.contains('#');
+        let maybe_heading =
+            text_may_contain_heading(&raw) || text_may_contain_heading(&new_text);
         if let Some(edit) = self.doc.replace_block(ix, &new_text) {
             self.splice_heights(ix, 1, edit.new_blocks);
             self.parsed_cache.clear();
-            if old_has_hash || new_has_hash {
-                self.headings = self.doc.headings(512);
-            } else if edit.new_blocks != 1 {
-                let delta = edit.new_blocks as isize - 1;
-                for h in &mut self.headings {
-                    if h.block > ix {
-                        h.block = h.block.saturating_add_signed(delta);
-                    }
-                }
-            }
+            self.refresh_headings_after_edit(ix, 1, edit.new_blocks, maybe_heading);
             cx.notify();
         }
     }
@@ -1569,7 +1768,8 @@ impl EditorView {
     }
 
     fn rebuild_all_heights(&mut self) {
-        self.base_heights = self.doc.estimate_all_heights();
+        let tm = self.settings.typography_metrics();
+        self.base_heights = self.doc.estimate_all_heights_with_metrics(tm);
         let active = self.active_block;
         let mut sizes = Vec::with_capacity(self.base_heights.len());
         for (i, &base_h) in self.base_heights.iter().enumerate() {
@@ -1736,25 +1936,26 @@ impl EditorView {
         (lines.max(1), extra_h, has_img)
     }
 
-    /// 按已解析的 `RichBlock` AST 与当前实际栏宽精确计算块渲染高度，彻底杜绝多行表格/列表/混合块裁切。
+    /// 按已解析的 `RichBlock` AST 与当前实际栏宽/排版设置精确计算块渲染高度，彻底杜绝多行表格/列表/混合块裁切。
     fn compute_rich_block_height(&self, block: &RichBlock, content_w: f32) -> (f32, bool) {
-        let mut total = 18.0f32;
+        let tm = self.settings.typography_metrics();
+        let pad_v = (tm.paragraph_gap * 0.5 + 3.0).clamp(2.0, 20.0);
+        let node_gap = tm.paragraph_gap.clamp(2.0, 32.0);
+        let mut total = pad_v * 2.0 + 6.0;
         let mut has_images = false;
         if block.nodes.len() > 1 {
-            total += (block.nodes.len() - 1) as f32 * 6.0;
+            total += (block.nodes.len() - 1) as f32 * node_gap;
         }
+        let body_sz = tm.body_size();
+        let body_lh = tm.body_line_h();
+        let (list_sz, list_lh) = tm.list_metrics();
+        let (quote_sz, quote_lh) = tm.quote_metrics();
+        let (tbl_sz, tbl_lh) = tm.table_metrics();
 
         for node in &block.nodes {
             match node {
                 RichNode::Heading { level, content } => {
-                    let (size, line_h) = match *level {
-                        1 => (23.0, 31.0),
-                        2 => (19.0, 26.0),
-                        3 => (16.5, 23.0),
-                        4 => (14.5, 21.0),
-                        5 => (13.5, 20.0),
-                        _ => (12.5, 19.0),
-                    };
+                    let (size, line_h) = tm.heading_metrics(*level);
                     let (lines, extra, img) =
                         self.measure_inline_metrics(content, content_w, size, true);
                     has_images |= img;
@@ -1763,9 +1964,9 @@ impl EditorView {
                 }
                 RichNode::Paragraph { content } => {
                     let (lines, extra, img) =
-                        self.measure_inline_metrics(content, content_w, 14.5, false);
+                        self.measure_inline_metrics(content, content_w, body_sz, false);
                     has_images |= img;
-                    total += lines as f32 * 22.5 + 2.0 + extra;
+                    total += lines as f32 * body_lh + 2.0 + extra;
                 }
                 RichNode::List { items } => {
                     let mut list_h = (items.len().saturating_sub(1) as f32) * 5.0;
@@ -1773,12 +1974,12 @@ impl EditorView {
                         let indent = f32::from(item.depth) * 18.0 + 28.0;
                         let item_w = (content_w - indent).max(64.0);
                         let (lines, extra, img) =
-                            self.measure_inline_metrics(&item.content, item_w, 14.0, false);
+                            self.measure_inline_metrics(&item.content, item_w, list_sz, false);
                         has_images |= img;
                         let text_h = if lines == 0 && img {
                             0.0
                         } else {
-                            (lines as f32 * 22.0).max(22.0)
+                            (lines as f32 * list_lh).max(list_lh)
                         };
                         list_h += text_h + extra;
                     }
@@ -1789,9 +1990,9 @@ impl EditorView {
                     let mut q_h = 16.0 + (lines.len().saturating_sub(1) as f32) * 4.0;
                     for line in lines {
                         let (l_count, extra, img) =
-                            self.measure_inline_metrics(line, quote_w, 13.5, false);
+                            self.measure_inline_metrics(line, quote_w, quote_sz, false);
                         has_images |= img;
-                        q_h += l_count as f32 * 21.5 + extra;
+                        q_h += l_count as f32 * quote_lh + extra;
                     }
                     total += q_h;
                 }
@@ -1803,23 +2004,24 @@ impl EditorView {
                     let cell_w = ((content_w - (col_count + 1) as f32) / col_count as f32 - 20.0)
                         .max(36.0);
                     let mut tbl_h = 6.0f32;
+                    let hdr_lh = (tbl_lh - 0.5).max(16.0);
                     if !headers.is_empty() {
-                        let mut row_h = 30.0f32;
+                        let mut row_h = (hdr_lh + 12.0).max(30.0);
                         for cell in headers {
                             let (l_count, extra, img) =
-                                self.measure_inline_metrics(cell, cell_w, 12.5, true);
+                                self.measure_inline_metrics(cell, cell_w, tbl_sz, true);
                             has_images |= img;
-                            row_h = row_h.max(l_count as f32 * 18.0 + 13.0 + extra);
+                            row_h = row_h.max(l_count as f32 * hdr_lh + 13.0 + extra);
                         }
                         tbl_h += row_h;
                     }
                     for (ri, row) in rows.iter().enumerate() {
-                        let mut row_h = 29.5f32;
+                        let mut row_h = (tbl_lh + 11.0).max(29.5);
                         for cell in row {
                             let (l_count, extra, img) =
-                                self.measure_inline_metrics(cell, cell_w, 12.5, false);
+                                self.measure_inline_metrics(cell, cell_w, tbl_sz, false);
                             has_images |= img;
-                            row_h = row_h.max(l_count as f32 * 18.5 + 12.0 + extra);
+                            row_h = row_h.max(l_count as f32 * tbl_lh + 12.0 + extra);
                         }
                         if !headers.is_empty() || ri > 0 {
                             tbl_h += 1.0;
@@ -1927,10 +2129,11 @@ impl EditorView {
 
     /// 局部更新被编辑/插入/删除区间的行高表，避免在 50 万块文档上全表重算。
     fn splice_heights(&mut self, ix: usize, old_count: usize, new_count: usize) {
+        let tm = self.settings.typography_metrics();
         let mut new_base = Vec::with_capacity(new_count);
         let mut new_sizes = Vec::with_capacity(new_count);
         for k in 0..new_count {
-            let h = self.doc.estimate_single_height(ix + k);
+            let h = self.doc.estimate_single_height_with_metrics(ix + k, tm);
             let disp = self.display_height_for(ix + k, h);
             new_base.push(h);
             new_sizes.push(Size::new(px(0.0), px(disp)));
@@ -2043,22 +2246,13 @@ impl EditorView {
             format!("{value}{separator}")
         };
 
-        let old_has_hash = raw.contains('#');
-        let new_has_hash = new_text.contains('#');
+        let maybe_heading =
+            text_may_contain_heading(&raw) || text_may_contain_heading(&new_text);
 
         if let Some(edit) = self.doc.replace_block(ix, &new_text) {
             self.splice_heights(ix, 1, edit.new_blocks);
             self.parsed_cache.clear();
-            if old_has_hash || new_has_hash {
-                self.headings = self.doc.headings(512);
-            } else if edit.new_blocks != 1 {
-                let delta = edit.new_blocks as isize - 1;
-                for h in &mut self.headings {
-                    if h.block > ix {
-                        h.block = h.block.saturating_add_signed(delta);
-                    }
-                }
-            }
+            self.refresh_headings_after_edit(ix, 1, edit.new_blocks, maybe_heading);
             // 若提交后的块包含公式，尝试同步测一次 LRU 命中耗时，实时反馈到顶栏 HUD。
             if let Some(latex) = first_latex_in_text(&new_text) {
                 let display = new_text.contains("$$");
@@ -2106,11 +2300,7 @@ impl EditorView {
         let new_ix = self.doc.insert_block_after(base_anchor, "");
         self.splice_heights(new_ix, 0, 1);
         self.parsed_cache.clear();
-        for h in &mut self.headings {
-            if h.block >= new_ix {
-                h.block += 1;
-            }
-        }
+        self.refresh_headings_after_edit(new_ix, 0, 1, false);
         self.scroll_handle
             .scroll_to_item(new_ix, ScrollStrategy::Center);
         self.activate_block(new_ix, window, cx);
@@ -2121,7 +2311,7 @@ impl EditorView {
         let Some(ix) = self.active_block.take() else {
             return;
         };
-        let had_hash = self.doc.block_text(ix).contains('#');
+        let maybe_heading = text_may_contain_heading(&self.doc.block_text(ix));
         let before_count = self.doc.block_count();
         if let Some(edit) = self.doc.delete_block(ix) {
             if before_count <= 1 {
@@ -2130,16 +2320,13 @@ impl EditorView {
                 self.splice_heights(ix, 1, edit.new_blocks);
             }
             self.parsed_cache.clear();
-            if had_hash {
-                self.headings = self.doc.headings(512);
-            } else if before_count > 1 {
-                self.headings.retain(|h| h.block != ix);
-                for h in &mut self.headings {
-                    if h.block > ix {
-                        h.block -= 1;
-                    }
-                }
-            }
+            let deleted_ix = if before_count <= 1 { 0 } else { ix };
+            self.refresh_headings_after_edit(
+                deleted_ix,
+                1,
+                edit.new_blocks,
+                maybe_heading || before_count <= 1,
+            );
             self.selected_block = Some(ix.min(self.doc.block_count().saturating_sub(1)));
             self.show_toast("已删除段落块（按 Ctrl/Cmd+Z 可撤销）", false);
         }
@@ -2151,7 +2338,9 @@ impl EditorView {
     fn toggle_task(&mut self, ix: usize, ordinal: usize, cx: &mut Context<Self>) {
         if self.doc.toggle_task_in_block(ix, ordinal) {
             self.parsed_cache.clear();
-            let h = self.doc.estimate_single_height(ix);
+            let h = self
+                .doc
+                .estimate_single_height_with_metrics(ix, self.settings.typography_metrics());
             if let Some(slot) = self.base_heights.get_mut(ix) {
                 *slot = h;
             }
@@ -2164,7 +2353,7 @@ impl EditorView {
     fn refresh_after_history(&mut self, cx: &mut Context<Self>) {
         self.active_block = None;
         self.parsed_cache.clear();
-        self.headings = self.doc.headings(512);
+        self.refresh_headings();
         self.rebuild_all_heights();
         cx.notify();
     }
@@ -2229,7 +2418,7 @@ impl EditorView {
         let target = self.matches[self.match_cursor.min(self.matches.len() - 1)];
         if self.doc.replace_first_in_block(target, &query, &replacement) {
             self.parsed_cache.clear();
-            self.headings = self.doc.headings(512);
+            self.refresh_headings();
             self.rebuild_all_heights();
             self.run_search(&query);
             self.show_toast("✓ 已替换当前命中项（Ctrl+Z 可撤销）", false);
@@ -2248,7 +2437,7 @@ impl EditorView {
         let replaced = self.doc.replace_all(&query, &replacement);
         if replaced > 0 {
             self.parsed_cache.clear();
-            self.headings = self.doc.headings(512);
+            self.refresh_headings();
             self.rebuild_all_heights();
             self.run_search(&query);
             self.show_toast(
@@ -2299,6 +2488,10 @@ impl EditorView {
                 self.image_modal = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
+                return;
+            }
+            if self.settings_open {
+                self.close_settings(window, cx);
                 return;
             }
             if self.help_open || self.about_open {
@@ -2396,6 +2589,7 @@ impl EditorView {
                 ("v", false) | ("v", true) if !m.alt => {
                     if !self.help_open
                         && !self.about_open
+                        && !self.settings_open
                         && self.formula_modal.is_none()
                         && self.image_modal.is_none()
                     {
@@ -2404,6 +2598,13 @@ impl EditorView {
                         } else {
                             self.paste_from_clipboard(window, cx);
                         }
+                    }
+                }
+                (",", false) => {
+                    if self.settings_open {
+                        self.close_settings(window, cx);
+                    } else {
+                        self.open_settings(window, cx);
                     }
                 }
                 ("b", false) => self.apply_inline_action(InlineFormat::Bold, window, cx),
@@ -3856,13 +4057,57 @@ impl EditorView {
                 });
         }
 
-        // 主题一键切换
+        // 设置与主题一键切换
         let theme_icon = if self.dark {
             IconName::Sun
         } else {
             IconName::Moon
         };
+        let settings_active = self.settings_open;
         bar.child(
+            div()
+                .id("hdr-settings")
+                .h(px(26.0))
+                .w(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(rgb(if settings_active {
+                    t.accent
+                } else {
+                    t.border_hairline
+                }))
+                .bg(rgb(if settings_active {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_elevated
+                }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.bg_hover)))
+                .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                    this.hovered_hint = if *hovered {
+                        Some("设置：字体排版 / 临时目录 / 图床 (Ctrl+,)")
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                }))
+                .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                    if this.settings_open {
+                        this.close_settings(window, cx);
+                    } else {
+                        this.open_settings(window, cx);
+                    }
+                }))
+                .child(icon_settings_sliders(if settings_active {
+                    t.accent_bar
+                } else {
+                    t.text_secondary
+                })),
+        )
+        .child(
             div()
                 .id("theme-toggle")
                 .h(px(26.0))
@@ -4192,6 +4437,17 @@ impl EditorView {
                     ))
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
+                        114,
+                        "设置（字体 / 临时目录 / 图床）...".to_owned(),
+                        "Ctrl+,",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.open_settings(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
                         112,
                         "关闭当前文稿".to_owned(),
                         "Ctrl+W",
@@ -4324,6 +4580,17 @@ impl EditorView {
                         no_doc,
                         t,
                         |this, _, window, cx| this.open_search(true, window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
+                    .child(self.menu_item_row(
+                        209,
+                        "首选项 / 设置...".to_owned(),
+                        "Ctrl+,",
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| this.open_settings(window, cx),
                         cx,
                     ));
             }
@@ -5490,9 +5757,14 @@ impl EditorView {
             }))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                if index == 1 {
+                    this.refresh_headings();
+                }
                 if this.sidebar_tab != index {
                     this.sidebar_tab = index;
                     this.sidebar_scroll.set_offset(Point::new(px(0.0), px(0.0)));
+                    cx.notify();
+                } else if index == 1 {
                     cx.notify();
                 }
             }))
@@ -5885,86 +6157,180 @@ impl EditorView {
                 }
             }
         } else if tab == 1 {
+            // 实时融合激活编辑块尚未提交的草稿标题，保证键入 `# 标题` 即刻显示在大纲中。
+            let display_headings: Vec<HeadingEntry> = if let Some(active_ix) = self.active_block {
+                let draft = self.input.read(cx).value().to_string();
+                let mut draft_heads = Vec::new();
+                Document::extract_headings_from_str(
+                    &draft,
+                    active_ix,
+                    active_ix == 0,
+                    &mut draft_heads,
+                    64,
+                );
+                let mut merged = Vec::with_capacity(self.headings.len() + draft_heads.len());
+                let mut inserted = false;
+                for h in &self.headings {
+                    if h.block == active_ix {
+                        if !inserted {
+                            merged.extend(draft_heads.iter().cloned());
+                            inserted = true;
+                        }
+                        continue;
+                    }
+                    if !inserted && h.block > active_ix {
+                        merged.extend(draft_heads.iter().cloned());
+                        inserted = true;
+                    }
+                    merged.push(h.clone());
+                }
+                if !inserted {
+                    merged.extend(draft_heads);
+                }
+                merged
+            } else {
+                self.headings.clone()
+            };
+
+            let focus_ix = self.active_block.or(self.selected_block);
+            let active_toc_n =
+                focus_ix.and_then(|fix| display_headings.iter().rposition(|h| h.block <= fix));
+
             list = list.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
                     .px(px(6.0))
-                    .py(px(3.0))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.text_muted))
-                    .child(format!("DOCUMENT OUTLINE ({})", self.headings.len())),
+                    .py(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_muted))
+                            .child(format!("DOCUMENT OUTLINE ({})", display_headings.len())),
+                    )
+                    .child(
+                        div()
+                            .id("outline-refresh-btn")
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(rgb(t.bg_elevated))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .text_size(px(9.5))
+                            .text_color(rgb(t.text_secondary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.refresh_headings();
+                                cx.notify();
+                            }))
+                            .child("刷新"),
+                    ),
             );
-            if self.headings.is_empty() {
+            if display_headings.is_empty() {
                 list = list.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .px(px(6.0))
+                        .px(px(8.0))
                         .py(px(10.0))
                         .rounded(px(6.0))
                         .bg(rgb(t.bg_canvas))
                         .text_size(px(11.0))
+                        .line_height(px(16.5))
                         .text_color(rgb(t.text_muted))
-                        .child("当前文档没有 # 标题，可在「指标」页签中按比例快速定位。"),
+                        .child("当前文档暂无 # 或 Setext 标题，可在「指标」页签中按比例快速定位。"),
                 );
-            }
-            for (n, heading) in self.headings.iter().enumerate().take(256) {
-                let indent = 6.0 + f32::from(heading.level.saturating_sub(1)) * 10.0;
-                let block = heading.block;
-                let title = truncate(&heading.title, 22);
-                let is_h1 = heading.level == 1;
-                let is_current = self.selected_block == Some(block);
-                list = list.child(
-                    div()
-                        .id(("toc", n))
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .h(px(25.0))
-                        .pl(px(indent))
-                        .pr(px(6.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(rgb(if is_current {
-                            t.accent_soft_bg
-                        } else {
-                            t.bg_sidebar
-                        }))
-                        .text_size(px(if is_h1 { 12.0 } else { 11.5 }))
-                        .font_weight(if is_h1 {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if is_current {
-                            t.accent_bar
-                        } else if is_h1 {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(t.bg_hover)))
-                        .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
-                            this.jump_to_block(block, ScrollStrategy::Top, window, cx);
-                        }))
-                        .child(div().flex_1().min_w_0().overflow_hidden().child(title))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(9.5))
-                                .text_color(rgb(t.text_muted))
-                                .child(format!("#{block}")),
-                        ),
-                );
+            } else {
+                let mut toc_col = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
+                for (n, heading) in display_headings.iter().enumerate().take(1024) {
+                    let indent = 6.0 + f32::from(heading.level.saturating_sub(1).min(4)) * 9.0;
+                    let block = heading.block;
+                    let title = truncate(&heading.title, 140);
+                    let is_h1 = heading.level == 1;
+                    let is_h2 = heading.level == 2;
+                    let is_current = active_toc_n == Some(n);
+                    let text_sz = if is_h1 {
+                        12.5
+                    } else if is_h2 {
+                        12.0
+                    } else {
+                        11.5
+                    };
+                    let text_lh = if is_h1 { 18.5 } else { 17.5 };
+                    let dot_color = if is_current {
+                        t.accent_bar
+                    } else if is_h1 {
+                        t.text_primary
+                    } else {
+                        t.border_subtle
+                    };
+
+                    toc_col = toc_col.child(
+                        div()
+                            .id(("toc", n))
+                            .w_full()
+                            .min_w_0()
+                            .py(px(5.5))
+                            .pl(px(indent))
+                            .pr(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(if is_current {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_sidebar
+                            }))
+                            .font_weight(if is_h1 || is_current {
+                                FontWeight::SEMIBOLD
+                            } else if is_h2 {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if is_current {
+                                t.accent_bar
+                            } else if is_h1 {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                                this.jump_to_block(block, ScrollStrategy::Top, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(if is_current { 3.0 } else { 4.0 }))
+                                    .h(px(if is_current { 12.0 } else { 4.0 }))
+                                    .mt(px(if is_current { 3.0 } else { 6.5 }))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(text_sz))
+                                    .line_height(px(text_lh))
+                                    .child(StyledText::new(title)),
+                            ),
+                    );
+                }
+                list = list.child(toc_col);
             }
         } else {
             let stats = self.doc.stats;
@@ -6798,6 +7164,8 @@ impl EditorView {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tm = self.settings.typography_metrics();
+        let node_gap = tm.paragraph_gap.clamp(2.0, 32.0);
         let block = markdown::parse_rich_block(draft);
         let mut container = div()
             .w_full()
@@ -6810,8 +7178,13 @@ impl EditorView {
             .bg(rgb(t.bg_elevated))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(node_gap))
             .overflow_hidden();
+        if !self.settings.font_family.trim().is_empty() {
+            container = container.font_family(SharedString::from(
+                self.settings.font_family.trim().to_owned(),
+            ));
+        }
 
         if block.nodes.is_empty() {
             return container
@@ -7082,15 +7455,18 @@ impl EditorView {
             t.bg_canvas
         };
 
+        let tm = self.settings.typography_metrics();
+        let pad_v = (tm.paragraph_gap * 0.5 + 3.0).clamp(2.0, 20.0);
+        let node_gap = tm.paragraph_gap.clamp(2.0, 32.0);
         let mut container = div()
             .id(("row", ix))
             .w_full()
             .h_full()
             .px(px(12.0))
-            .py(px(6.0))
+            .py(px(pad_v))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(node_gap))
             .overflow_hidden()
             .rounded(px(8.0))
             .border_1()
@@ -7101,6 +7477,11 @@ impl EditorView {
                 cx.stop_propagation();
                 this.activate_block(ix, window, cx);
             }));
+        if !self.settings.font_family.trim().is_empty() {
+            container = container.font_family(SharedString::from(
+                self.settings.font_family.trim().to_owned(),
+            ));
+        }
 
         // 4096B 硬截断分块专属防崩卡片（对齐 ui-reference.html）
         if is_hard_split {
@@ -7189,15 +7570,15 @@ impl EditorView {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tm = self.settings.typography_metrics();
+        let body_weight = gpui_font_weight(tm.font_weight);
         match node {
             RichNode::Heading { level, content } => {
-                let (size, line_h, color) = match *level {
-                    1 => (23.0, 31.0, t.text_primary),
-                    2 => (19.0, 26.0, t.text_primary),
-                    3 => (16.5, 23.0, t.text_primary),
-                    4 => (14.5, 21.0, t.text_primary),
-                    5 => (13.5, 20.0, t.text_secondary),
-                    _ => (12.5, 19.0, t.text_muted),
+                let (size, line_h) = tm.heading_metrics(*level);
+                let color = match *level {
+                    1..=4 => t.text_primary,
+                    5 => t.text_secondary,
+                    _ => t.text_muted,
                 };
                 let mut h = div()
                     .w_full()
@@ -7226,9 +7607,9 @@ impl EditorView {
                     ix,
                     node_idx,
                     content,
-                    14.5,
-                    22.5,
-                    FontWeight::NORMAL,
+                    tm.body_size(),
+                    tm.body_line_h(),
+                    body_weight,
                     t.text_primary,
                     scale_factor,
                     t,
@@ -7236,15 +7617,16 @@ impl EditorView {
                 )
                 .into_any_element(),
             RichNode::Quote { lines } => {
+                let (q_size, q_lh) = tm.quote_metrics();
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
                 for (li, line) in lines.iter().enumerate() {
                     body = body.child(self.render_inline_items(
                         ix,
                         (node_idx << 4) ^ li,
                         line,
-                        13.5,
-                        21.5,
-                        FontWeight::NORMAL,
+                        q_size,
+                        q_lh,
+                        body_weight,
                         t.text_secondary,
                         scale_factor,
                         t,
@@ -7270,6 +7652,7 @@ impl EditorView {
                     .into_any_element()
             }
             RichNode::List { items } => {
+                let (list_sz, list_lh) = tm.list_metrics();
                 let mut col = div().w_full().flex().flex_col().gap(px(5.0));
                 for (li, item) in items.iter().enumerate() {
                     let indent = f32::from(item.depth) * 18.0;
@@ -7277,14 +7660,14 @@ impl EditorView {
                         ListMarker::Bullet(depth) => div()
                             .w(px(16.0))
                             .pt(px(1.0))
-                            .text_size(px(13.0))
+                            .text_size(px((list_sz - 1.0).max(11.0)))
                             .text_color(rgb(t.accent_bar))
                             .child(if depth == 0 { "•" } else { "◦" })
                             .into_any_element(),
                         ListMarker::Ordered(n) => div()
                             .min_w(px(20.0))
                             .pt(px(1.0))
-                            .text_size(px(12.5))
+                            .text_size(px((list_sz - 1.5).max(11.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(t.text_muted))
                             .child(format!("{n}."))
@@ -7299,7 +7682,7 @@ impl EditorView {
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(4.0))
-                                .text_size(px(14.0))
+                                .text_size(px(list_sz))
                                 .text_color(rgb(if checked { t.emerald } else { t.text_muted }))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(t.bg_elevated)))
@@ -7320,9 +7703,9 @@ impl EditorView {
                         ix,
                         (node_idx << 6) ^ li,
                         &item.content,
-                        14.0,
-                        22.0,
-                        FontWeight::NORMAL,
+                        list_sz,
+                        list_lh,
+                        body_weight,
                         item_color,
                         scale_factor,
                         t,
@@ -7478,6 +7861,8 @@ impl EditorView {
                 cx,
             ),
             RichNode::Table { headers, rows } => {
+                let (tbl_sz, tbl_lh) = tm.table_metrics();
+                let hdr_lh = (tbl_lh - 0.5).max(16.0);
                 let col_count = headers
                     .len()
                     .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
@@ -7506,8 +7891,8 @@ impl EditorView {
                                 ix,
                                 (node_idx << 8) ^ ci,
                                 cell,
-                                12.5,
-                                18.0,
+                                tbl_sz,
+                                hdr_lh,
                                 FontWeight::SEMIBOLD,
                                 t.text_primary,
                                 scale_factor,
@@ -7548,9 +7933,9 @@ impl EditorView {
                                 ix,
                                 (node_idx << 8) ^ ((ri + 1) << 4) ^ ci,
                                 cell,
-                                12.5,
-                                18.5,
-                                FontWeight::NORMAL,
+                                tbl_sz,
+                                tbl_lh,
+                                body_weight,
                                 t.text_secondary,
                                 scale_factor,
                                 t,
@@ -7993,11 +8378,12 @@ impl EditorView {
                                             move |this, _ev: &ClickEvent, _window, cx| {
                                                 cx.stop_propagation();
                                                 let sf = this.last_scale_factor;
-                                                let (_, mk, k, _) =
+                                                let (src_obj, mk, k, _) =
                                                     this.resolve_image_keys(&retry_src, sf);
                                                 this.image_errors.remove(&k);
                                                 this.image_metas.remove(&mk);
-                                                image_engine::invalidate_meta(mk);
+                                                this.images.pop(&k);
+                                                image_engine::invalidate_source_cache(&src_obj);
                                                 this.ensure_image(ix, &retry_src, sf, false, cx);
                                                 cx.notify();
                                             },
@@ -8063,10 +8449,20 @@ impl EditorView {
             );
             (info, pill_badge("渐进解码中…", t.accent_bar, t.accent_soft_bg))
         } else {
-            (
-                "探测图片尺寸…".to_owned(),
-                pill_badge("LOADING", t.text_muted, t.bg_elevated),
-            )
+            let is_remote = raw_src.starts_with("http://")
+                || raw_src.starts_with("https://")
+                || raw_src.starts_with("//");
+            if is_remote {
+                (
+                    "拉取远程网络图片…".to_owned(),
+                    pill_badge("FETCHING", t.accent_bar, t.accent_soft_bg),
+                )
+            } else {
+                (
+                    "探测图片尺寸…".to_owned(),
+                    pill_badge("LOADING", t.text_muted, t.bg_elevated),
+                )
+            }
         };
 
         let stage_el: AnyElement = if let Some(e) = entry {
@@ -8129,6 +8525,14 @@ impl EditorView {
                 )
                 .into_any_element()
         } else {
+            let is_remote = raw_src.starts_with("http://")
+                || raw_src.starts_with("https://")
+                || raw_src.starts_with("//");
+            let wait_msg = if is_remote {
+                format!("正在拉取远程网络图片：{} …", display_name)
+            } else {
+                format!("正在零解码探测图片尺寸：{} …", display_name)
+            };
             div()
                 .w_full()
                 .h(px(180.0))
@@ -8141,7 +8545,7 @@ impl EditorView {
                 .justify_center()
                 .text_size(px(11.5))
                 .text_color(rgb(t.text_muted))
-                .child(format!("正在零解码探测图片尺寸：{} …", display_name))
+                .child(wait_msg)
                 .into_any_element()
         };
 
@@ -8930,6 +9334,1634 @@ impl EditorView {
             )
     }
 
+    // ---------------------------------------------------------------- 设置弹窗（排版 / 临时目录 / 图床）
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.help_open = false;
+        self.about_open = false;
+        self.formula_modal = None;
+        self.image_modal = None;
+        self.settings_open = true;
+        self.settings_test_status = None;
+        self.settings_test_url = None;
+        self.settings_bed_tab = match self.settings.image_bed_provider {
+            ImageBedProvider::TencentCos => 1,
+            ImageBedProvider::AliyunOss => 2,
+            _ => self.settings_bed_tab.min(2),
+        };
+        sync_inputs_from_settings(&self.settings_inputs, &self.settings, window, cx);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_settings_inputs_in_render(window, cx);
+        self.settings.sanitize();
+        let _ = self.settings.save();
+        self.settings_open = false;
+        self.rebuild_all_heights();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn save_settings_with_toast(&mut self, show_ok: bool, cx: &mut Context<Self>) {
+        self.settings.sanitize();
+        match self.settings.save() {
+            Ok(()) => {
+                if show_ok {
+                    self.show_toast("✓ 设置已保存并生效", false);
+                }
+            }
+            Err(err) => {
+                self.show_toast(format!("保存设置失败: {err}"), true);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_typography_change(&mut self, cx: &mut Context<Self>) {
+        self.settings.sanitize();
+        let _ = self.settings.save();
+        self.rebuild_all_heights();
+        cx.notify();
+    }
+
+    fn pick_custom_temp_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut dialog = rfd::FileDialog::new().set_title("选择自定义临时与缓存目录");
+        let current = settings::effective_temp_dir();
+        if current.is_dir() {
+            dialog = dialog.set_directory(current);
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        let path_str = dir.to_string_lossy().into_owned();
+        self.settings.custom_temp_dir = path_str.clone();
+        self.settings_inputs
+            .temp_dir
+            .update(cx, |s, cx| s.set_value(path_str, &mut *window, cx));
+        self.save_settings_with_toast(true, cx);
+    }
+
+    fn test_current_image_bed(&mut self, cx: &mut Context<Self>) {
+        if self.settings_testing_bed {
+            return;
+        }
+        let provider = match self.settings_bed_tab {
+            0 => ImageBedProvider::Github,
+            1 => ImageBedProvider::TencentCos,
+            _ => ImageBedProvider::AliyunOss,
+        };
+        let mut test_cfg = self.settings.clone();
+        test_cfg.sanitize();
+        test_cfg.image_bed_provider = provider;
+        let label = provider.label();
+
+        self.settings_testing_bed = true;
+        self.settings_test_url = None;
+        self.settings_test_status = Some((format!("⏳ 正在向 {label} 上传 1×1 测试图…"), false));
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = executor
+                .spawn(async move {
+                    let png = uploader::tiny_test_png_bytes();
+                    uploader::upload_image_bytes(&test_cfg, "png", &png)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.settings_testing_bed = false;
+                match res {
+                    Ok(url) => {
+                        this.settings_test_url = Some(url.clone());
+                        this.settings_test_status =
+                            Some((format!("✓ {label} 上传成功！返回链接：{url}"), false));
+                    }
+                    Err(err) => {
+                        this.settings_test_url = None;
+                        this.settings_test_status = Some((format!("✗ {err}"), true));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 仅在设置弹窗打开时同步单行文本输入内容至 `self.settings`，清洗回车换行。
+    fn sync_settings_inputs_in_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        if sync_single_line_input(
+            &self.settings_inputs.font_family,
+            &mut self.settings.font_family,
+            window,
+            cx,
+        ) {
+            self.rebuild_all_heights();
+        }
+        if sync_single_line_input(
+            &self.settings_inputs.temp_dir,
+            &mut self.settings.custom_temp_dir,
+            window,
+            cx,
+        ) {
+            settings::sync_runtime_temp_dir(&self.settings.custom_temp_dir);
+        }
+        sync_single_line_input(
+            &self.settings_inputs.gh_owner,
+            &mut self.settings.github.owner,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.gh_repo,
+            &mut self.settings.github.repo,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.gh_branch,
+            &mut self.settings.github.branch,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.gh_token,
+            &mut self.settings.github.token,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.gh_prefix,
+            &mut self.settings.github.path_prefix,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.gh_domain,
+            &mut self.settings.github.custom_domain,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.cos_secret_id,
+            &mut self.settings.tencent_cos.secret_id,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.cos_secret_key,
+            &mut self.settings.tencent_cos.secret_key,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.cos_bucket,
+            &mut self.settings.tencent_cos.bucket,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.cos_region,
+            &mut self.settings.tencent_cos.region,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.cos_prefix,
+            &mut self.settings.tencent_cos.path_prefix,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.cos_domain,
+            &mut self.settings.tencent_cos.custom_domain,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_ak_id,
+            &mut self.settings.aliyun_oss.access_key_id,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_ak_secret,
+            &mut self.settings.aliyun_oss.access_key_secret,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_bucket,
+            &mut self.settings.aliyun_oss.bucket,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_endpoint,
+            &mut self.settings.aliyun_oss.endpoint,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_prefix,
+            &mut self.settings.aliyun_oss.path_prefix,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_domain,
+            &mut self.settings.aliyun_oss.custom_domain,
+            window,
+            cx,
+        );
+    }
+
+    fn settings_tab_pill(
+        &self,
+        tab_id: u8,
+        label: &'static str,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.settings_tab == tab_id;
+        div()
+            .id(("settings-tab", tab_id as usize))
+            .px(px(12.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(rgb(if active {
+                t.accent_soft_bg
+            } else {
+                t.bg_canvas
+            }))
+            .border_1()
+            .border_color(rgb(if active {
+                t.accent
+            } else {
+                t.border_hairline
+            }))
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(rgb(if active {
+                t.accent_bar
+            } else {
+                t.text_secondary
+            }))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.bg_hover)))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.settings_tab = tab_id;
+                cx.notify();
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn settings_labeled_input(
+        &self,
+        label: &'static str,
+        hint: &'static str,
+        entity: &Entity<TextareaState>,
+        t: Theme,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text_primary))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(t.text_muted))
+                            .child(hint),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .bg(rgb(t.bg_canvas))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .child(Textarea::new(entity).h(px(30.0))),
+            )
+            .into_any_element()
+    }
+
+    fn settings_modal_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let tm = self.settings.typography_metrics();
+
+        let body_content: AnyElement = match self.settings_tab {
+            // Tab 0：排版与外观
+            0 => {
+                let font_presets: [(&str, &str); 8] = [
+                    ("系统默认", ""),
+                    ("微软雅黑", "Microsoft YaHei"),
+                    ("霞鹜文楷", "LXGW WenKai"),
+                    ("思源黑体", "Source Han Sans SC"),
+                    ("思源宋体", "Source Han Serif SC"),
+                    ("苹方", "PingFang SC"),
+                    ("Inter", "Inter"),
+                    ("JetBrains Mono", "JetBrains Mono"),
+                ];
+                let mut font_chips = div().w_full().flex().flex_row().flex_wrap().gap(px(6.0));
+                for (fi, (title, fam)) in font_presets.iter().enumerate() {
+                    let active = self.settings.font_family.trim().eq_ignore_ascii_case(fam);
+                    let fam_owned = (*fam).to_owned();
+                    font_chips = font_chips.child(
+                        div()
+                            .id(("font-preset", fi))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .bg(rgb(if active {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                                this.settings.font_family = fam_owned.clone();
+                                this.settings_inputs.font_family.update(cx, |s, cx| {
+                                    s.set_value(fam_owned.clone(), &mut *window, cx)
+                                });
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(*title),
+                    );
+                }
+
+                // 字号预设
+                let size_presets: [(&str, f32); 5] = [
+                    ("13px", 13.0),
+                    ("14.5px 标准", 14.5),
+                    ("16px", 16.0),
+                    ("18px", 18.0),
+                    ("20px", 20.0),
+                ];
+                let mut size_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("fs-dec")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.font_size = (this.settings.font_size - 0.5).max(11.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(58.0))
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(t.bg_canvas))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child(format!("{:.1} px", tm.font_size)),
+                    )
+                    .child(
+                        div()
+                            .id("fs-inc")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.font_size = (this.settings.font_size + 0.5).min(26.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child("+"),
+                    );
+                for (si, (lbl, val)) in size_presets.iter().enumerate() {
+                    let active = (tm.font_size - *val).abs() < 0.05;
+                    let v = *val;
+                    size_row = size_row.child(
+                        div()
+                            .id(("fs-preset", si))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(if active {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .text_size(px(10.5))
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.font_size = v;
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(*lbl),
+                    );
+                }
+
+                // 字重
+                let weights: [(&str, u16); 5] = [
+                    ("细体 300", 300),
+                    ("常规 400", 400),
+                    ("中等 500", 500),
+                    ("半粗 600", 600),
+                    ("粗体 700", 700),
+                ];
+                let mut weight_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                for (wi, (lbl, w)) in weights.iter().enumerate() {
+                    let active = tm.font_weight == *w;
+                    let wv = *w;
+                    weight_row = weight_row.child(
+                        div()
+                            .id(("fw-preset", wi))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .bg(rgb(if active {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .text_size(px(11.0))
+                            .font_weight(gpui_font_weight(wv))
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.font_weight = wv;
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(*lbl),
+                    );
+                }
+
+                // 行间距
+                let lh_presets: [(&str, f32); 4] = [
+                    ("1.35× 紧凑", 1.35),
+                    ("1.55× 标准", 1.55),
+                    ("1.75× 舒展", 1.75),
+                    ("2.00× 宽松", 2.00),
+                ];
+                let mut lh_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("lh-dec")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.line_height_scale =
+                                    (this.settings.line_height_scale - 0.05).max(1.15);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(58.0))
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(t.bg_canvas))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child(format!("{:.2}×", tm.line_height_scale)),
+                    )
+                    .child(
+                        div()
+                            .id("lh-inc")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.line_height_scale =
+                                    (this.settings.line_height_scale + 0.05).min(2.40);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child("+"),
+                    );
+                for (li, (lbl, val)) in lh_presets.iter().enumerate() {
+                    let active = (tm.line_height_scale - *val).abs() < 0.02;
+                    let v = *val;
+                    lh_row = lh_row.child(
+                        div()
+                            .id(("lh-preset", li))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(if active {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .text_size(px(10.5))
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.line_height_scale = v;
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(*lbl),
+                    );
+                }
+
+                // 段间距
+                let gap_presets: [(&str, f32); 5] = [
+                    ("2px 紧凑", 2.0),
+                    ("6px 标准", 6.0),
+                    ("12px 适中", 12.0),
+                    ("18px 宽松", 18.0),
+                    ("24px 疏朗", 24.0),
+                ];
+                let mut gap_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("pg-dec")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.paragraph_gap =
+                                    (this.settings.paragraph_gap - 2.0).max(0.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(58.0))
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(t.bg_canvas))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child(format!("{:.0} px", tm.paragraph_gap)),
+                    )
+                    .child(
+                        div()
+                            .id("pg-inc")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.paragraph_gap =
+                                    (this.settings.paragraph_gap + 2.0).min(32.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child("+"),
+                    );
+                for (gi, (lbl, val)) in gap_presets.iter().enumerate() {
+                    let active = (tm.paragraph_gap - *val).abs() < 0.5;
+                    let v = *val;
+                    gap_row = gap_row.child(
+                        div()
+                            .id(("pg-preset", gi))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(if active {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .text_size(px(10.5))
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.paragraph_gap = v;
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(*lbl),
+                    );
+                }
+
+                // 实时排版预览卡
+                let mut preview_box = div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .bg(rgb(t.bg_canvas))
+                    .flex()
+                    .flex_col()
+                    .gap(px(tm.paragraph_gap.clamp(2.0, 24.0)))
+                    .text_size(px(tm.body_size()))
+                    .line_height(px(tm.body_line_h()))
+                    .font_weight(gpui_font_weight(tm.font_weight))
+                    .text_color(rgb(t.text_primary))
+                    .child("第一段预览：Velo-MD 支持自定义字体、字号、字重、行间距与段间距，修改即时生效并自动重算虚拟列表高度。")
+                    .child("第二段预览：The quick brown fox jumps over the lazy dog · 2026-12-11。");
+                if !self.settings.font_family.trim().is_empty() {
+                    preview_box = preview_box.font_family(SharedString::from(
+                        self.settings.font_family.trim().to_owned(),
+                    ));
+                }
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_primary))
+                                            .child("正文字体（Font Family）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reset-typography-btn")
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.bg_canvas))
+                                            .border_1()
+                                            .border_color(rgb(t.border_hairline))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_secondary))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                            .on_click(cx.listener(
+                                                |this, _ev: &ClickEvent, window, cx| {
+                                                    this.settings.reset_typography();
+                                                    this.settings_inputs.font_family.update(
+                                                        cx,
+                                                        |s, cx| {
+                                                            s.set_value(
+                                                                String::new(),
+                                                                &mut *window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    );
+                                                    this.apply_typography_change(cx);
+                                                    this.show_toast("✓ 已恢复默认排版参数", false);
+                                                },
+                                            ))
+                                            .child("恢复默认排版"),
+                                    ),
+                            )
+                            .child(font_chips)
+                            .child(self.settings_labeled_input(
+                                "自定义字体名称（可手动输入本机已安装字体，留空为系统默认）",
+                                "例如：LXGW WenKai / Microsoft YaHei",
+                                &self.settings_inputs.font_family,
+                                t,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child("字号（Font Size · 11px ~ 26px）"),
+                            )
+                            .child(size_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child("字重（Font Weight）"),
+                            )
+                            .child(weight_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child("行间距（Line Height · 1.15× ~ 2.40×）"),
+                            )
+                            .child(lh_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child("段间距（Paragraph Spacing · 0px ~ 32px）"),
+                            )
+                            .child(gap_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_muted))
+                                    .child("实时排版预览"),
+                            )
+                            .child(preview_box),
+                    )
+                    .into_any_element()
+            }
+
+            // Tab 1：存储与临时目录
+            1 => {
+                let effective = settings::effective_temp_dir().to_string_lossy().into_owned();
+                let cfg_path = settings::config_file_path().to_string_lossy().into_owned();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(self.settings_labeled_input(
+                        "自定义临时与缓存目录（留空则使用操作系统默认临时目录）",
+                        "用于网络图片磁盘缓存、未保存文稿的剪贴板图片、打印临时页与 50MB 压测缓存",
+                        &self.settings_inputs.temp_dir,
+                        t,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("temp-dir-browse")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.accent))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFF_FFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                        this.pick_custom_temp_dir(window, cx);
+                                    }))
+                                    .child("浏览选择文件夹..."),
+                            )
+                            .child(
+                                div()
+                                    .id("temp-dir-reset")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .bg(rgb(t.bg_canvas))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_secondary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                        this.settings.custom_temp_dir.clear();
+                                        this.settings_inputs.temp_dir.update(cx, |s, cx| {
+                                            s.set_value(String::new(), &mut *window, cx)
+                                        });
+                                        this.save_settings_with_toast(true, cx);
+                                    }))
+                                    .child("恢复系统默认目录"),
+                            )
+                            .child(
+                                div()
+                                    .id("clear-remote-img-cache")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .bg(rgb(t.bg_canvas))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_secondary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                        let removed = image_engine::clear_remote_disk_cache();
+                                        this.image_metas.clear();
+                                        this.image_errors.clear();
+                                        this.images.clear();
+                                        this.show_toast(
+                                            format!("✓ 已清理 {removed} 个远程图片磁盘缓存文件"),
+                                            false,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("清理网络图片磁盘缓存"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_muted))
+                                    .child("当前生效路径"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_primary))
+                                    .child(format!("临时与缓存目录：{effective}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_secondary))
+                                    .child(format!("设置配置文件：{cfg_path}")),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            // Tab 2：图床设置（GitHub / 腾讯云 COS / 阿里云 OSS (COS)）
+            _ => {
+                let providers = [
+                    ImageBedProvider::Local,
+                    ImageBedProvider::Github,
+                    ImageBedProvider::TencentCos,
+                    ImageBedProvider::AliyunOss,
+                ];
+                let mut active_row = div().w_full().flex().flex_row().flex_wrap().gap(px(6.0));
+                for (pi, prov) in providers.iter().enumerate() {
+                    let active = self.settings.image_bed_provider == *prov;
+                    let pv = *prov;
+                    active_row = active_row.child(
+                        div()
+                            .id(("bed-active", pi))
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .bg(rgb(if active {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.image_bed_provider = pv;
+                                match pv {
+                                    ImageBedProvider::Github => this.settings_bed_tab = 0,
+                                    ImageBedProvider::TencentCos => this.settings_bed_tab = 1,
+                                    ImageBedProvider::AliyunOss => this.settings_bed_tab = 2,
+                                    ImageBedProvider::Local => {}
+                                }
+                                this.save_settings_with_toast(false, cx);
+                            }))
+                            .child(pv.label()),
+                    );
+                }
+
+                let sub_tabs = [(0u8, "GitHub 图床"), (1u8, "腾讯云 COS"), (2u8, "阿里云 OSS (COS)")];
+                let mut sub_row = div().flex().flex_row().gap(px(6.0));
+                for (sid, slbl) in sub_tabs {
+                    let active = self.settings_bed_tab == sid;
+                    sub_row = sub_row.child(
+                        div()
+                            .id(("bed-subtab", sid as usize))
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(5.0))
+                            .bg(rgb(if active {
+                                t.bg_elevated
+                            } else {
+                                t.bg_canvas
+                            }))
+                            .border_1()
+                            .border_color(rgb(if active {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings_bed_tab = sid;
+                                this.settings_test_status = None;
+                                this.settings_test_url = None;
+                                cx.notify();
+                            }))
+                            .child(slbl),
+                    );
+                }
+
+                let form_fields: AnyElement = match self.settings_bed_tab {
+                    0 => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "仓库所有者 (Owner)",
+                                    "例如 yijinglab",
+                                    &self.settings_inputs.gh_owner,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "仓库名称 (Repo)",
+                                    "例如 picx-images",
+                                    &self.settings_inputs.gh_repo,
+                                    t,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "分支 (Branch)",
+                                    "默认 main",
+                                    &self.settings_inputs.gh_branch,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "存储路径前缀 (Path Prefix)",
+                                    "例如 images",
+                                    &self.settings_inputs.gh_prefix,
+                                    t,
+                                ))),
+                        )
+                        .child(self.settings_labeled_input(
+                            "Personal Access Token (ghp_... / github_pat_...)",
+                            "需要 repo 写权限",
+                            &self.settings_inputs.gh_token,
+                            t,
+                        ))
+                        .child(self.settings_labeled_input(
+                            "自定义加速域名（可选，留空默认使用 raw.githubusercontent.com）",
+                            "例如 https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}",
+                            &self.settings_inputs.gh_domain,
+                            t,
+                        ))
+                        .into_any_element(),
+                    1 => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "SecretId",
+                                    "腾讯云 API 密钥 ID",
+                                    &self.settings_inputs.cos_secret_id,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "SecretKey",
+                                    "腾讯云 API 密钥 Key",
+                                    &self.settings_inputs.cos_secret_key,
+                                    t,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "存储桶 Bucket（含 APPID）",
+                                    "例如 icfh-imgs-1313391192",
+                                    &self.settings_inputs.cos_bucket,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "所属地域 Region",
+                                    "例如 ap-nanjing / ap-shanghai",
+                                    &self.settings_inputs.cos_region,
+                                    t,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "存储路径前缀",
+                                    "例如 images",
+                                    &self.settings_inputs.cos_prefix,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "自定义域名（可选）",
+                                    "留空使用默认 COS 公网域名",
+                                    &self.settings_inputs.cos_domain,
+                                    t,
+                                ))),
+                        )
+                        .into_any_element(),
+                    _ => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "AccessKeyId",
+                                    "阿里云 RAM / OSS AccessKey ID",
+                                    &self.settings_inputs.oss_ak_id,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "AccessKeySecret",
+                                    "阿里云 AccessKey Secret",
+                                    &self.settings_inputs.oss_ak_secret,
+                                    t,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "存储桶 Bucket",
+                                    "例如 my-blog-images",
+                                    &self.settings_inputs.oss_bucket,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "地域节点 Endpoint",
+                                    "例如 oss-cn-hangzhou.aliyuncs.com",
+                                    &self.settings_inputs.oss_endpoint,
+                                    t,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "存储路径前缀",
+                                    "例如 images",
+                                    &self.settings_inputs.oss_prefix,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                    "自定义域名（可选）",
+                                    "留空使用默认 OSS 外网域名",
+                                    &self.settings_inputs.oss_domain,
+                                    t,
+                                ))),
+                        )
+                        .into_any_element(),
+                };
+
+                let mut test_bar = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("bed-test-upload")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(t.accent_soft_bg))
+                            .border_1()
+                            .border_color(rgb(t.accent))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.test_current_image_bed(cx);
+                            }))
+                            .child(if self.settings_testing_bed {
+                                "⏳ 正在测试上传…"
+                            } else {
+                                "⚡ 测试当前图床上传 (1×1 PNG)"
+                            }),
+                    );
+                if let Some(ref test_url) = self.settings_test_url {
+                    let copy_u = test_url.clone();
+                    test_bar = test_bar.child(
+                        div()
+                            .id("bed-copy-test-url")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(t.emerald_soft_bg))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.emerald))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_u.clone()));
+                                this.show_toast("✓ 已复制测试上传链接", false);
+                                cx.notify();
+                            }))
+                            .child("复制测试链接"),
+                    );
+                }
+
+                let mut col = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(11.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child("粘贴 / 拖入图片时的生效目标（上传失败自动回退本地）"),
+                            )
+                            .child(active_row),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_muted))
+                                    .child("图床参数配置"),
+                            )
+                            .child(sub_row),
+                    )
+                    .child(form_fields)
+                    .child(test_bar);
+
+                if let Some((ref msg, is_err)) = self.settings_test_status {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .p(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(if *is_err {
+                                t.danger_bg
+                            } else {
+                                t.emerald_soft_bg
+                            }))
+                            .text_size(px(11.0))
+                            .line_height(px(16.5))
+                            .text_color(rgb(if *is_err { t.danger } else { t.emerald }))
+                            .child(StyledText::new(msg.clone())),
+                    );
+                }
+
+                col.into_any_element()
+            }
+        };
+
+        div()
+            .id("settings-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x090A_12C8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                this.close_settings(window, cx);
+            }))
+            .child(
+                div()
+                    .id("settings-modal-card")
+                    .w(px(720.0))
+                    .max_w(px(760.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .bg(rgb(t.bg_elevated))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    // 顶栏
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .bg(rgb(t.bg_frame))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_settings_sliders(t.accent_bar))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(t.text_primary))
+                                            .child("Velo-MD 设置"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(self.settings_tab_pill(0, "排版与外观", t, cx))
+                                    .child(self.settings_tab_pill(1, "存储与临时目录", t, cx))
+                                    .child(self.settings_tab_pill(2, "图床设置", t, cx)),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-close-x")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(t.text_muted))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                        this.close_settings(window, cx);
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    // 可滚动主体（Stateful id 必须在 overflow_y_scroll 之前）
+                    .child(
+                        div()
+                            .id("settings-modal-scroll")
+                            .w_full()
+                            .max_h(px(450.0))
+                            .overflow_y_scroll()
+                            .p(px(16.0))
+                            .child(body_content),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    // 底栏
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .bg(rgb(t.bg_frame))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_muted))
+                                    .child(format!(
+                                        "当前图床：{} · 字号 {:.1}px · 行距 {:.2}× · 段距 {:.0}px",
+                                        self.settings.image_bed_provider.label(),
+                                        tm.font_size,
+                                        tm.line_height_scale,
+                                        tm.paragraph_gap
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("settings-save-btn")
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .bg(rgb(t.bg_elevated))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.text_primary))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                            .on_click(cx.listener(
+                                                |this, _ev: &ClickEvent, _window, cx| {
+                                                    this.save_settings_with_toast(true, cx);
+                                                    this.rebuild_all_heights();
+                                                },
+                                            ))
+                                            .child("保存配置"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-done-btn")
+                                            .h(px(28.0))
+                                            .px(px(14.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(t.accent))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFFFF_FFFF))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                |this, _ev: &ClickEvent, window, cx| {
+                                                    this.close_settings(window, cx);
+                                                },
+                                            ))
+                                            .child("完成并关闭 (Esc)"),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     // ---------------------------------------------------------------- 状态栏
 
     fn statusbar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -9056,6 +11088,11 @@ impl Render for EditorView {
         let t = self.theme();
         let show_sidebar = self.sidebar_open && !self.zen_mode;
 
+        // 仅在设置弹窗打开时同步单行设置输入框至 AppSettings（日常编辑零开销）。
+        if self.settings_open {
+            self.sync_settings_inputs_in_render(window, cx);
+        }
+
         // 搜索框单行化：清洗 Textarea 因按 Enter 插入的换行符并自动跳转下一处命中。
         if self.search_open {
             let raw_query = self.search_input.read(cx).value().to_string();
@@ -9126,7 +11163,9 @@ impl Render for EditorView {
             if let Some(menu) = self.open_menu {
                 view = view.child(self.menu_dropdown_overlay(menu, cx));
             }
-            if self.help_open {
+            if self.settings_open {
+                view = view.child(self.settings_modal_overlay(cx));
+            } else if self.help_open {
                 view = view.child(self.help_modal_overlay(cx));
             } else if self.about_open {
                 view = view.child(self.about_modal_overlay(cx));
@@ -9186,7 +11225,9 @@ impl Render for EditorView {
             tree = tree.child(self.menu_dropdown_overlay(menu, cx));
         }
 
-        if let Some(modal) = self.formula_modal.as_ref() {
+        if self.settings_open {
+            tree = tree.child(self.settings_modal_overlay(cx));
+        } else if let Some(modal) = self.formula_modal.as_ref() {
             tree = tree.child(self.formula_modal_overlay(modal, cx));
         } else if let Some(modal) = self.image_modal.as_ref() {
             tree = tree.child(self.image_modal_overlay(modal, cx));
@@ -9887,4 +11928,189 @@ fn icon_hrule(color: u32) -> AnyElement {
         .rounded(px(1.0))
         .bg(rgb(color))
         .into_any_element()
+}
+
+fn icon_settings_sliders(color: u32) -> AnyElement {
+    let row = |knob_left: f32| {
+        div()
+            .relative()
+            .w(px(14.0))
+            .h(px(4.0))
+            .flex()
+            .items_center()
+            .child(div().w_full().h(px(1.5)).rounded(px(0.75)).bg(rgb(color)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(knob_left))
+                    .w(px(3.5))
+                    .h(px(3.5))
+                    .rounded(px(2.0))
+                    .bg(rgb(color)),
+            )
+    };
+    div()
+        .w(px(14.0))
+        .h(px(13.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(row(2.5))
+        .child(row(8.5))
+        .child(row(4.5))
+        .into_any_element()
+}
+
+fn gpui_font_weight(weight: u16) -> FontWeight {
+    match settings::normalize_font_weight(weight) {
+        300 => FontWeight::LIGHT,
+        500 => FontWeight::MEDIUM,
+        600 => FontWeight::SEMIBOLD,
+        700 => FontWeight::BOLD,
+        _ => FontWeight::NORMAL,
+    }
+}
+
+fn text_may_contain_heading(s: &str) -> bool {
+    s.contains('#') || s.contains("===") || s.contains("---")
+}
+
+fn make_setting_input(
+    initial: &str,
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> Entity<TextareaState> {
+    let init = initial.to_owned();
+    let entity = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder));
+    if !init.is_empty() {
+        entity.update(cx, |s, cx| s.set_value(init, &mut *window, cx));
+    }
+    entity
+}
+
+fn build_settings_inputs(
+    s: &AppSettings,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> SettingsInputs {
+    SettingsInputs {
+        font_family: make_setting_input(
+            &s.font_family,
+            "留空为系统默认字体，例如 Microsoft YaHei / LXGW WenKai",
+            window,
+            cx,
+        ),
+        temp_dir: make_setting_input(
+            &s.custom_temp_dir,
+            "留空使用操作系统默认临时目录",
+            window,
+            cx,
+        ),
+        gh_owner: make_setting_input(&s.github.owner, "GitHub 用户名或组织名", window, cx),
+        gh_repo: make_setting_input(&s.github.repo, "图床仓库名", window, cx),
+        gh_branch: make_setting_input(&s.github.branch, "main", window, cx),
+        gh_token: make_setting_input(&s.github.token, "ghp_... 或 github_pat_...", window, cx),
+        gh_prefix: make_setting_input(&s.github.path_prefix, "images", window, cx),
+        gh_domain: make_setting_input(
+            &s.github.custom_domain,
+            "可选，如 https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}",
+            window,
+            cx,
+        ),
+        cos_secret_id: make_setting_input(&s.tencent_cos.secret_id, "AKID...", window, cx),
+        cos_secret_key: make_setting_input(&s.tencent_cos.secret_key, "SecretKey", window, cx),
+        cos_bucket: make_setting_input(
+            &s.tencent_cos.bucket,
+            "examplebucket-1250000000",
+            window,
+            cx,
+        ),
+        cos_region: make_setting_input(&s.tencent_cos.region, "ap-nanjing", window, cx),
+        cos_prefix: make_setting_input(&s.tencent_cos.path_prefix, "images", window, cx),
+        cos_domain: make_setting_input(&s.tencent_cos.custom_domain, "可选自定义域名", window, cx),
+        oss_ak_id: make_setting_input(&s.aliyun_oss.access_key_id, "LTAI...", window, cx),
+        oss_ak_secret: make_setting_input(
+            &s.aliyun_oss.access_key_secret,
+            "AccessKeySecret",
+            window,
+            cx,
+        ),
+        oss_bucket: make_setting_input(&s.aliyun_oss.bucket, "my-bucket", window, cx),
+        oss_endpoint: make_setting_input(
+            &s.aliyun_oss.endpoint,
+            "oss-cn-hangzhou.aliyuncs.com",
+            window,
+            cx,
+        ),
+        oss_prefix: make_setting_input(&s.aliyun_oss.path_prefix, "images", window, cx),
+        oss_domain: make_setting_input(&s.aliyun_oss.custom_domain, "可选自定义域名", window, cx),
+    }
+}
+
+fn set_input_if_diff(
+    ent: &Entity<TextareaState>,
+    val: &str,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) {
+    if ent.read(cx).value().to_string() != val {
+        let owned = val.to_owned();
+        ent.update(cx, |st, cx| st.set_value(owned, &mut *window, cx));
+    }
+}
+
+fn sync_inputs_from_settings(
+    inputs: &SettingsInputs,
+    s: &AppSettings,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) {
+    set_input_if_diff(&inputs.font_family, &s.font_family, window, cx);
+    set_input_if_diff(&inputs.temp_dir, &s.custom_temp_dir, window, cx);
+    set_input_if_diff(&inputs.gh_owner, &s.github.owner, window, cx);
+    set_input_if_diff(&inputs.gh_repo, &s.github.repo, window, cx);
+    set_input_if_diff(&inputs.gh_branch, &s.github.branch, window, cx);
+    set_input_if_diff(&inputs.gh_token, &s.github.token, window, cx);
+    set_input_if_diff(&inputs.gh_prefix, &s.github.path_prefix, window, cx);
+    set_input_if_diff(&inputs.gh_domain, &s.github.custom_domain, window, cx);
+    set_input_if_diff(&inputs.cos_secret_id, &s.tencent_cos.secret_id, window, cx);
+    set_input_if_diff(&inputs.cos_secret_key, &s.tencent_cos.secret_key, window, cx);
+    set_input_if_diff(&inputs.cos_bucket, &s.tencent_cos.bucket, window, cx);
+    set_input_if_diff(&inputs.cos_region, &s.tencent_cos.region, window, cx);
+    set_input_if_diff(&inputs.cos_prefix, &s.tencent_cos.path_prefix, window, cx);
+    set_input_if_diff(&inputs.cos_domain, &s.tencent_cos.custom_domain, window, cx);
+    set_input_if_diff(&inputs.oss_ak_id, &s.aliyun_oss.access_key_id, window, cx);
+    set_input_if_diff(
+        &inputs.oss_ak_secret,
+        &s.aliyun_oss.access_key_secret,
+        window,
+        cx,
+    );
+    set_input_if_diff(&inputs.oss_bucket, &s.aliyun_oss.bucket, window, cx);
+    set_input_if_diff(&inputs.oss_endpoint, &s.aliyun_oss.endpoint, window, cx);
+    set_input_if_diff(&inputs.oss_prefix, &s.aliyun_oss.path_prefix, window, cx);
+    set_input_if_diff(&inputs.oss_domain, &s.aliyun_oss.custom_domain, window, cx);
+}
+
+fn sync_single_line_input(
+    entity: &Entity<TextareaState>,
+    target: &mut String,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> bool {
+    let raw = entity.read(cx).value().to_string();
+    let cleaned = if raw.contains('\n') || raw.contains('\r') {
+        let c = raw.replace(['\n', '\r'], "");
+        entity.update(cx, |s, cx| s.set_value(c.clone(), &mut *window, cx));
+        c
+    } else {
+        raw
+    };
+    if *target != cleaned {
+        *target = cleaned;
+        true
+    } else {
+        false
+    }
 }
