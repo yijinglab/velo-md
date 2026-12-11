@@ -1,14 +1,14 @@
 <p align="center">
   <img src="assets/logo.png" width="112" alt="Velo-MD Logo" />
 </p>
-<h1 align="center">Velo-MD v1.0.1</h1>
+<h1 align="center">Velo-MD v1.1.0</h1>
 
 <p align="center">
   <strong>Rust 构建的高性能流式 Markdown 创作工作台</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/yijinglab/velo-md/releases"><img src="https://img.shields.io/badge/Release-V1.0.1-6366F1?style=flat-square" alt="Release V1.0.1" /></a>
+  <a href="https://github.com/yijinglab/velo-md/releases"><img src="https://img.shields.io/badge/Release-V1.1.0-6366F1?style=flat-square" alt="Release V1.1.0" /></a>
   <a href="https://github.com/yijinglab/velo-md/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yijinglab/velo-md/ci.yml?branch=main&style=flat-square&label=CI%20%26%2050MB%20Gate" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2B%20%7C%20macOS%2012.3%2B%20%7C%20Linux%20x64%2FARM64-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20GPUI%20%2B%20Ropey%20%2B%20Typst-4F46E5?style=flat-square" alt="Engine" />
@@ -21,7 +21,7 @@
 
 ---
 
-## 下载与安装（Release V1.0.1）
+## 下载与安装（Release V1.1.0）
 
 前往 [GitHub Releases](https://github.com/yijinglab/velo-md/releases) 下载对应平台的预编译发布包（零运行时依赖，开箱即用）：
 
@@ -34,13 +34,13 @@
 
 ---
 
-## v1.0.1 核心能力矩阵
+## v1.1.0 核心能力矩阵
 
 | 模块 | 状态 | 核心能力说明 |
 |---|---|---|
-| **50MB 极速引擎** | ✅ | `memmap2` + 单趟 SIMD 分块 + 并行 Rope 构建；50MB / 50 万块文档 **63–69 ms** 完成加载与首屏渲染，驻留内存 `< 90 MiB` |
-| **三视图流式工作台** | ✅ | 支持 **实时预览（Live）**、**左右分栏（Split）**、**纯源码（Source）** 三模式切换（`Ctrl/Cmd + /`）与专注模式（Zen Mode） |
-| **原地块级编辑与排版** | ✅ | 点击任意段落原地切换为自适应源码卡片（原生承接中/日/韩 IME），`Esc` 写回、`Ctrl+Enter` 续写下块；支持直接粘贴多段/表格/结构化 Markdown 自动分块即时渲染 |
+| **50MB 极速引擎** | ✅ | `memmap2` + 单趟 SIMD 分块 + 并行 Rope 构建；50MB / 50 万块文档四平台实测 **48–58 ms** 完成加载与首屏渲染，驻留内存 `< 90 MiB`，全链路原生 GPU 硬件加速（Win DX11 / macOS Metal / Linux Vulkan） |
+| **三视图流式工作台** | ✅ | 支持 **实时预览（Live）**、**左右分栏（Split）**、**无框纯源码直编（Source）** 三模式切换（`Ctrl/Cmd + /`）与专注模式（Zen Mode） |
+| **原地块级编辑与跨块游走** | ✅ | 纯源码模式原样显示且原地无框直编（0px 跳动、点击即落光标），流式模式单击段落自适应源码卡片；全模式支持 `↑`/`↓`/`←`/`→` 跨块游走（精准识别软折行视觉首末行与水平列记忆，原生承接中/日/韩 IME），`Ctrl+Enter` 续写下块，直接粘贴多段/表格 Markdown 自动分块即时渲染 |
 | **原生菜单栏与格式工具栏** | ✅ | 统一顶部菜单（文件 / 编辑 / 段落 / 格式 / 视图 / 帮助）、可折叠快捷格式化工具栏、多窗口新建、导入文本/HTML、导出 HTML 与一键浏览器打印预览（`Ctrl+P`） |
 | **工作区文件树与实时大纲** | ✅ | 左侧三页签侧栏：**文件夹树**（`Ctrl+Shift+O`）、**多行自动折行大纲**（兼容 ATX `#` / Setext `===`/`---` / UTF-8 BOM / 过滤 YAML Frontmatter 与代码块 `#` 注释 / 编辑态实时融合草稿标题）、**性能遥测与极速跳行**；侧栏配备可悬停高亮与 125Hz 跨区拖拽滚动条 |
 | **渐进式本地与网络图片引擎** | ✅ | 支持本地路径（含中文/空格/`file://`）、`data:image` Base64 及远程 `http://` / `https://` / `//` 网络图片；零解码头探测防抖动、128px→原图双阶段渐进解码、Lookahead-3 预取、32 槽单飞磁盘缓存与双击 2400px 灯箱；支持 `Ctrl+V` 直接粘贴截图/图片与拖拽插入 |
@@ -136,15 +136,15 @@ cargo run --release -- --headless-bench 50MB_stress.md
 
 ---
 
-## 实测基准数据（GitHub Actions `v1.0.1`，`windows-latest` / `macos-latest`）
+## 实测基准数据（GitHub Actions `v1.1.0`，四平台原生实测）
 
 ```text
 压测载荷        52,261,771 B（49.84 MiB）· 506,281 块 · 硬切 1,280 块
-加载 + 首屏     63.8 ms / 68.8 ms                       硬门禁 120 ms（目标 80 ms）
-驻留内存        76.1 MiB / 88.5 MiB                     硬门禁 150 MiB
+Windows x64     加载+首屏 55.1 ms · 驻留内存 76.1 MiB · 公式冷/热 3.35 / 0.004 ms -> PASS
+macOS 12.3+ U2  加载+首屏 55.5 ms · 驻留内存 87.1 MiB · 公式冷/热 0.91 / 0.002 ms -> PASS
+Linux x86_64    加载+首屏 48.3 ms · 驻留内存 76.5 MiB · 公式冷/热 0.51 / 0.001 ms -> PASS
+Linux ARM64     加载+首屏 58.4 ms · 驻留内存 75.3 MiB · 公式冷/热 0.57 / 0.002 ms -> PASS
 单次块级写回    中位数 < 1 ms（1,000 次随机中英文/Emoji 改写）
-公式冷渲染      1.54 ms / 0.98 ms                       硬门禁 35 ms
-公式缓存命中    0.003 ms / 0.002 ms                     硬门禁 0.5 ms
 BGRA 红通道     \textcolor{red}{E=mc^2} 校验 B==0 && G==0 && R==255 -> PASS
 ```
 

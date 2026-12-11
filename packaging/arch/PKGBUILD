@@ -1,6 +1,6 @@
 # Maintainer: yijinglab <https://github.com/yijinglab/velo-md>
 pkgname=velo-md
-pkgver=1.0.1
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="High-performance streaming Markdown & Typst math desktop editor (Rust + GPUI + Ropey + Typst)"
 arch=('x86_64' 'aarch64')
