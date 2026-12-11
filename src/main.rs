@@ -46,7 +46,7 @@ const GATE_TYPST_WARM_MS: f64 = 0.5;
 const FIRST_SCREEN_BLOCKS: usize = 25;
 
 const USAGE: &str = "\
-velo-md v1.0
+velo-md v1.0.1
 
 USAGE:
     velo-md [FILE]                  以 GUI 模式打开 FILE（缺省为内置演示文档）

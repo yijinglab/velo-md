@@ -9494,7 +9494,7 @@ impl EditorView {
                                     .text_size(px(18.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(t.text_primary))
-                                    .child("Velo-MD v1.0"),
+                                    .child("Velo-MD v1.0.1"),
                             )
                             .child(
                                 div()
@@ -12364,7 +12364,7 @@ impl EditorView {
                                                         div()
                                                             .text_size(px(10.0))
                                                             .text_color(rgb(t.text_muted))
-                                                            .child("Velo-MD Studio · v1.0"),
+                                                            .child("Velo-MD Studio · v1.0.1"),
                                                     ),
                                             ),
                                     )

@@ -1,14 +1,14 @@
 <p align="center">
   <img src="assets/logo.png" width="112" alt="Velo-MD Logo" />
 </p>
-<h1 align="center">Velo-MD v1.0</h1>
+<h1 align="center">Velo-MD v1.0.1</h1>
 
 <p align="center">
   <strong>Rust 构建的高性能流式 Markdown 创作工作台</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/yijinglab/velo-md/releases"><img src="https://img.shields.io/badge/Release-V1.0-6366F1?style=flat-square" alt="Release V1.0" /></a>
+  <a href="https://github.com/yijinglab/velo-md/releases"><img src="https://img.shields.io/badge/Release-V1.0.1-6366F1?style=flat-square" alt="Release V1.0.1" /></a>
   <a href="https://github.com/yijinglab/velo-md/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yijinglab/velo-md/ci.yml?branch=main&style=flat-square&label=CI%20%26%2050MB%20Gate" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20GPUI%20%2B%20Ropey%20%2B%20Typst-4F46E5?style=flat-square" alt="Engine" />
@@ -21,7 +21,7 @@
 
 ---
 
-## 下载与安装（Release V1.0）
+## 下载与安装（Release V1.0.1）
 
 前往 [GitHub Releases](https://github.com/yijinglab/velo-md/releases) 下载对应平台的预编译发布包（零运行时依赖，开箱即用）：
 
@@ -32,7 +32,7 @@
 
 ---
 
-## v1.0 核心能力矩阵
+## v1.0.1 核心能力矩阵
 
 | 模块 | 状态 | 核心能力说明 |
 |---|---|---|
@@ -40,7 +40,7 @@
 | **三视图流式工作台** | ✅ | 支持 **实时预览（Live）**、**左右分栏（Split）**、**纯源码（Source）** 三模式切换（`Ctrl/Cmd + /`）与专注模式（Zen Mode） |
 | **原地块级编辑与排版** | ✅ | 点击任意段落原地切换为自适应源码卡片（原生承接中/日/韩 IME），`Esc` 写回、`Ctrl+Enter` 续写下块；支持直接粘贴多段/表格/结构化 Markdown 自动分块即时渲染 |
 | **原生菜单栏与格式工具栏** | ✅ | 统一顶部菜单（文件 / 编辑 / 段落 / 格式 / 视图 / 帮助）、可折叠快捷格式化工具栏、多窗口新建、导入文本/HTML、导出 HTML 与一键浏览器打印预览（`Ctrl+P`） |
-| **工作区文件树与实时大纲** | ✅ | 左侧三页签侧栏：**文件夹树**（`Ctrl+Shift+O`）、**多行自动折行大纲**（兼容 ATX `#` / Setext `===`/`---` / UTF-8 BOM / 过滤 YAML Frontmatter 与代码块 `#` 注释 / 编辑态实时融合草稿标题）、**性能遥测与极速跳行** |
+| **工作区文件树与实时大纲** | ✅ | 左侧三页签侧栏：**文件夹树**（`Ctrl+Shift+O`）、**多行自动折行大纲**（兼容 ATX `#` / Setext `===`/`---` / UTF-8 BOM / 过滤 YAML Frontmatter 与代码块 `#` 注释 / 编辑态实时融合草稿标题）、**性能遥测与极速跳行**；侧栏配备可悬停高亮与 125Hz 跨区拖拽滚动条 |
 | **渐进式本地与网络图片引擎** | ✅ | 支持本地路径（含中文/空格/`file://`）、`data:image` Base64 及远程 `http://` / `https://` / `//` 网络图片；零解码头探测防抖动、128px→原图双阶段渐进解码、Lookahead-3 预取、32 槽单飞磁盘缓存与双击 2400px 灯箱；支持 `Ctrl+V` 直接粘贴截图/图片与拖拽插入 |
 | **印刷级 Typst 数学公式** | ✅ | 内置完整 MiTeX 0.2 运行时作用域，支持 `$...$`、`$$...$$`、`\[...\]`、`\(...\)` 与 `` ```math ``，主题感知与 `\textcolor` 带色公式，双击 / `2x` 打开 4x 超采样 Retina 放大灯箱 |
 | **双栏「偏好设置」工作台** | ✅ | 快捷键 `Ctrl/Cmd + ,` 呼出：可视化双主题切换（暗黑极客 / 暖白纸感）、自定义字体（8 款字体标本卡 + 本机任意字体）、字号（11–26px）、字重（300–700）、行高（1.15×–2.40×）、段距（0–32px）实时样张预览、自定义临时/缓存目录与磁盘缓存一键清理 |
@@ -134,7 +134,7 @@ cargo run --release -- --headless-bench 50MB_stress.md
 
 ---
 
-## 实测基准数据（GitHub Actions `v1.0`，`windows-latest` / `macos-latest`）
+## 实测基准数据（GitHub Actions `v1.0.1`，`windows-latest` / `macos-latest`）
 
 ```text
 压测载荷        52,261,771 B（49.84 MiB）· 506,281 块 · 硬切 1,280 块
