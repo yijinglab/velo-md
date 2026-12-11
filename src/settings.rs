@@ -258,6 +258,8 @@ impl Default for AliyunOssConfig {
 /// Velo-MD 完整持久化设置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
+    /// 全局界面主题：true 为暗黑极客，false 为暖白纸感。
+    pub dark_mode: bool,
     /// 自定义正文字体族名称；空串表示跟随操作系统默认 UI 字体。
     pub font_family: String,
     /// 正文字号（11.0 ~ 26.0 px，默认 14.5）。
@@ -280,6 +282,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            dark_mode: true,
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
             font_weight: DEFAULT_FONT_WEIGHT,
@@ -396,6 +399,10 @@ impl AppSettings {
     pub fn to_json_string(&self) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str("{\n");
+        out.push_str(&format!(
+            "  \"dark_mode\": {},\n",
+            if self.dark_mode { "true" } else { "false" }
+        ));
         push_kv_str(&mut out, "  ", "font_family", &self.font_family, true);
         out.push_str(&format!("  \"font_size\": {:.2},\n", self.font_size));
         out.push_str(&format!("  \"font_weight\": {},\n", self.font_weight));
@@ -525,6 +532,9 @@ impl AppSettings {
             return settings;
         };
 
+        if let Some(b) = obj_bool(&root, "dark_mode") {
+            settings.dark_mode = b;
+        }
         if let Some(s) = obj_str(&root, "font_family") {
             settings.font_family = s.to_owned();
         }
@@ -732,6 +742,13 @@ enum JsonVal {
     Str(String),
     Array(Vec<JsonVal>),
     Object(HashMap<String, JsonVal>),
+}
+
+fn obj_bool(map: &HashMap<String, JsonVal>, key: &str) -> Option<bool> {
+    match map.get(key) {
+        Some(JsonVal::Bool(b)) => Some(*b),
+        _ => None,
+    }
 }
 
 fn obj_str<'a>(map: &'a HashMap<String, JsonVal>, key: &str) -> Option<&'a str> {
@@ -962,6 +979,7 @@ mod tests {
     #[test]
     fn settings_json_roundtrip_with_windows_paths_cjk_and_quotes() {
         let mut orig = AppSettings::default();
+        orig.dark_mode = false;
         orig.font_family = "LXGW WenKai \"Lite\"".to_owned();
         orig.font_size = 18.5;
         orig.font_weight = 500;
@@ -1006,6 +1024,7 @@ mod tests {
         assert_eq!(parsed.paragraph_gap, 0.0);
         assert_eq!(parsed.image_bed_provider, ImageBedProvider::AliyunOss);
         assert_eq!(parsed.github.branch, "main");
+        assert!(parsed.dark_mode);
     }
 
     #[test]

@@ -304,6 +304,11 @@ fn gui(path: Option<PathBuf>) -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::theme::Theme::change(
+                gpui_kit::component::theme::ThemeMode::Dark,
+                None,
+                cx,
+            );
             spawn_editor_window(doc, cx);
         });
 

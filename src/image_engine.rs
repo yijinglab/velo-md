@@ -369,6 +369,24 @@ pub fn clear_remote_disk_cache() -> usize {
     removed
 }
 
+/// 统计远程网络图片磁盘缓存目录的 `(文件数量, 总字节数)`，供设置面板存储页展示。
+pub fn remote_disk_cache_stats() -> (usize, u64) {
+    let dir = remote_cache_dir();
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    count += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
 /// 同步查询 128 MiB 全局 LRU 中的已解码 BGRA 位图（回滚视口时 0.001ms 零闪烁直出）。
 pub fn lookup_cached(key: u64) -> Option<Arc<DecodedImage>> {
     pixel_cache().lock().get(&key)

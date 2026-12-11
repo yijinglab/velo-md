@@ -19,7 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
-use gpui_kit::component::input::{Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Paste, Textarea, TextareaState};
+use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 use lru::LruCache;
@@ -130,26 +131,26 @@ struct PendingUploadItem {
 
 /// 设置面板单行文本输入集合（仅在 `settings_open == true` 时同步，日常编辑零开销）。
 struct SettingsInputs {
-    font_family: Entity<TextareaState>,
-    temp_dir: Entity<TextareaState>,
-    gh_owner: Entity<TextareaState>,
-    gh_repo: Entity<TextareaState>,
-    gh_branch: Entity<TextareaState>,
-    gh_token: Entity<TextareaState>,
-    gh_prefix: Entity<TextareaState>,
-    gh_domain: Entity<TextareaState>,
-    cos_secret_id: Entity<TextareaState>,
-    cos_secret_key: Entity<TextareaState>,
-    cos_bucket: Entity<TextareaState>,
-    cos_region: Entity<TextareaState>,
-    cos_prefix: Entity<TextareaState>,
-    cos_domain: Entity<TextareaState>,
-    oss_ak_id: Entity<TextareaState>,
-    oss_ak_secret: Entity<TextareaState>,
-    oss_bucket: Entity<TextareaState>,
-    oss_endpoint: Entity<TextareaState>,
-    oss_prefix: Entity<TextareaState>,
-    oss_domain: Entity<TextareaState>,
+    font_family: Entity<InputState>,
+    temp_dir: Entity<InputState>,
+    gh_owner: Entity<InputState>,
+    gh_repo: Entity<InputState>,
+    gh_branch: Entity<InputState>,
+    gh_token: Entity<InputState>,
+    gh_prefix: Entity<InputState>,
+    gh_domain: Entity<InputState>,
+    cos_secret_id: Entity<InputState>,
+    cos_secret_key: Entity<InputState>,
+    cos_bucket: Entity<InputState>,
+    cos_region: Entity<InputState>,
+    cos_prefix: Entity<InputState>,
+    cos_domain: Entity<InputState>,
+    oss_ak_id: Entity<InputState>,
+    oss_ak_secret: Entity<InputState>,
+    oss_bucket: Entity<InputState>,
+    oss_endpoint: Entity<InputState>,
+    oss_prefix: Entity<InputState>,
+    oss_domain: Entity<InputState>,
 }
 
 /// 已封装给 GPUI 的文档图片纹理（含渐进式质量阶段与原始分辨率）。
@@ -312,6 +313,7 @@ pub struct EditorView {
     settings_test_status: Option<(String, bool)>,
     settings_test_url: Option<String>,
     settings_testing_bed: bool,
+    settings_cache_stats: (usize, u64),
 }
 
 impl EditorView {
@@ -319,6 +321,16 @@ impl EditorView {
         let welcome = doc.is_none();
         let doc = doc.unwrap_or_else(|| Document::from_bytes(b"\n\n"));
         let app_settings = AppSettings::load();
+        let initial_dark = app_settings.dark_mode;
+        KitTheme::change(
+            if initial_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("输入 Markdown 正文、代码块或 $LaTeX$ 公式（Esc 完成，Ctrl+Enter 新建下一段）")
@@ -351,7 +363,7 @@ impl EditorView {
             active_block: None,
             selected_block: None,
             input,
-            dark: true,
+            dark: initial_dark,
             sidebar_tab: 1,
             sidebar_open: true,
             zen_mode: false,
@@ -420,6 +432,7 @@ impl EditorView {
             settings_test_status: None,
             settings_test_url: None,
             settings_testing_bed: false,
+            settings_cache_stats: (0, 0),
         };
         view.refresh_headings();
         view.rebuild_all_heights();
@@ -2652,8 +2665,7 @@ impl EditorView {
                     }
                 }
                 ("l", true) => {
-                    self.dark = !self.dark;
-                    cx.notify();
+                    self.set_dark_mode(!self.dark, cx);
                 }
                 ("e", true) => {
                     if !self.welcome {
@@ -4131,8 +4143,7 @@ impl EditorView {
                 }))
                 .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
                     this.open_menu = None;
-                    this.dark = !this.dark;
-                    cx.notify();
+                    this.set_dark_mode(!this.dark, cx);
                 }))
                 .child(Icon::new(theme_icon).small().text_color(rgb(t.text_secondary))),
         )
@@ -4958,8 +4969,7 @@ impl EditorView {
                         false,
                         t,
                         |this, _, _window, cx| {
-                            this.dark = !this.dark;
-                            cx.notify();
+                            this.set_dark_mode(!this.dark, cx);
                         },
                         cx,
                     ));
@@ -9334,7 +9344,29 @@ impl EditorView {
             )
     }
 
-    // ---------------------------------------------------------------- 设置弹窗（排版 / 临时目录 / 图床）
+    // ---------------------------------------------------------------- 设置弹窗（双栏工作台：外观与排版 / 存储与缓存 / 云端图床）
+
+    fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if self.dark != dark || self.settings.dark_mode != dark {
+            self.dark = dark;
+            self.settings.dark_mode = dark;
+            KitTheme::change(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                None,
+                cx,
+            );
+            let _ = self.settings.save();
+        }
+        cx.notify();
+    }
+
+    fn refresh_settings_cache_stats(&mut self) {
+        self.settings_cache_stats = image_engine::remote_disk_cache_stats();
+    }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
@@ -9350,6 +9382,7 @@ impl EditorView {
             ImageBedProvider::AliyunOss => 2,
             _ => self.settings_bed_tab.min(2),
         };
+        self.refresh_settings_cache_stats();
         sync_inputs_from_settings(&self.settings_inputs, &self.settings, window, cx);
         cx.notify();
     }
@@ -9401,6 +9434,7 @@ impl EditorView {
             .temp_dir
             .update(cx, |s, cx| s.set_value(path_str, &mut *window, cx));
         self.save_settings_with_toast(true, cx);
+        self.refresh_settings_cache_stats();
     }
 
     fn test_current_image_bed(&mut self, cx: &mut Context<Self>) {
@@ -9471,6 +9505,7 @@ impl EditorView {
             cx,
         ) {
             settings::sync_runtime_temp_dir(&self.settings.custom_temp_dir);
+            self.refresh_settings_cache_stats();
         }
         sync_single_line_input(
             &self.settings_inputs.gh_owner,
@@ -9582,63 +9617,148 @@ impl EditorView {
         );
     }
 
-    fn settings_tab_pill(
+    fn settings_nav_item(
         &self,
         tab_id: u8,
-        label: &'static str,
+        icon: IconName,
+        title: &'static str,
+        subtitle: &'static str,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.settings_tab == tab_id;
-        div()
-            .id(("settings-tab", tab_id as usize))
-            .px(px(12.0))
-            .py(px(5.0))
-            .rounded(px(6.0))
-            .bg(rgb(if active {
-                t.accent_soft_bg
-            } else {
-                t.bg_canvas
-            }))
+        let mut row = div()
+            .id(("settings-nav", tab_id as usize))
+            .w_full()
+            .px(px(10.0))
+            .py(px(9.0))
+            .rounded(px(9.0))
             .border_1()
             .border_color(rgb(if active {
                 t.accent
             } else {
-                t.border_hairline
+                t.bg_sidebar
             }))
-            .text_size(px(11.5))
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
+            .bg(rgb(if active {
+                t.accent_soft_bg
             } else {
-                FontWeight::NORMAL
-            })
-            .text_color(rgb(if active {
-                t.accent_bar
-            } else {
-                t.text_secondary
+                t.bg_sidebar
             }))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
             .cursor_pointer()
-            .hover(move |s| s.bg(rgb(t.bg_hover)))
+            .hover(move |s| {
+                s.bg(rgb(if active {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_hover
+                }))
+            })
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                 this.settings_tab = tab_id;
+                if tab_id == 1 {
+                    this.refresh_settings_cache_stats();
+                }
                 cx.notify();
             }))
-            .child(label)
-            .into_any_element()
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        t.accent
+                    } else {
+                        t.border_hairline
+                    }))
+                    .bg(rgb(if active {
+                        t.accent
+                    } else {
+                        t.bg_elevated
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(icon).xsmall().text_color(rgb(if active {
+                            0xFFFF_FFFF
+                        } else {
+                            t.text_secondary
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if active {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(if active {
+                                t.accent_bar
+                            } else {
+                                t.text_muted
+                            }))
+                            .child(subtitle),
+                    ),
+            );
+        if active {
+            row = row.child(
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(rgb(t.accent_bar)),
+            );
+        }
+        row.into_any_element()
     }
 
-    fn settings_labeled_input(
+    fn settings_input_field(
         &self,
         label: &'static str,
         hint: &'static str,
-        entity: &Entity<TextareaState>,
+        icon: IconName,
+        entity: &Entity<InputState>,
+        is_secret: bool,
         t: Theme,
     ) -> AnyElement {
+        let mut input_el = Input::new(entity)
+            .h(px(30.0))
+            .appearance(false)
+            .bordered(false)
+            .focus_bordered(false);
+        if is_secret {
+            input_el = input_el.mask_toggle();
+        } else {
+            input_el = input_el.cleanable(true);
+        }
+
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .child(
                 div()
                     .flex()
@@ -9663,13 +9783,454 @@ impl EditorView {
             .child(
                 div()
                     .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .bg(rgb(t.bg_canvas))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(Icon::new(icon).xsmall().text_color(rgb(t.text_muted)))
+                    .child(div().flex_1().min_w_0().child(input_el)),
+            )
+            .into_any_element()
+    }
+
+    fn settings_theme_card(
+        &self,
+        is_dark_card: bool,
+        title: &'static str,
+        subtitle: &'static str,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.dark == is_dark_card;
+        let preview_t = if is_dark_card {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        let icon = if is_dark_card {
+            IconName::Moon
+        } else {
+            IconName::Sun
+        };
+        let idx = usize::from(!is_dark_card);
+
+        div()
+            .id(("theme-card", idx))
+            .flex_1()
+            .min_w_0()
+            .p(px(11.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(if active {
+                t.accent
+            } else {
+                t.border_hairline
+            }))
+            .bg(rgb(if active {
+                t.accent_soft_bg
+            } else {
+                t.bg_elevated
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(rgb(if active {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_hover
+                }))
+            })
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.set_dark_mode(is_dark_card, cx);
+            }))
+            // 迷你编辑器窗体示意图
+            .child(
+                div()
+                    .w_full()
+                    .h(px(48.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(preview_t.border_subtle))
+                    .bg(rgb(preview_t.bg_canvas))
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    // 迷你侧栏
+                    .child(
+                        div()
+                            .w(px(52.0))
+                            .h_full()
+                            .bg(rgb(preview_t.bg_sidebar))
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(3.0))
+                                    .child(div().w(px(4.5)).h(px(4.5)).rounded(px(3.0)).bg(rgb(preview_t.danger)))
+                                    .child(div().w(px(4.5)).h(px(4.5)).rounded(px(3.0)).bg(rgb(preview_t.amber)))
+                                    .child(div().w(px(4.5)).h(px(4.5)).rounded(px(3.0)).bg(rgb(preview_t.emerald))),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .w(px(34.0))
+                                    .h(px(4.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(preview_t.accent_bar)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(3.5))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(preview_t.border_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(3.5))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(preview_t.border_hairline)),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(preview_t.border_hairline)))
+                    // 迷你正文画布
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(74.0))
+                                    .h(px(5.5))
+                                    .rounded(px(2.5))
+                                    .bg(rgb(preview_t.text_primary)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(14.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(rgb(preview_t.accent))
+                                    .bg(rgb(preview_t.bg_active_block))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(8.0))
+                                            .rounded(px(1.5))
+                                            .bg(rgb(preview_t.accent_bar)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(86.0))
+                                            .h(px(3.5))
+                                            .rounded(px(2.0))
+                                            .bg(rgb(preview_t.text_secondary)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .h(px(3.5))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(preview_t.text_muted)),
+                            ),
+                    ),
+            )
+            // 底部标题与激活徽标
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                Icon::new(icon).small().text_color(rgb(if active {
+                                    t.accent_bar
+                                } else {
+                                    t.text_secondary
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_primary))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_muted))
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(if active {
+                        Icon::new(IconName::CircleCheck)
+                            .small()
+                            .text_color(rgb(t.accent_bar))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn settings_provider_card(
+        &self,
+        index: usize,
+        provider: ImageBedProvider,
+        icon: IconName,
+        protocol: &'static str,
+        desc: &'static str,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.settings.image_bed_provider == provider;
+        div()
+            .id(("bed-card", index))
+            .flex_1()
+            .min_w_0()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(if active {
+                t.accent
+            } else {
+                t.border_hairline
+            }))
+            .bg(rgb(if active {
+                t.accent_soft_bg
+            } else {
+                t.bg_elevated
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(rgb(if active {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_hover
+                }))
+            })
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.settings.image_bed_provider = provider;
+                match provider {
+                    ImageBedProvider::Github => this.settings_bed_tab = 0,
+                    ImageBedProvider::TencentCos => this.settings_bed_tab = 1,
+                    ImageBedProvider::AliyunOss => this.settings_bed_tab = 2,
+                    ImageBedProvider::Local => {}
+                }
+                this.save_settings_with_toast(false, cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(7.0))
+                                    .bg(rgb(if active {
+                                        t.accent
+                                    } else {
+                                        t.bg_canvas
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        t.accent
+                                    } else {
+                                        t.border_hairline
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(icon).xsmall().text_color(rgb(if active {
+                                            0xFFFF_FFFF
+                                        } else {
+                                            t.text_secondary
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_primary))
+                                            .child(provider.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(if active {
+                                                t.accent_bar
+                                            } else {
+                                                t.text_muted
+                                            }))
+                                            .child(protocol),
+                                    ),
+                            ),
+                    )
+                    .child(if active {
+                        Icon::new(IconName::CircleCheck)
+                            .small()
+                            .text_color(rgb(t.emerald))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(15.0))
+                    .text_color(rgb(t.text_secondary))
+                    .child(desc),
+            )
+            .into_any_element()
+    }
+
+    fn settings_path_row(
+        &self,
+        row_id: usize,
+        label: &'static str,
+        path_value: String,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let copy_val = path_value.clone();
+        div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(11.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text_muted))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.5))
+                            .rounded(px(5.0))
+                            .bg(rgb(t.bg_code_inline))
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(rgb(t.text_primary))
+                            .child(StyledText::new(path_value)),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("copy-path-btn", row_id))
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(10.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(rgb(t.border_subtle))
                     .bg(rgb(t.bg_canvas))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .child(Textarea::new(entity).h(px(30.0))),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(t.text_secondary))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                        this.show_toast("✓ 已复制路径到剪贴板", false);
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::Copy).xsmall().text_color(rgb(t.text_muted)))
+                    .child("复制"),
             )
             .into_any_element()
     }
@@ -9678,167 +10239,177 @@ impl EditorView {
         let t = self.theme();
         let tm = self.settings.typography_metrics();
 
+        let (page_title, page_desc) = match self.settings_tab {
+            0 => (
+                "外观与排版",
+                "自定义界面主题、正文字体族与阅读韵律，所有调整实时重算虚拟列表行高",
+            ),
+            1 => (
+                "存储与缓存",
+                "管理远程图片本地磁盘缓存池、未保存草稿图片落盘目录与本机配置文件",
+            ),
+            _ => (
+                "云端图床服务",
+                "粘贴、拖入或插入图片时后台静默上传并替换为公网链接，失败自动回退本地",
+            ),
+        };
+
         let body_content: AnyElement = match self.settings_tab {
-            // Tab 0：排版与外观
+            // Tab 0：外观与排版
             0 => {
-                let font_presets: [(&str, &str); 8] = [
-                    ("系统默认", ""),
-                    ("微软雅黑", "Microsoft YaHei"),
-                    ("霞鹜文楷", "LXGW WenKai"),
-                    ("思源黑体", "Source Han Sans SC"),
-                    ("思源宋体", "Source Han Serif SC"),
-                    ("苹方", "PingFang SC"),
-                    ("Inter", "Inter"),
-                    ("JetBrains Mono", "JetBrains Mono"),
+                // 1) 正文字体标本 2×4 网格
+                let font_presets: [(&str, &str, &str); 8] = [
+                    ("系统默认", "跟随系统 UI", ""),
+                    ("微软雅黑", "清晰屏显黑体", "Microsoft YaHei"),
+                    ("霞鹜文楷", "温润人文楷书", "LXGW WenKai"),
+                    ("思源黑体", "现代无衬线", "Source Han Sans SC"),
+                    ("思源宋体", "典雅书刊宋体", "Source Han Serif SC"),
+                    ("苹方黑体", "macOS 原生", "PingFang SC"),
+                    ("Inter", "西文现代几何", "Inter"),
+                    ("JetBrains Mono", "极客等宽字体", "JetBrains Mono"),
                 ];
-                let mut font_chips = div().w_full().flex().flex_row().flex_wrap().gap(px(6.0));
-                for (fi, (title, fam)) in font_presets.iter().enumerate() {
+                let mut font_row_top = div().w_full().flex().flex_row().gap(px(8.0));
+                let mut font_row_bottom = div().w_full().flex().flex_row().gap(px(8.0));
+                for (fi, &(title, style_tag, fam)) in font_presets.iter().enumerate() {
                     let active = self.settings.font_family.trim().eq_ignore_ascii_case(fam);
-                    let fam_owned = (*fam).to_owned();
-                    font_chips = font_chips.child(
-                        div()
-                            .id(("font-preset", fi))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
-                            .bg(rgb(if active {
+                    let fam_owned = fam.to_owned();
+                    let mut glyph = div()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .flex_shrink_0()
+                        .rounded(px(6.0))
+                        .bg(rgb(if active { t.accent } else { t.bg_frame }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if active {
+                            0xFFFF_FFFF
+                        } else {
+                            t.text_primary
+                        }))
+                        .child("永");
+                    if !fam.is_empty() {
+                        glyph = glyph.font_family(SharedString::from(fam));
+                    }
+                    let card = div()
+                        .id(("font-specimen", fi))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(if active {
+                            t.accent
+                        } else {
+                            t.border_hairline
+                        }))
+                        .bg(rgb(if active {
+                            t.accent_soft_bg
+                        } else {
+                            t.bg_canvas
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(rgb(if active {
                                 t.accent_soft_bg
                             } else {
-                                t.bg_canvas
+                                t.bg_hover
                             }))
-                            .text_size(px(11.0))
+                        })
+                        .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                            this.settings.font_family = fam_owned.clone();
+                            this.settings_inputs.font_family.update(cx, |s, cx| {
+                                s.set_value(fam_owned.clone(), &mut *window, cx)
+                            });
+                            this.apply_typography_change(cx);
+                        }))
+                        .child(glyph)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(rgb(if active {
+                                            t.accent_bar
+                                        } else {
+                                            t.text_primary
+                                        }))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(t.text_muted))
+                                        .child(style_tag),
+                                ),
+                        );
+                    if fi < 4 {
+                        font_row_top = font_row_top.child(card);
+                    } else {
+                        font_row_bottom = font_row_bottom.child(card);
+                    }
+                }
+
+                // 2) 字号分段控件 + 一体化步进胶囊
+                let size_presets: [(&str, f32); 5] = [
+                    ("13", 13.0),
+                    ("14.5", 14.5),
+                    ("16", 16.0),
+                    ("18", 18.0),
+                    ("20", 20.0),
+                ];
+                let mut fs_track = div()
+                    .p(px(2.5))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0));
+                for (si, (lbl, val)) in size_presets.iter().enumerate() {
+                    let active = (tm.font_size - *val).abs() < 0.05;
+                    let v = *val;
+                    fs_track = fs_track.child(
+                        div()
+                            .id(("fs-seg", si))
+                            .px(px(8.5))
+                            .py(px(3.5))
+                            .rounded(px(5.0))
+                            .bg(rgb(if active { t.accent } else { t.bg_frame }))
+                            .text_size(px(10.5))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(if active {
-                                t.accent_bar
+                                0xFFFF_FFFF
                             } else {
                                 t.text_secondary
                             }))
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
-                                this.settings.font_family = fam_owned.clone();
-                                this.settings_inputs.font_family.update(cx, |s, cx| {
-                                    s.set_value(fam_owned.clone(), &mut *window, cx)
-                                });
-                                this.apply_typography_change(cx);
-                            }))
-                            .child(*title),
-                    );
-                }
-
-                // 字号预设
-                let size_presets: [(&str, f32); 5] = [
-                    ("13px", 13.0),
-                    ("14.5px 标准", 14.5),
-                    ("16px", 16.0),
-                    ("18px", 18.0),
-                    ("20px", 20.0),
-                ];
-                let mut size_row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("fs-dec")
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
-                            .bg(rgb(t.bg_canvas))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(t.text_primary))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.font_size = (this.settings.font_size - 0.5).max(11.0);
-                                this.apply_typography_change(cx);
-                            }))
-                            .child("−"),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(58.0))
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(t.bg_canvas))
-                            .border_1()
-                            .border_color(rgb(t.border_hairline))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.accent_bar))
-                            .child(format!("{:.1} px", tm.font_size)),
-                    )
-                    .child(
-                        div()
-                            .id("fs-inc")
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
-                            .bg(rgb(t.bg_canvas))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(t.text_primary))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.font_size = (this.settings.font_size + 0.5).min(26.0);
-                                this.apply_typography_change(cx);
-                            }))
-                            .child("+"),
-                    );
-                for (si, (lbl, val)) in size_presets.iter().enumerate() {
-                    let active = (tm.font_size - *val).abs() < 0.05;
-                    let v = *val;
-                    size_row = size_row.child(
-                        div()
-                            .id(("fs-preset", si))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(if active {
-                                t.accent_soft_bg
-                            } else {
-                                t.bg_canvas
-                            }))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
-                            .text_size(px(10.5))
-                            .text_color(rgb(if active {
-                                t.accent_bar
-                            } else {
-                                t.text_secondary
-                            }))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .hover(move |s| {
+                                s.bg(rgb(if active { t.accent } else { t.bg_hover }))
+                            })
                             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                 this.settings.font_size = v;
                                 this.apply_typography_change(cx);
@@ -9846,45 +10417,102 @@ impl EditorView {
                             .child(*lbl),
                     );
                 }
+                let fs_stepper = div()
+                    .h(px(27.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("fs-dec")
+                            .w(px(26.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.font_size = (this.settings.font_size - 0.5).max(11.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(Icon::new(IconName::Minus).xsmall().text_color(rgb(t.text_secondary))),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .min_w(px(54.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child(format!("{:.1} px", tm.font_size)),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .id("fs-inc")
+                            .w(px(26.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.font_size = (this.settings.font_size + 0.5).min(26.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(Icon::new(IconName::Plus).xsmall().text_color(rgb(t.text_secondary))),
+                    );
 
-                // 字重
+                // 3) 字重分段控件
                 let weights: [(&str, u16); 5] = [
-                    ("细体 300", 300),
-                    ("常规 400", 400),
-                    ("中等 500", 500),
-                    ("半粗 600", 600),
-                    ("粗体 700", 700),
+                    ("300 细体", 300),
+                    ("400 常规", 400),
+                    ("500 中等", 500),
+                    ("600 半粗", 600),
+                    ("700 粗体", 700),
                 ];
-                let mut weight_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                let mut fw_track = div()
+                    .p(px(2.5))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0));
                 for (wi, (lbl, w)) in weights.iter().enumerate() {
                     let active = tm.font_weight == *w;
                     let wv = *w;
-                    weight_row = weight_row.child(
+                    fw_track = fw_track.child(
                         div()
-                            .id(("fw-preset", wi))
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .id(("fw-seg", wi))
+                            .px(px(9.5))
+                            .py(px(3.5))
                             .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
-                            .bg(rgb(if active {
-                                t.accent_soft_bg
-                            } else {
-                                t.bg_canvas
-                            }))
-                            .text_size(px(11.0))
+                            .bg(rgb(if active { t.accent } else { t.bg_frame }))
+                            .text_size(px(10.5))
                             .font_weight(gpui_font_weight(wv))
                             .text_color(rgb(if active {
-                                t.accent_bar
+                                0xFFFF_FFFF
                             } else {
                                 t.text_secondary
                             }))
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .hover(move |s| {
+                                s.bg(rgb(if active { t.accent } else { t.bg_hover }))
+                            })
                             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                 this.settings.font_weight = wv;
                                 this.apply_typography_change(cx);
@@ -9893,110 +10521,48 @@ impl EditorView {
                     );
                 }
 
-                // 行间距
+                // 4) 行高倍率分段控件 + 步进胶囊
                 let lh_presets: [(&str, f32); 4] = [
-                    ("1.35× 紧凑", 1.35),
-                    ("1.55× 标准", 1.55),
-                    ("1.75× 舒展", 1.75),
-                    ("2.00× 宽松", 2.00),
+                    ("1.35×", 1.35),
+                    ("1.55×", 1.55),
+                    ("1.75×", 1.75),
+                    ("2.00×", 2.00),
                 ];
-                let mut lh_row = div()
+                let mut lh_track = div()
+                    .p(px(2.5))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("lh-dec")
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
-                            .bg(rgb(t.bg_canvas))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(t.text_primary))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.line_height_scale =
-                                    (this.settings.line_height_scale - 0.05).max(1.15);
-                                this.apply_typography_change(cx);
-                            }))
-                            .child("−"),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(58.0))
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(t.bg_canvas))
-                            .border_1()
-                            .border_color(rgb(t.border_hairline))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.accent_bar))
-                            .child(format!("{:.2}×", tm.line_height_scale)),
-                    )
-                    .child(
-                        div()
-                            .id("lh-inc")
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
-                            .bg(rgb(t.bg_canvas))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(t.text_primary))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.line_height_scale =
-                                    (this.settings.line_height_scale + 0.05).min(2.40);
-                                this.apply_typography_change(cx);
-                            }))
-                            .child("+"),
-                    );
+                    .gap(px(2.0));
                 for (li, (lbl, val)) in lh_presets.iter().enumerate() {
                     let active = (tm.line_height_scale - *val).abs() < 0.02;
                     let v = *val;
-                    lh_row = lh_row.child(
+                    lh_track = lh_track.child(
                         div()
-                            .id(("lh-preset", li))
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .id(("lh-seg", li))
+                            .px(px(9.0))
+                            .py(px(3.5))
                             .rounded(px(5.0))
-                            .bg(rgb(if active {
-                                t.accent_soft_bg
-                            } else {
-                                t.bg_canvas
-                            }))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
+                            .bg(rgb(if active { t.accent } else { t.bg_frame }))
                             .text_size(px(10.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(rgb(if active {
-                                t.accent_bar
+                                0xFFFF_FFFF
                             } else {
                                 t.text_secondary
                             }))
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .hover(move |s| {
+                                s.bg(rgb(if active { t.accent } else { t.bg_hover }))
+                            })
                             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                 this.settings.line_height_scale = v;
                                 this.apply_typography_change(cx);
@@ -10004,112 +10570,108 @@ impl EditorView {
                             .child(*lbl),
                     );
                 }
-
-                // 段间距
-                let gap_presets: [(&str, f32); 5] = [
-                    ("2px 紧凑", 2.0),
-                    ("6px 标准", 6.0),
-                    ("12px 适中", 12.0),
-                    ("18px 宽松", 18.0),
-                    ("24px 疏朗", 24.0),
-                ];
-                let mut gap_row = div()
+                let lh_stepper = div()
+                    .h(px(27.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .overflow_hidden()
                     .child(
                         div()
-                            .id("pg-dec")
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
-                            .bg(rgb(t.bg_canvas))
+                            .id("lh-dec")
+                            .w(px(26.0))
+                            .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(t.text_primary))
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(t.bg_hover)))
                             .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.paragraph_gap =
-                                    (this.settings.paragraph_gap - 2.0).max(0.0);
+                                this.settings.line_height_scale =
+                                    (this.settings.line_height_scale - 0.05).max(1.15);
                                 this.apply_typography_change(cx);
                             }))
-                            .child("−"),
+                            .child(Icon::new(IconName::Minus).xsmall().text_color(rgb(t.text_secondary))),
                     )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
                     .child(
                         div()
-                            .min_w(px(58.0))
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(t.bg_canvas))
-                            .border_1()
-                            .border_color(rgb(t.border_hairline))
+                            .min_w(px(54.0))
+                            .px(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.accent_bar))
-                            .child(format!("{:.0} px", tm.paragraph_gap)),
+                            .child(format!("{:.2}×", tm.line_height_scale)),
                     )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
                     .child(
                         div()
-                            .id("pg-inc")
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
-                            .bg(rgb(t.bg_canvas))
+                            .id("lh-inc")
+                            .w(px(26.0))
+                            .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(t.text_primary))
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(t.bg_hover)))
                             .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.paragraph_gap =
-                                    (this.settings.paragraph_gap + 2.0).min(32.0);
+                                this.settings.line_height_scale =
+                                    (this.settings.line_height_scale + 0.05).min(2.40);
                                 this.apply_typography_change(cx);
                             }))
-                            .child("+"),
+                            .child(Icon::new(IconName::Plus).xsmall().text_color(rgb(t.text_secondary))),
                     );
+
+                // 5) 段间距分段控件 + 步进胶囊
+                let gap_presets: [(&str, f32); 5] = [
+                    ("2", 2.0),
+                    ("6", 6.0),
+                    ("12", 12.0),
+                    ("18", 18.0),
+                    ("24", 24.0),
+                ];
+                let mut pg_track = div()
+                    .p(px(2.5))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0));
                 for (gi, (lbl, val)) in gap_presets.iter().enumerate() {
                     let active = (tm.paragraph_gap - *val).abs() < 0.5;
                     let v = *val;
-                    gap_row = gap_row.child(
+                    pg_track = pg_track.child(
                         div()
-                            .id(("pg-preset", gi))
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .id(("pg-seg", gi))
+                            .px(px(8.5))
+                            .py(px(3.5))
                             .rounded(px(5.0))
-                            .bg(rgb(if active {
-                                t.accent_soft_bg
-                            } else {
-                                t.bg_canvas
-                            }))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
+                            .bg(rgb(if active { t.accent } else { t.bg_frame }))
                             .text_size(px(10.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(rgb(if active {
-                                t.accent_bar
+                                0xFFFF_FFFF
                             } else {
                                 t.text_secondary
                             }))
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .hover(move |s| {
+                                s.bg(rgb(if active { t.accent } else { t.bg_hover }))
+                            })
                             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                 this.settings.paragraph_gap = v;
                                 this.apply_typography_change(cx);
@@ -10117,40 +10679,210 @@ impl EditorView {
                             .child(*lbl),
                     );
                 }
-
-                // 实时排版预览卡
-                let mut preview_box = div()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
+                let pg_stepper = div()
+                    .h(px(27.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_frame))
                     .border_1()
-                    .border_color(rgb(t.border_hairline))
-                    .bg(rgb(t.bg_canvas))
+                    .border_color(rgb(t.border_subtle))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("pg-dec")
+                            .w(px(26.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.paragraph_gap =
+                                    (this.settings.paragraph_gap - 2.0).max(0.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(Icon::new(IconName::Minus).xsmall().text_color(rgb(t.text_secondary))),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .min_w(px(54.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .child(format!("{:.0} px", tm.paragraph_gap)),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .id("pg-inc")
+                            .w(px(26.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.paragraph_gap =
+                                    (this.settings.paragraph_gap + 2.0).min(32.0);
+                                this.apply_typography_change(cx);
+                            }))
+                            .child(Icon::new(IconName::Plus).xsmall().text_color(rgb(t.text_secondary))),
+                    );
+
+                // 6) 带微窗顶栏的实时排版样张卡片
+                let active_font_label = if self.settings.font_family.trim().is_empty() {
+                    "System UI".to_owned()
+                } else {
+                    self.settings.font_family.trim().to_owned()
+                };
+                let (h3_sz, h3_lh) = tm.heading_metrics(3);
+                let mut specimen_body = div()
+                    .w_full()
+                    .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(tm.paragraph_gap.clamp(2.0, 24.0)))
-                    .text_size(px(tm.body_size()))
-                    .line_height(px(tm.body_line_h()))
-                    .font_weight(gpui_font_weight(tm.font_weight))
-                    .text_color(rgb(t.text_primary))
-                    .child("第一段预览：Velo-MD 支持自定义字体、字号、字重、行间距与段间距，修改即时生效并自动重算虚拟列表高度。")
-                    .child("第二段预览：The quick brown fox jumps over the lazy dog · 2026-12-11。");
+                    .gap(px(tm.paragraph_gap.clamp(2.0, 28.0)))
+                    .child(
+                        div()
+                            .text_size(px(h3_sz))
+                            .line_height(px(h3_lh))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(t.text_primary))
+                            .child("排版韵律与高分屏阅读体验"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(tm.body_size()))
+                            .line_height(px(tm.body_line_h()))
+                            .font_weight(gpui_font_weight(tm.font_weight))
+                            .text_color(rgb(t.text_primary))
+                            .child(StyledText::new(
+                                "Velo-MD 采用视口级虚拟列表与即时度量引擎，调整字体、字号、字重、行高与段距时，50MB 长文档亦可在毫秒内完成精准重排。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(tm.body_size()))
+                            .line_height(px(tm.body_line_h()))
+                            .font_weight(gpui_font_weight(tm.font_weight))
+                            .text_color(rgb(t.text_secondary))
+                            .child(StyledText::new(
+                                "The quick brown fox jumps over the lazy dog · E = mc² · 2026-12-11",
+                            )),
+                    );
                 if !self.settings.font_family.trim().is_empty() {
-                    preview_box = preview_box.font_family(SharedString::from(
+                    specimen_body = specimen_body.font_family(SharedString::from(
                         self.settings.font_family.trim().to_owned(),
                     ));
                 }
+
+                let metric_row = |title: &'static str, hint: &'static str, right: AnyElement| {
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text_primary))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(t.text_muted))
+                                        .child(hint),
+                                ),
+                        )
+                        .child(right)
+                };
 
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(16.0))
+                    // 区块一：界面主题卡片
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_secondary))
+                                            .child("界面主题"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_muted))
+                                            .child("快捷键 Ctrl+Shift+L 快速切换"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(12.0))
+                                    .child(self.settings_theme_card(
+                                        true,
+                                        "暗黑极客 · Dark Geek",
+                                        "深邃蓝灰护眼画布与 Indigo 焦点光晕",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_theme_card(
+                                        false,
+                                        "暖白纸感 · Warm Paper",
+                                        "温润象牙白纸面质感，适合日间长文创作",
+                                        t,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    // 区块二：正文字体卡片
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_elevated))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
@@ -10162,319 +10894,490 @@ impl EditorView {
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(t.text_primary))
-                                            .child("正文字体（Font Family）"),
+                                            .child("正文字体族 (Font Family)"),
                                     )
                                     .child(
                                         div()
-                                            .id("reset-typography-btn")
                                             .px(px(8.0))
-                                            .py(px(2.5))
+                                            .py(px(2.0))
                                             .rounded(px(4.0))
-                                            .bg(rgb(t.bg_canvas))
-                                            .border_1()
-                                            .border_color(rgb(t.border_hairline))
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(t.text_secondary))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                            .on_click(cx.listener(
-                                                |this, _ev: &ClickEvent, window, cx| {
-                                                    this.settings.reset_typography();
-                                                    this.settings_inputs.font_family.update(
-                                                        cx,
-                                                        |s, cx| {
-                                                            s.set_value(
-                                                                String::new(),
-                                                                &mut *window,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    );
-                                                    this.apply_typography_change(cx);
-                                                    this.show_toast("✓ 已恢复默认排版参数", false);
-                                                },
-                                            ))
-                                            .child("恢复默认排版"),
+                                            .bg(rgb(t.accent_soft_bg))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.accent_bar))
+                                            .child(active_font_label.clone()),
                                     ),
                             )
-                            .child(font_chips)
-                            .child(self.settings_labeled_input(
-                                "自定义字体名称（可手动输入本机已安装字体，留空为系统默认）",
-                                "例如：LXGW WenKai / Microsoft YaHei",
+                            .child(font_row_top)
+                            .child(font_row_bottom)
+                            .child(self.settings_input_field(
+                                "自定义本机已安装字体",
+                                "留空跟随系统默认",
+                                IconName::ALargeSmall,
                                 &self.settings_inputs.font_family,
+                                false,
                                 t,
                             )),
                     )
+                    // 区块三：排版度量分组表卡片
                     .child(
                         div()
+                            .w_full()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_elevated))
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
-                            .child(
+                            .overflow_hidden()
+                            .child(metric_row(
+                                "正文字号",
+                                "11.0 ~ 26.0 px · 标题等比缩放",
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child("字号（Font Size · 11px ~ 26px）"),
-                            )
-                            .child(size_row),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(fs_track)
+                                    .child(fs_stepper)
+                                    .into_any_element(),
+                            ))
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            .child(metric_row(
+                                "字重浓淡",
+                                "300 Light ~ 700 Bold",
+                                fw_track.into_any_element(),
+                            ))
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            .child(metric_row(
+                                "行高倍率",
+                                "1.15× ~ 2.40× · 行间呼吸感",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(lh_track)
+                                    .child(lh_stepper)
+                                    .into_any_element(),
+                            ))
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            .child(metric_row(
+                                "段落间距",
+                                "0 ~ 32 px · 块间垂直留白",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(pg_track)
+                                    .child(pg_stepper)
+                                    .into_any_element(),
+                            )),
                     )
+                    // 区块四：实时排版样张视窗
                     .child(
                         div()
+                            .w_full()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .bg(rgb(t.bg_elevated))
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child("字重（Font Weight）"),
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .bg(rgb(t.bg_frame))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(4.5))
+                                                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(t.border_subtle)))
+                                                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(t.border_subtle)))
+                                                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(t.border_subtle))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text_muted))
+                                                    .child("LIVE TYPOGRAPHY SPECIMEN · 实时排版样张"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.bg_elevated))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_secondary))
+                                            .child(format!(
+                                                "{} · {:.1}px · W{} · {:.2}× · {:.0}px",
+                                                active_font_label,
+                                                tm.font_size,
+                                                tm.font_weight,
+                                                tm.line_height_scale,
+                                                tm.paragraph_gap
+                                            )),
+                                    ),
                             )
-                            .child(weight_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child("行间距（Line Height · 1.15× ~ 2.40×）"),
-                            )
-                            .child(lh_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child("段间距（Paragraph Spacing · 0px ~ 32px）"),
-                            )
-                            .child(gap_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_muted))
-                                    .child("实时排版预览"),
-                            )
-                            .child(preview_box),
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            .child(specimen_body),
                     )
                     .into_any_element()
             }
 
-            // Tab 1：存储与临时目录
+            // Tab 1：存储与缓存
             1 => {
                 let effective = settings::effective_temp_dir().to_string_lossy().into_owned();
                 let cfg_path = settings::config_file_path().to_string_lossy().into_owned();
+                let has_custom = !self.settings.custom_temp_dir.trim().is_empty();
+                let (cache_files, cache_bytes) = self.settings_cache_stats;
+
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .child(self.settings_labeled_input(
-                        "自定义临时与缓存目录（留空则使用操作系统默认临时目录）",
-                        "用于网络图片磁盘缓存、未保存文稿的剪贴板图片、打印临时页与 50MB 压测缓存",
-                        &self.settings_inputs.temp_dir,
-                        t,
-                    ))
+                    .gap(px(14.0))
+                    // 卡片 1：自定义临时目录
                     .child(
                         div()
+                            .w_full()
+                            .p(px(16.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_elevated))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w(px(32.0))
+                                                    .h(px(32.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(t.accent_soft_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::FolderOpen)
+                                                            .small()
+                                                            .text_color(rgb(t.accent_bar)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.5))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(t.text_primary))
+                                                            .child("自定义临时与缓存目录"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(t.text_muted))
+                                                            .child("网络图片缓存、未保存文档剪贴板图片、打印临时页与压测缓存"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(if has_custom {
+                                                t.emerald_soft_bg
+                                            } else {
+                                                t.bg_canvas
+                                            }))
+                                            .border_1()
+                                            .border_color(rgb(if has_custom {
+                                                t.emerald
+                                            } else {
+                                                t.border_hairline
+                                            }))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if has_custom {
+                                                t.emerald
+                                            } else {
+                                                t.text_muted
+                                            }))
+                                            .child(if has_custom { "自定义目录" } else { "跟随系统默认" }),
+                                    ),
+                            )
+                            .child(self.settings_input_field(
+                                "目录路径",
+                                "留空自动回退系统临时目录",
+                                IconName::Folder,
+                                &self.settings_inputs.temp_dir,
+                                false,
+                                t,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("temp-dir-browse")
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgb(t.accent))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFFFF_FFFF))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                                this.pick_custom_temp_dir(window, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::FolderOpen)
+                                                    .xsmall()
+                                                    .text_color(rgb(0xFFFF_FFFF)),
+                                            )
+                                            .child("浏览选择文件夹..."),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("temp-dir-reset")
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .bg(rgb(t.bg_canvas))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.text_secondary))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                                this.settings.custom_temp_dir.clear();
+                                                this.settings_inputs.temp_dir.update(cx, |s, cx| {
+                                                    s.set_value(String::new(), &mut *window, cx)
+                                                });
+                                                this.save_settings_with_toast(true, cx);
+                                                this.refresh_settings_cache_stats();
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::RotateCw)
+                                                    .xsmall()
+                                                    .text_color(rgb(t.text_muted)),
+                                            )
+                                            .child("恢复系统默认"),
+                                    ),
+                            ),
+                    )
+                    // 卡片 2：远程图片磁盘缓存池
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_elevated))
                             .flex()
                             .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .id("temp-dir-browse")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(t.accent))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFF_FFFF))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                                        this.pick_custom_temp_dir(window, cx);
-                                    }))
-                                    .child("浏览选择文件夹..."),
-                            )
-                            .child(
-                                div()
-                                    .id("temp-dir-reset")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(rgb(t.border_subtle))
-                                    .bg(rgb(t.bg_canvas))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.text_secondary))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                                        this.settings.custom_temp_dir.clear();
-                                        this.settings_inputs.temp_dir.update(cx, |s, cx| {
-                                            s.set_value(String::new(), &mut *window, cx)
-                                        });
-                                        this.save_settings_with_toast(true, cx);
-                                    }))
-                                    .child("恢复系统默认目录"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(t.emerald_soft_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::HardDrive)
+                                                    .small()
+                                                    .text_color(rgb(t.emerald)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text_primary))
+                                                    .child("远程网络图片磁盘缓存池"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .child(format!(
+                                                        "已缓存 {} 个文件 · 共占用 {}",
+                                                        cache_files,
+                                                        image_engine::format_bytes(cache_bytes)
+                                                    )),
+                                            ),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("clear-remote-img-cache")
+                                    .h(px(30.0))
                                     .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(7.0))
                                     .border_1()
                                     .border_color(rgb(t.border_subtle))
                                     .bg(rgb(t.bg_canvas))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_size(px(11.5))
-                                    .text_color(rgb(t.text_secondary))
+                                    .text_color(rgb(t.danger))
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .hover(move |s| s.bg(rgb(t.danger_bg)))
                                     .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
                                         let removed = image_engine::clear_remote_disk_cache();
                                         this.image_metas.clear();
                                         this.image_errors.clear();
                                         this.images.clear();
+                                        this.refresh_settings_cache_stats();
                                         this.show_toast(
                                             format!("✓ 已清理 {removed} 个远程图片磁盘缓存文件"),
                                             false,
                                         );
                                         cx.notify();
                                     }))
-                                    .child("清理网络图片磁盘缓存"),
+                                    .child(Icon::new(IconName::Delete).xsmall().text_color(rgb(t.danger)))
+                                    .child("清理磁盘缓存"),
                             ),
                     )
+                    // 卡片 3：生效路径检视器
                     .child(
                         div()
                             .w_full()
-                            .p(px(12.0))
-                            .rounded(px(8.0))
+                            .rounded(px(10.0))
                             .border_1()
                             .border_color(rgb(t.border_hairline))
-                            .bg(rgb(t.bg_canvas))
+                            .bg(rgb(t.bg_elevated))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .px(px(14.0))
+                                    .py(px(9.0))
+                                    .bg(rgb(t.bg_frame))
+                                    .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text_muted))
-                                    .child("当前生效路径"),
+                                    .child("当前生效系统路径检视"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.text_primary))
-                                    .child(format!("临时与缓存目录：{effective}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(t.text_secondary))
-                                    .child(format!("设置配置文件：{cfg_path}")),
-                            ),
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            .child(self.settings_path_row(
+                                0,
+                                "临时与缓存根目录",
+                                effective,
+                                t,
+                                cx,
+                            ))
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            .child(self.settings_path_row(
+                                1,
+                                "持久化配置文件 (settings.json)",
+                                cfg_path,
+                                t,
+                                cx,
+                            )),
                     )
                     .into_any_element()
             }
 
-            // Tab 2：图床设置（GitHub / 腾讯云 COS / 阿里云 OSS (COS)）
+            // Tab 2：云端图床
             _ => {
-                let providers = [
-                    ImageBedProvider::Local,
-                    ImageBedProvider::Github,
-                    ImageBedProvider::TencentCos,
-                    ImageBedProvider::AliyunOss,
-                ];
-                let mut active_row = div().w_full().flex().flex_row().flex_wrap().gap(px(6.0));
-                for (pi, prov) in providers.iter().enumerate() {
-                    let active = self.settings.image_bed_provider == *prov;
-                    let pv = *prov;
-                    active_row = active_row.child(
-                        div()
-                            .id(("bed-active", pi))
-                            .px(px(11.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
-                            .bg(rgb(if active {
-                                t.accent_soft_bg
-                            } else {
-                                t.bg_canvas
-                            }))
-                            .text_size(px(11.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(rgb(if active {
-                                t.accent_bar
-                            } else {
-                                t.text_secondary
-                            }))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                                this.settings.image_bed_provider = pv;
-                                match pv {
-                                    ImageBedProvider::Github => this.settings_bed_tab = 0,
-                                    ImageBedProvider::TencentCos => this.settings_bed_tab = 1,
-                                    ImageBedProvider::AliyunOss => this.settings_bed_tab = 2,
-                                    ImageBedProvider::Local => {}
-                                }
-                                this.save_settings_with_toast(false, cx);
-                            }))
-                            .child(pv.label()),
-                    );
-                }
+                let viewed_provider = match self.settings_bed_tab {
+                    0 => ImageBedProvider::Github,
+                    1 => ImageBedProvider::TencentCos,
+                    _ => ImageBedProvider::AliyunOss,
+                };
+                let viewed_is_active = self.settings.image_bed_provider == viewed_provider;
 
-                let sub_tabs = [(0u8, "GitHub 图床"), (1u8, "腾讯云 COS"), (2u8, "阿里云 OSS (COS)")];
-                let mut sub_row = div().flex().flex_row().gap(px(6.0));
+                let sub_tabs = [
+                    (0u8, "GitHub 图床"),
+                    (1u8, "腾讯云 COS"),
+                    (2u8, "阿里云 OSS"),
+                ];
+                let mut sub_track = div()
+                    .p(px(2.5))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.bg_canvas))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0));
                 for (sid, slbl) in sub_tabs {
                     let active = self.settings_bed_tab == sid;
-                    sub_row = sub_row.child(
+                    sub_track = sub_track.child(
                         div()
                             .id(("bed-subtab", sid as usize))
                             .px(px(10.0))
-                            .py(px(4.5))
+                            .py(px(4.0))
                             .rounded(px(5.0))
-                            .bg(rgb(if active {
-                                t.bg_elevated
-                            } else {
-                                t.bg_canvas
-                            }))
-                            .border_1()
-                            .border_color(rgb(if active {
-                                t.accent
-                            } else {
-                                t.border_hairline
-                            }))
+                            .bg(rgb(if active { t.accent } else { t.bg_canvas }))
                             .text_size(px(11.0))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
@@ -10482,11 +11385,14 @@ impl EditorView {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(if active {
-                                t.text_primary
+                                0xFFFF_FFFF
                             } else {
-                                t.text_muted
+                                t.text_secondary
                             }))
                             .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(rgb(if active { t.accent } else { t.bg_hover }))
+                            })
                             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                 this.settings_bed_tab = sid;
                                 this.settings_test_status = None;
@@ -10502,23 +11408,27 @@ impl EditorView {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "仓库所有者 (Owner)",
                                     "例如 yijinglab",
+                                    IconName::Github,
                                     &self.settings_inputs.gh_owner,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "仓库名称 (Repo)",
                                     "例如 picx-images",
+                                    IconName::Folder,
                                     &self.settings_inputs.gh_repo,
+                                    false,
                                     t,
                                 ))),
                         )
@@ -10527,30 +11437,38 @@ impl EditorView {
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
-                                    "分支 (Branch)",
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "目标分支 (Branch)",
                                     "默认 main",
+                                    IconName::Settings2,
                                     &self.settings_inputs.gh_branch,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
-                                    "存储路径前缀 (Path Prefix)",
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "存储路径前缀",
                                     "例如 images",
+                                    IconName::FolderOpen,
                                     &self.settings_inputs.gh_prefix,
+                                    false,
                                     t,
                                 ))),
                         )
-                        .child(self.settings_labeled_input(
-                            "Personal Access Token (ghp_... / github_pat_...)",
-                            "需要 repo 写权限",
+                        .child(self.settings_input_field(
+                            "Personal Access Token",
+                            "需要 repo 写权限 · 已加密隐藏",
+                            IconName::Settings2,
                             &self.settings_inputs.gh_token,
+                            true,
                             t,
                         ))
-                        .child(self.settings_labeled_input(
-                            "自定义加速域名（可选，留空默认使用 raw.githubusercontent.com）",
-                            "例如 https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}",
+                        .child(self.settings_input_field(
+                            "自定义加速域名（可选）",
+                            "支持 {owner} {repo} {branch} {path} 模板",
+                            IconName::Globe,
                             &self.settings_inputs.gh_domain,
+                            false,
                             t,
                         ))
                         .into_any_element(),
@@ -10558,23 +11476,27 @@ impl EditorView {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "SecretId",
                                     "腾讯云 API 密钥 ID",
+                                    IconName::Settings2,
                                     &self.settings_inputs.cos_secret_id,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "SecretKey",
-                                    "腾讯云 API 密钥 Key",
+                                    "已掩码保护",
+                                    IconName::Settings2,
                                     &self.settings_inputs.cos_secret_key,
+                                    true,
                                     t,
                                 ))),
                         )
@@ -10583,17 +11505,21 @@ impl EditorView {
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "存储桶 Bucket（含 APPID）",
                                     "例如 icfh-imgs-1313391192",
+                                    IconName::HardDrive,
                                     &self.settings_inputs.cos_bucket,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "所属地域 Region",
-                                    "例如 ap-nanjing / ap-shanghai",
+                                    "例如 ap-nanjing",
+                                    IconName::Globe,
                                     &self.settings_inputs.cos_region,
+                                    false,
                                     t,
                                 ))),
                         )
@@ -10602,17 +11528,21 @@ impl EditorView {
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "存储路径前缀",
                                     "例如 images",
+                                    IconName::Folder,
                                     &self.settings_inputs.cos_prefix,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
-                                    "自定义域名（可选）",
-                                    "留空使用默认 COS 公网域名",
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "自定义加速域名（可选）",
+                                    "留空使用默认 COS 外链",
+                                    IconName::Network,
                                     &self.settings_inputs.cos_domain,
+                                    false,
                                     t,
                                 ))),
                         )
@@ -10621,23 +11551,27 @@ impl EditorView {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "AccessKeyId",
-                                    "阿里云 RAM / OSS AccessKey ID",
+                                    "阿里云 RAM / OSS AK",
+                                    IconName::Settings2,
                                     &self.settings_inputs.oss_ak_id,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "AccessKeySecret",
-                                    "阿里云 AccessKey Secret",
+                                    "已掩码保护",
+                                    IconName::Settings2,
                                     &self.settings_inputs.oss_ak_secret,
+                                    true,
                                     t,
                                 ))),
                         )
@@ -10646,17 +11580,21 @@ impl EditorView {
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "存储桶 Bucket",
                                     "例如 my-blog-images",
+                                    IconName::HardDrive,
                                     &self.settings_inputs.oss_bucket,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "地域节点 Endpoint",
-                                    "例如 oss-cn-hangzhou.aliyuncs.com",
+                                    "oss-cn-hangzhou.aliyuncs.com",
+                                    IconName::Globe,
                                     &self.settings_inputs.oss_endpoint,
+                                    false,
                                     t,
                                 ))),
                         )
@@ -10665,25 +11603,28 @@ impl EditorView {
                                 .w_full()
                                 .flex()
                                 .flex_row()
-                                .gap(px(10.0))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
                                     "存储路径前缀",
                                     "例如 images",
+                                    IconName::Folder,
                                     &self.settings_inputs.oss_prefix,
+                                    false,
                                     t,
                                 )))
-                                .child(div().flex_1().min_w_0().child(self.settings_labeled_input(
-                                    "自定义域名（可选）",
-                                    "留空使用默认 OSS 外网域名",
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "自定义加速域名（可选）",
+                                    "留空使用默认 OSS 外链",
+                                    IconName::Network,
                                     &self.settings_inputs.oss_domain,
+                                    false,
                                     t,
                                 ))),
                         )
                         .into_any_element(),
                 };
 
-                let mut test_bar = div()
-                    .w_full()
+                let mut test_actions = div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -10691,12 +11632,16 @@ impl EditorView {
                     .child(
                         div()
                             .id("bed-test-upload")
+                            .h(px(30.0))
                             .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
+                            .rounded(px(7.0))
                             .bg(rgb(t.accent_soft_bg))
                             .border_1()
                             .border_color(rgb(t.accent))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.accent_bar))
@@ -10713,13 +11658,19 @@ impl EditorView {
                     );
                 if let Some(ref test_url) = self.settings_test_url {
                     let copy_u = test_url.clone();
-                    test_bar = test_bar.child(
+                    test_actions = test_actions.child(
                         div()
                             .id("bed-copy-test-url")
+                            .h(px(30.0))
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(5.0))
+                            .rounded(px(7.0))
                             .bg(rgb(t.emerald_soft_bg))
+                            .border_1()
+                            .border_color(rgb(t.emerald))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(t.emerald))
@@ -10729,69 +11680,261 @@ impl EditorView {
                                 this.show_toast("✓ 已复制测试上传链接", false);
                                 cx.notify();
                             }))
-                            .child("复制测试链接"),
+                            .child(Icon::new(IconName::Copy).xsmall().text_color(rgb(t.emerald)))
+                            .child("复制外链"),
                     );
                 }
 
-                let mut col = div()
+                let mut config_card = div()
                     .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .bg(rgb(t.bg_elevated))
                     .flex()
                     .flex_col()
-                    .gap(px(11.0))
+                    .overflow_hidden()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child("粘贴 / 拖入图片时的生效目标（上传失败自动回退本地）"),
-                            )
-                            .child(active_row),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
-                    .child(
-                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .bg(rgb(t.bg_frame))
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
+                            .child(sub_track)
+                            .child(if viewed_is_active {
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(t.emerald_soft_bg))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.emerald))
+                                    .child(
+                                        Icon::new(IconName::CircleCheck)
+                                            .xsmall()
+                                            .text_color(rgb(t.emerald)),
+                                    )
+                                    .child("当前已启用")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("bed-set-active-btn")
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .bg(rgb(t.bg_elevated))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.accent_bar))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                        this.settings.image_bed_provider = viewed_provider;
+                                        this.save_settings_with_toast(true, cx);
+                                    }))
+                                    .child("设为生效图床")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    .child(div().w_full().p(px(14.0)).child(form_fields))
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .bg(rgb(t.bg_frame))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(test_actions)
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(10.0))
                                     .text_color(rgb(t.text_muted))
-                                    .child("图床参数配置"),
-                            )
-                            .child(sub_row),
-                    )
-                    .child(form_fields)
-                    .child(test_bar);
+                                    .child("密钥仅保存在本机 settings.json"),
+                            ),
+                    );
 
                 if let Some((ref msg, is_err)) = self.settings_test_status {
-                    col = col.child(
+                    let status_icon = if is_err {
+                        IconName::CircleAlert
+                    } else {
+                        IconName::CircleCheck
+                    };
+                    let status_fg = if is_err { t.danger } else { t.emerald };
+                    config_card = config_card.child(
                         div()
                             .w_full()
-                            .p(px(9.0))
-                            .rounded(px(6.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
                             .bg(rgb(if is_err {
                                 t.danger_bg
                             } else {
                                 t.emerald_soft_bg
                             }))
-                            .text_size(px(11.0))
-                            .line_height(px(16.5))
-                            .text_color(rgb(if is_err { t.danger } else { t.emerald }))
-                            .child(StyledText::new(msg.clone())),
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .pt(px(1.5))
+                                    .child(Icon::new(status_icon).xsmall().text_color(rgb(status_fg))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.5))
+                                    .text_color(rgb(status_fg))
+                                    .child(StyledText::new(msg.clone())),
+                            ),
                     );
                 }
 
-                col.into_any_element()
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    // 2×2 图床服务商选择网格
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_secondary))
+                                    .child("生效上传目标"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(10.0))
+                                    .child(self.settings_provider_card(
+                                        0,
+                                        ImageBedProvider::Local,
+                                        IconName::HardDrive,
+                                        "Local Assets",
+                                        "纯本地离线模式，图片直接存入文档同级 assets 目录",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_provider_card(
+                                        1,
+                                        ImageBedProvider::Github,
+                                        IconName::Github,
+                                        "GitHub REST v3",
+                                        "免服务器免费托管，原生支持 Raw 与 jsDelivr 加速",
+                                        t,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(10.0))
+                                    .child(self.settings_provider_card(
+                                        2,
+                                        ImageBedProvider::TencentCos,
+                                        IconName::Globe,
+                                        "COS XML V5 签名",
+                                        "纯 Rust V5 签名直传腾讯云 COS，国内高并发秒开",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_provider_card(
+                                        3,
+                                        ImageBedProvider::AliyunOss,
+                                        IconName::Network,
+                                        "OSS V1 HMAC 签名",
+                                        "直传阿里云 OSS / COS 对象存储，支持自定义域名",
+                                        t,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(config_card)
+                    .into_any_element()
             }
         };
+
+        let is_cloud_bed = self.settings.image_bed_provider != ImageBedProvider::Local;
+
+        let mut header_right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0));
+        if self.settings_tab == 0 {
+            header_right = header_right.child(
+                div()
+                    .id("reset-typography-btn")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .bg(rgb(t.bg_canvas))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(t.text_secondary))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        this.settings.reset_typography();
+                        this.settings_inputs.font_family.update(cx, |s, cx| {
+                            s.set_value(String::new(), &mut *window, cx)
+                        });
+                        this.apply_typography_change(cx);
+                        this.show_toast("✓ 已恢复默认排版参数", false);
+                    }))
+                    .child(Icon::new(IconName::RotateCw).xsmall().text_color(rgb(t.text_muted)))
+                    .child("恢复默认排版"),
+            );
+        }
+        header_right = header_right.child(
+            div()
+                .id("settings-close-x")
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.bg_hover)))
+                .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                    this.close_settings(window, cx);
+                }))
+                .child(Icon::new(IconName::Close).small().text_color(rgb(t.text_muted))),
+        );
 
         div()
             .id("settings-modal-backdrop")
@@ -10810,155 +11953,344 @@ impl EditorView {
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(px(720.0))
+                    .w(px(860.0))
                     .max_w_full()
-                    .rounded(px(12.0))
+                    .h(px(576.0))
+                    .rounded(px(14.0))
                     .border_1()
                     .border_color(rgb(t.border_subtle))
-                    .bg(rgb(t.bg_elevated))
+                    .bg(rgb(t.bg_canvas))
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .overflow_hidden()
                     .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
                     }))
-                    // 顶栏
+                    // 左侧导航栏（216px）
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .bg(rgb(t.bg_frame))
+                            .w(px(216.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .bg(rgb(t.bg_sidebar))
+                            .p(px(14.0))
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
                             .justify_between()
-                            .gap(px(10.0))
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon_settings_sliders(t.accent_bar))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(t.text_primary))
-                                            .child("Velo-MD 设置"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
+                                    .flex_col()
                                     .gap(px(6.0))
-                                    .child(self.settings_tab_pill(0, "排版与外观", t, cx))
-                                    .child(self.settings_tab_pill(1, "存储与临时目录", t, cx))
-                                    .child(self.settings_tab_pill(2, "图床设置", t, cx)),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-close-x")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(t.text_muted))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                                        this.close_settings(window, cx);
-                                    }))
-                                    .child("✕"),
-                            ),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
-                    // 可滚动主体（Stateful id 必须在 overflow_y_scroll 之前）
-                    .child(
-                        div()
-                            .id("settings-modal-scroll")
-                            .w_full()
-                            .max_h(px(450.0))
-                            .overflow_y_scroll()
-                            .p(px(16.0))
-                            .child(body_content),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
-                    // 底栏
-                    .child(
-                        div()
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .bg(rgb(t.bg_frame))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(t.text_muted))
-                                    .child(format!(
-                                        "当前图床：{} · 字号 {:.1}px · 行距 {:.2}× · 段距 {:.0}px",
-                                        self.settings.image_bed_provider.label(),
-                                        tm.font_size,
-                                        tm.line_height_scale,
-                                        tm.paragraph_gap
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
+                                    // 品牌头
                                     .child(
                                         div()
-                                            .id("settings-save-btn")
-                                            .h(px(28.0))
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(rgb(t.border_subtle))
-                                            .bg(rgb(t.bg_elevated))
+                                            .px(px(6.0))
+                                            .py(px(6.0))
                                             .flex()
+                                            .flex_row()
                                             .items_center()
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(t.text_primary))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                            .on_click(cx.listener(
-                                                |this, _ev: &ClickEvent, _window, cx| {
-                                                    this.save_settings_with_toast(true, cx);
-                                                    this.rebuild_all_heights();
-                                                },
-                                            ))
-                                            .child("保存配置"),
+                                            .gap(px(10.0))
+                                            .child(
+                                                img(self.app_icon.clone())
+                                                    .w(px(30.0))
+                                                    .h(px(30.0))
+                                                    .rounded(px(8.0)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(t.text_primary))
+                                                            .child("偏好设置"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(rgb(t.text_muted))
+                                                            .child("Velo-MD Studio"),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .id("settings-done-btn")
-                                            .h(px(28.0))
-                                            .px(px(14.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(t.accent))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
+                                            .mt(px(4.0))
+                                            .mb(px(6.0))
+                                            .h(px(1.0))
+                                            .w_full()
+                                            .bg(rgb(t.border_hairline)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .mb(px(2.0))
+                                            .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xFFFF_FFFF))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(
-                                                |this, _ev: &ClickEvent, window, cx| {
-                                                    this.close_settings(window, cx);
-                                                },
-                                            ))
-                                            .child("完成并关闭 (Esc)"),
+                                            .text_color(rgb(t.text_muted))
+                                            .child("配置分类"),
+                                    )
+                                    .child(self.settings_nav_item(
+                                        0,
+                                        IconName::Palette,
+                                        "外观与排版",
+                                        "主题 · 字体 · 阅读韵律",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_nav_item(
+                                        1,
+                                        IconName::HardDrive,
+                                        "存储与缓存",
+                                        "临时目录 · 磁盘缓存",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_nav_item(
+                                        2,
+                                        IconName::Globe,
+                                        "云端图床",
+                                        "GitHub · COS · OSS",
+                                        t,
+                                        cx,
+                                    )),
+                            )
+                            // 左栏底部实时状态卡
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(10.0))
+                                    .rounded(px(9.0))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
+                                    .bg(rgb(t.bg_elevated))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(rgb(if is_cloud_bed {
+                                                                t.emerald
+                                                            } else {
+                                                                t.text_muted
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(rgb(t.text_muted))
+                                                            .child("图床"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if is_cloud_bed {
+                                                        t.emerald
+                                                    } else {
+                                                        t.text_secondary
+                                                    }))
+                                                    .child(self.settings.image_bed_provider.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_muted))
+                                                    .child("排版"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .child(format!(
+                                                        "{:.1}px · {:.2}× · {:.0}px",
+                                                        tm.font_size,
+                                                        tm.line_height_scale,
+                                                        tm.paragraph_gap
+                                                    )),
+                                            ),
+                                    )
+                                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(t.text_muted))
+                                            .child("快捷键 Ctrl+, 随时呼出"),
+                                    ),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
+                    // 右侧主配置区
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(rgb(t.bg_canvas))
+                            .flex()
+                            .flex_col()
+                            // 右栏顶栏
+                            .child(
+                                div()
+                                    .h(px(58.0))
+                                    .flex_shrink_0()
+                                    .px(px(22.0))
+                                    .bg(rgb(t.bg_elevated))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(t.text_primary))
+                                                    .child(page_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.text_muted))
+                                                    .child(page_desc),
+                                            ),
+                                    )
+                                    .child(header_right),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            // 右栏可滚动主体（Stateful id 必须在 overflow_y_scroll 之前）
+                            .child(
+                                div()
+                                    .id("settings-modal-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .px(px(22.0))
+                                    .py(px(18.0))
+                                    .child(body_content),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                            // 右栏底栏
+                            .child(
+                                div()
+                                    .h(px(50.0))
+                                    .flex_shrink_0()
+                                    .px(px(22.0))
+                                    .bg(rgb(t.bg_elevated))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                Icon::new(IconName::CircleCheck)
+                                                    .xsmall()
+                                                    .text_color(rgb(t.emerald)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_muted))
+                                                    .child("所有修改实时生效并自动持久化至本机配置"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-save-btn")
+                                                    .h(px(30.0))
+                                                    .px(px(13.0))
+                                                    .rounded(px(7.0))
+                                                    .border_1()
+                                                    .border_color(rgb(t.border_subtle))
+                                                    .bg(rgb(t.bg_canvas))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(t.text_primary))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_click(cx.listener(
+                                                        |this, _ev: &ClickEvent, _window, cx| {
+                                                            this.save_settings_with_toast(true, cx);
+                                                            this.rebuild_all_heights();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        Icon::new(IconName::Check)
+                                                            .xsmall()
+                                                            .text_color(rgb(t.text_secondary)),
+                                                    )
+                                                    .child("保存配置"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-done-btn")
+                                                    .h(px(30.0))
+                                                    .px(px(16.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(rgb(t.accent))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFFFF_FFFF))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        |this, _ev: &ClickEvent, window, cx| {
+                                                            this.close_settings(window, cx);
+                                                        },
+                                                    ))
+                                                    .child("完成 (Esc)"),
+                                            ),
                                     ),
                             ),
                     ),
@@ -11981,11 +13313,18 @@ fn text_may_contain_heading(s: &str) -> bool {
 fn make_setting_input(
     initial: &str,
     placeholder: &'static str,
+    is_secret: bool,
     window: &mut Window,
     cx: &mut Context<EditorView>,
-) -> Entity<TextareaState> {
+) -> Entity<InputState> {
     let init = initial.to_owned();
-    let entity = cx.new(|cx| TextareaState::new(&mut *window, cx).placeholder(placeholder));
+    let entity = cx.new(|cx| {
+        let mut state = InputState::new(&mut *window, cx).placeholder(placeholder);
+        if is_secret {
+            state = state.masked(true);
+        }
+        state
+    });
     if !init.is_empty() {
         entity.update(cx, |s, cx| s.set_value(init, &mut *window, cx));
     }
@@ -12001,58 +13340,100 @@ fn build_settings_inputs(
         font_family: make_setting_input(
             &s.font_family,
             "留空为系统默认字体，例如 Microsoft YaHei / LXGW WenKai",
+            false,
             window,
             cx,
         ),
         temp_dir: make_setting_input(
             &s.custom_temp_dir,
             "留空使用操作系统默认临时目录",
+            false,
             window,
             cx,
         ),
-        gh_owner: make_setting_input(&s.github.owner, "GitHub 用户名或组织名", window, cx),
-        gh_repo: make_setting_input(&s.github.repo, "图床仓库名", window, cx),
-        gh_branch: make_setting_input(&s.github.branch, "main", window, cx),
-        gh_token: make_setting_input(&s.github.token, "ghp_... 或 github_pat_...", window, cx),
-        gh_prefix: make_setting_input(&s.github.path_prefix, "images", window, cx),
+        gh_owner: make_setting_input(&s.github.owner, "GitHub 用户名或组织名", false, window, cx),
+        gh_repo: make_setting_input(&s.github.repo, "图床仓库名", false, window, cx),
+        gh_branch: make_setting_input(&s.github.branch, "main", false, window, cx),
+        gh_token: make_setting_input(
+            &s.github.token,
+            "ghp_... 或 github_pat_...",
+            true,
+            window,
+            cx,
+        ),
+        gh_prefix: make_setting_input(&s.github.path_prefix, "images", false, window, cx),
         gh_domain: make_setting_input(
             &s.github.custom_domain,
             "可选，如 https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}",
+            false,
             window,
             cx,
         ),
-        cos_secret_id: make_setting_input(&s.tencent_cos.secret_id, "AKID...", window, cx),
-        cos_secret_key: make_setting_input(&s.tencent_cos.secret_key, "SecretKey", window, cx),
+        cos_secret_id: make_setting_input(
+            &s.tencent_cos.secret_id,
+            "AKID...",
+            false,
+            window,
+            cx,
+        ),
+        cos_secret_key: make_setting_input(
+            &s.tencent_cos.secret_key,
+            "SecretKey",
+            true,
+            window,
+            cx,
+        ),
         cos_bucket: make_setting_input(
             &s.tencent_cos.bucket,
             "examplebucket-1250000000",
+            false,
             window,
             cx,
         ),
-        cos_region: make_setting_input(&s.tencent_cos.region, "ap-nanjing", window, cx),
-        cos_prefix: make_setting_input(&s.tencent_cos.path_prefix, "images", window, cx),
-        cos_domain: make_setting_input(&s.tencent_cos.custom_domain, "可选自定义域名", window, cx),
-        oss_ak_id: make_setting_input(&s.aliyun_oss.access_key_id, "LTAI...", window, cx),
+        cos_region: make_setting_input(&s.tencent_cos.region, "ap-nanjing", false, window, cx),
+        cos_prefix: make_setting_input(&s.tencent_cos.path_prefix, "images", false, window, cx),
+        cos_domain: make_setting_input(
+            &s.tencent_cos.custom_domain,
+            "可选自定义域名",
+            false,
+            window,
+            cx,
+        ),
+        oss_ak_id: make_setting_input(
+            &s.aliyun_oss.access_key_id,
+            "LTAI...",
+            false,
+            window,
+            cx,
+        ),
         oss_ak_secret: make_setting_input(
             &s.aliyun_oss.access_key_secret,
             "AccessKeySecret",
+            true,
             window,
             cx,
         ),
-        oss_bucket: make_setting_input(&s.aliyun_oss.bucket, "my-bucket", window, cx),
+        oss_bucket: make_setting_input(&s.aliyun_oss.bucket, "my-bucket", false, window, cx),
         oss_endpoint: make_setting_input(
             &s.aliyun_oss.endpoint,
             "oss-cn-hangzhou.aliyuncs.com",
+            false,
             window,
             cx,
         ),
-        oss_prefix: make_setting_input(&s.aliyun_oss.path_prefix, "images", window, cx),
-        oss_domain: make_setting_input(&s.aliyun_oss.custom_domain, "可选自定义域名", window, cx),
+        oss_prefix: make_setting_input(&s.aliyun_oss.path_prefix, "images", false, window, cx),
+        oss_domain: make_setting_input(
+            &s.aliyun_oss.custom_domain,
+            "可选自定义域名",
+            false,
+            window,
+            cx,
+        ),
     }
 }
 
 fn set_input_if_diff(
-    ent: &Entity<TextareaState>,
+    ent: &Entity<InputState>,
     val: &str,
     window: &mut Window,
     cx: &mut Context<EditorView>,
@@ -12097,7 +13478,7 @@ fn sync_inputs_from_settings(
 }
 
 fn sync_single_line_input(
-    entity: &Entity<TextareaState>,
+    entity: &Entity<InputState>,
     target: &mut String,
     window: &mut Window,
     cx: &mut Context<EditorView>,
