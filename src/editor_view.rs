@@ -3509,7 +3509,7 @@ impl EditorView {
                         div()
                             .text_size(px(13.5))
                             .text_color(rgb(t.text_secondary))
-                            .child("Rust · GPUI · Ropey · Typst — 50MB 级流式 Markdown 与公式创作工作台"),
+                            .child("Rust构建的高性能流式Markdown创作工作台"),
                     )
                     .child(
                         div()
@@ -9300,7 +9300,7 @@ impl EditorView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb(t.text_secondary))
-                                    .child("50MB 级高性能桌面 Markdown 与 Typst 数学公式编辑器"),
+                                    .child("高性能桌面Markdown编辑器"),
                             )
                             .child(
                                 div()
