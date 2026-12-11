@@ -901,7 +901,7 @@ impl<'a> JsonParser<'a> {
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code)
-                            && self.src.get(self.pos..self.pos + 2) == Some(b"\\u")
+                            && self.src[self.pos..].starts_with(b"\\u")
                         {
                             self.pos += 2;
                             let low = self.parse_hex4()?;

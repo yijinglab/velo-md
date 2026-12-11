@@ -10796,11 +10796,14 @@ impl EditorView {
         div()
             .id("settings-modal-backdrop")
             .absolute()
-            .inset_0()
-            .bg(rgba(0x090A_12C8))
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(t.backdrop_rgba))
             .flex()
             .items_center()
             .justify_center()
+            .p(px(24.0))
             .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
                 this.close_settings(window, cx);
             }))
@@ -10808,7 +10811,7 @@ impl EditorView {
                 div()
                     .id("settings-modal-card")
                     .w(px(720.0))
-                    .max_w(px(760.0))
+                    .max_w_full()
                     .rounded(px(12.0))
                     .border_1()
                     .border_color(rgb(t.border_subtle))
@@ -11982,7 +11985,7 @@ fn make_setting_input(
     cx: &mut Context<EditorView>,
 ) -> Entity<TextareaState> {
     let init = initial.to_owned();
-    let entity = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder));
+    let entity = cx.new(|cx| TextareaState::new(&mut *window, cx).placeholder(placeholder));
     if !init.is_empty() {
         entity.update(cx, |s, cx| s.set_value(init, &mut *window, cx));
     }

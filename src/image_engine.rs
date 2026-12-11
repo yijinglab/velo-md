@@ -695,9 +695,13 @@ fn ensure_remote_cached_file(url: &str) -> Result<PathBuf, String> {
         )
         .set("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
         .call()
-        .map_err(|err| match err {
-            ureq::Error::Status(code, _) => format!("网络图片请求返回 HTTP {code}: {url}"),
-            ureq::Error::Transport(t) => format!("拉取网络图片失败: {t}"),
+        .map_err(|err| {
+            #[allow(unreachable_patterns)]
+            match err {
+                ureq::Error::Status(code, _) => format!("网络图片请求返回 HTTP {code}: {url}"),
+                ureq::Error::Transport(t) => format!("拉取网络图片失败: {t}"),
+                other => format!("拉取网络图片失败: {other}"),
+            }
         })?;
 
     let content_type = resp.content_type().to_ascii_lowercase();

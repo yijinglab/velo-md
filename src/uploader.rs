@@ -140,6 +140,7 @@ fn percent_encode_unreserved(s: &str) -> String {
 }
 
 fn format_ureq_error(provider: &str, err: ureq::Error) -> String {
+    #[allow(unreachable_patterns)]
     match err {
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
@@ -156,6 +157,7 @@ fn format_ureq_error(provider: &str, err: ureq::Error) -> String {
             }
         }
         ureq::Error::Transport(t) => format!("{provider} 网络连接失败: {t}"),
+        other => format!("{provider} 请求失败: {other}"),
     }
 }
 

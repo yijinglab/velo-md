@@ -31,13 +31,46 @@ jobs:
           shared-key: "gpui-typst-v1"
 
       - name: Step 1 - Fast Type & Borrow Check
-        run: cargo check --release
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo check --release 2>&1 | tee step1.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            MSG=$(tail -n 140 step1.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
+            echo "::error title=Step 1 failed (${{ matrix.os }}) rc=${rc}::${MSG}"
+            exit "$rc"
+          fi
+          rm -f step1.log
 
       - name: Step 2 - Red-Team Unit Tests (4096B Cap, UTF-8 Boundary, Rope Diff)
-        run: cargo test --release -- --nocapture
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo test --release -- --nocapture 2>&1 | tee step2.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            MSG=$(tail -n 140 step2.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
+            echo "::error title=Step 2 failed (${{ matrix.os }}) rc=${rc}::${MSG}"
+            exit "$rc"
+          fi
+          rm -f step2.log
 
       - name: Step 3 - Build Release Binary
-        run: cargo build --release
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          cargo build --release 2>&1 | tee step3.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            MSG=$(tail -n 140 step3.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
+            echo "::error title=Step 3 failed (${{ matrix.os }}) rc=${rc}::${MSG}"
+            exit "$rc"
+          fi
+          rm -f step3.log
 
       - name: Step 4 - Headless 50MB Benchmark Gate
         shell: bash
