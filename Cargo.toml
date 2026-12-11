@@ -1,9 +1,9 @@
 [package]
 name = "velo-md"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "50MB 级 Markdown 编辑器：Rust + GPUI + Ropey + Typst"
+description = "高性能桌面 Markdown 编辑器：Rust + GPUI + Ropey + Typst"
 repository = "https://github.com/yijinglab/velo-md"
 
 [dependencies]

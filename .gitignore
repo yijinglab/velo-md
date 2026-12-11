@@ -5,3 +5,9 @@
 
 # WorkBuddy 本地工作区数据（记忆、缓存等），不随仓库发布
 /.workbuddy-ai/
+
+# 本地架构文档与设计参考稿，不随仓库推送
+/docs/
+/AGENTS.md
+/PLAN.md
+/velo_md_ui_reference_gpui_spec_demo.html

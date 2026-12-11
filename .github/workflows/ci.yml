@@ -3,7 +3,12 @@ name: Cloud Build & Red-Team Gates
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -142,9 +147,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.yijinglab.velo-md</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>1.0.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>1.0.0</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleExecutable</key>
@@ -195,12 +200,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-out
-          if [ -f dist/Velo-MD-macOS/Velo-MD-macOS.zip ]; then
-            cp dist/Velo-MD-macOS/Velo-MD-macOS.zip release-out/Velo-MD-macOS.zip
+          MAC_ZIP=$(find dist/Velo-MD-macOS -name "Velo-MD-macOS.zip" | head -n 1 || true)
+          if [ -n "${MAC_ZIP}" ] && [ -f "${MAC_ZIP}" ]; then
+            cp "${MAC_ZIP}" release-out/Velo-MD-macOS.zip
           fi
-          if [ -f dist/Velo-MD-Windows/velo-md.exe ]; then
-            cp dist/Velo-MD-Windows/velo-md.exe release-out/velo-md.exe
-            (cd dist/Velo-MD-Windows && zip -r ../../release-out/Velo-MD-Windows.zip velo-md.exe)
+          WIN_EXE=$(find dist/Velo-MD-Windows -name "velo-md.exe" | head -n 1 || true)
+          if [ -n "${WIN_EXE}" ] && [ -f "${WIN_EXE}" ]; then
+            cp "${WIN_EXE}" release-out/velo-md.exe
+            (cd release-out && zip -q Velo-MD-Windows.zip velo-md.exe)
           fi
           ls -lh release-out/
 
@@ -210,7 +217,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          RELEASE_TITLE="Release ${GITHUB_REF_NAME/#v/V}"
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release delete "${GITHUB_REF_NAME}" --yes --repo "${GITHUB_REPOSITORY}"
+          fi
           gh release create "${GITHUB_REF_NAME}" release-out/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "Velo-MD ${GITHUB_REF_NAME}" \
+            --target "${GITHUB_SHA}" \
+            --title "${RELEASE_TITLE}" \
             --generate-notes

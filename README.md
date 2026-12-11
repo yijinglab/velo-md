@@ -1,104 +1,153 @@
 <p align="center">
   <img src="assets/logo.png" width="112" alt="Velo-MD Logo" />
 </p>
-<h1 align="center">Velo-MD</h1>
+<h1 align="center">Velo-MD v1.0</h1>
 
 <p align="center">
-  一个用 <strong>Rust + GPUI + Ropey + Typst</strong> 打造的 50MB 级高性能 Markdown 与数学公式编辑器
+  <strong>Rust 构建的高性能流式 Markdown 创作工作台</strong>
 </p>
 
-目标是「**50MB 文档秒开、120Hz 满帧滚动、点击任意段落原地改源码、印刷级公式毫秒渲染**」。
-
-设计规格见 [`PLAN.md`](PLAN.md)，系统级约束见 [`AGENTS.md`](AGENTS.md)，
-UI 视觉规格见 [`docs/ui-reference.html`](docs/ui-reference.html)。
+<p align="center">
+  <a href="https://github.com/yijinglab/velo-md/releases"><img src="https://img.shields.io/badge/Release-V1.0-6366F1?style=flat-square" alt="Release V1.0" /></a>
+  <a href="https://github.com/yijinglab/velo-md/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yijinglab/velo-md/ci.yml?branch=main&style=flat-square&label=CI%20%26%2050MB%20Gate" alt="CI Status" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-10B981?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20GPUI%20%2B%20Ropey%20%2B%20Typst-4F46E5?style=flat-square" alt="Engine" />
+  <img src="https://img.shields.io/badge/License-Apache--2.0-64748B?style=flat-square" alt="License" />
+</p>
 
 ---
 
-## 核心能力矩阵
+**Velo-MD** 是一款由 **Rust + GPUI + Ropey + Typst** 原生驱动的高性能桌面 Markdown 编辑器，追求「**50MB 超大文档毫秒秒开、120Hz 满帧虚拟滚动、所见即所得块级流式写作、印刷级数学公式渲染、全场景本地与云端图床一体化**」。
 
-| 能力 | 状态 | 说明 |
+---
+
+## 下载与安装（Release V1.0）
+
+前往 [GitHub Releases](https://github.com/yijinglab/velo-md/releases) 下载对应平台的预编译发布包（零运行时依赖，开箱即用）：
+
+| 平台 | 发布包 | 说明 |
 |---|---|---|
-| 50MB / 50 万块文档秒开（`mmap` + 并行 UTF-8 + 单趟 SIMD 索引） | ✅ | 75–93ms（门禁 120ms），驻留内存 < 90 MiB |
-| 块级虚拟滚动 + 1:1 增量自适应行高 | ✅ | 大小文档统一多行排版，编辑/插块 O(1) 局部刷新行高与大纲 |
-| 点击任意块原地切源码卡片，`Esc` 写回 / `Ctrl+Enter` 续写下块 | ✅ | 自适应高度编辑卡片，原生承接 Windows / macOS 中日韩 IME |
-| 局部 Rope 写回 + 16B 连续偏移平移 + 4096B 硬上限二次切分 | ✅ | 第 30 万块 1,000 次随机中英文/Emoji 改写中位数 < 1ms |
-| 块级撤销 / 重做（含拆分块与删除块的成组还原） | ✅ | 修订号精确脏标记，撤销回保存点自动变干净 |
-| 原子保存（`.tmp` → `sync_all` → `rename`）+ 脏文档保护条 | ✅ | 崩溃不损原文件，切换文稿前非阻塞提示保存 / 放弃 / 取消 |
-| 视口级多行富文本排版（`parse_rich_block` + 128 项 AST 缓存） | ✅ | H1–H6、原生折行 `StyledText`、列表、可点击任务框、GFM 表格、引用块、分割线 |
-| 围栏代码块完整卡片 + 一键复制 | ✅ | 语言标签 + 行数统计 + 剪贴板写入与即时状态反馈 |
-| Typst 内存异步公式引擎 + 主题感知 + `\textcolor` 带色公式 | ✅ | `OnceLock` 静态字体册、同步 LRU 零闪烁快路径、并发限流与滚屏防风暴 |
-| 双击公式 / 点 `🔍 2x` 打开 2x Retina BGRA 放大灯箱 | ✅ | 4x 物理超采样锐度检验 + 一键复制 LaTeX / 跳转源码编辑 |
-| 顶栏实时 240 帧 `p99` 性能探针 HUD | ✅ | 实时展示冷启动 Open、滚动 Frame `p99` (120Hz) 与 Typst Cold/LRU 耗时 |
-| 双主题（暗黑极客 / 暖白纸感）+ 专注模式（Zen Mode） | ✅ | 欢迎页内置 4 入口（打开 / 新建 / 交互演示文稿 / 50MB 压测） |
-| 侧栏大纲跳转 + 50MB 极速跳行（含 4096B 硬切区直达）+ 全文搜索 | ✅ | 大小写不敏感全文搜索，`Enter` / `Shift+Enter` 定位命中块 |
-| 打 `v*` tag 自动发布双平台二进制 | ✅ | GitHub Actions `windows-latest` & `macos-latest` 矩阵自动构建 |
+| **Windows (x64)** | `Velo-MD-Windows.zip` / `velo-md.exe` | 单文件绿色可执行程序，内嵌高清应用图标与版本元数据，双击直接运行 |
+| **macOS (Apple Silicon / Universal)** | `Velo-MD-macOS.zip` | 解压得到原生 `Velo-MD.app` 应用包，拖入 `/Applications` 即可使用 |
 
-## 三条不可突破的红线
+---
 
-1. **零系统字体扫描。** 公式只通过全局 `OnceLock<SharedTypstResources>` 单例加载 `typst-assets` 内置字体，每次渲染后调用 `comemo::evict(32)` 控制缓存水位。
-2. **BGRA，不是 RGBA。** GPUI 纹理格式为 BGRA，`typst_render::render` 传入 `(window.scale_factor() * 2.0)` 后原地执行 `px.swap(0, 2)`；单测与 `--headless-bench` 均校验纯红色字形与 `\textcolor{red}{E=mc^2}` 满足 `B==0 && G==0 && R==255`。
-3. **单块 ≤ 4096 字节。** 超长无换行载荷（如 5MB 单行 Base64）在最近 `\n` 或合法 UTF-8 字符边界 `(byte & 0xC0) != 0x80` 强制切块，并以 `⚡ HARD CHUNK CAP` 卡片安全展示。
+## v1.0 核心能力矩阵
+
+| 模块 | 状态 | 核心能力说明 |
+|---|---|---|
+| **50MB 极速引擎** | ✅ | `memmap2` + 单趟 SIMD 分块 + 并行 Rope 构建；50MB / 50 万块文档 **63–69 ms** 完成加载与首屏渲染，驻留内存 `< 90 MiB` |
+| **三视图流式工作台** | ✅ | 支持 **实时预览（Live）**、**左右分栏（Split）**、**纯源码（Source）** 三模式切换（`Ctrl/Cmd + /`）与专注模式（Zen Mode） |
+| **原地块级编辑与排版** | ✅ | 点击任意段落原地切换为自适应源码卡片（原生承接中/日/韩 IME），`Esc` 写回、`Ctrl+Enter` 续写下块；支持直接粘贴多段/表格/结构化 Markdown 自动分块即时渲染 |
+| **原生菜单栏与格式工具栏** | ✅ | 统一顶部菜单（文件 / 编辑 / 段落 / 格式 / 视图 / 帮助）、可折叠快捷格式化工具栏、多窗口新建、导入文本/HTML、导出 HTML 与一键浏览器打印预览（`Ctrl+P`） |
+| **工作区文件树与实时大纲** | ✅ | 左侧三页签侧栏：**文件夹树**（`Ctrl+Shift+O`）、**多行自动折行大纲**（兼容 ATX `#` / Setext `===`/`---` / UTF-8 BOM / 过滤 YAML Frontmatter 与代码块 `#` 注释 / 编辑态实时融合草稿标题）、**性能遥测与极速跳行** |
+| **渐进式本地与网络图片引擎** | ✅ | 支持本地路径（含中文/空格/`file://`）、`data:image` Base64 及远程 `http://` / `https://` / `//` 网络图片；零解码头探测防抖动、128px→原图双阶段渐进解码、Lookahead-3 预取、32 槽单飞磁盘缓存与双击 2400px 灯箱；支持 `Ctrl+V` 直接粘贴截图/图片与拖拽插入 |
+| **印刷级 Typst 数学公式** | ✅ | 内置完整 MiTeX 0.2 运行时作用域，支持 `$...$`、`$$...$$`、`\[...\]`、`\(...\)` 与 `` ```math ``，主题感知与 `\textcolor` 带色公式，双击 / `2x` 打开 4x 超采样 Retina 放大灯箱 |
+| **双栏「偏好设置」工作台** | ✅ | 快捷键 `Ctrl/Cmd + ,` 呼出：可视化双主题切换（暗黑极客 / 暖白纸感）、自定义字体（8 款字体标本卡 + 本机任意字体）、字号（11–26px）、字重（300–700）、行高（1.15×–2.40×）、段距（0–32px）实时样张预览、自定义临时/缓存目录与磁盘缓存一键清理 |
+| **多云图床直传（纯 Rust）** | ✅ | 零 OpenSSL 依赖，原生支持 **仅本地保存**、**GitHub 图床**、**腾讯云 COS**（XML V5 签名 + 可选数据万象「网址后缀」）、**阿里云 OSS / COS**（V1 HMAC 签名 + 可选图片处理「网址后缀」）、**自定义 Web 图床**（API 地址 / POST 参数 / 可选 JSON 路径 / 请求头 / 自定义请求体）；支持密钥掩码保护与 `1×1 PNG` 一键连通性测试 |
+| **原子保存与块级撤销重做** | ✅ | `.tmp` → `sync_all` → `rename` 原子落盘防损坏、脏文档保护条、块级成组撤销/重做（精确追踪保存点）、全文查找与批量替换（`Ctrl+F` / `Ctrl+H`） |
+| **120Hz 滚动条与性能 HUD** | ✅ | 顶栏 240 帧 `p99` 实时性能探针 + 捕获期 120Hz 节流拖拽滚动条，50 万块文档自由拖拽零卡顿 |
+
+---
+
+## 多云图床与偏好设置
+
+通过顶栏设置图标、`文件 → 设置...` 或快捷键 **`Ctrl + ,`（macOS：`Cmd + ,`）** 即可打开双栏「偏好设置」工作台，所有配置自动原子持久化至本机 `settings.json`：
+
+- **外观与排版**：暗黑极客 / 暖白纸感双主题即时联动全局控件与输入框；自定义字体、字号、字重、行间距与段间距即时重算虚拟列表行高。
+- **存储与缓存**：可自定义临时与缓存根目录（用于远程图片磁盘缓存、未保存文档剪贴板图片、打印临时页与压测缓存），实时查看缓存占用并一键清理。
+- **云端图床**（粘贴 / 拖入 / 插入图片时后台静默上传并预热本地缓存无感替换外链，失败自动保留本地图片）：
+  - **GitHub 图床**：基于 Contents REST API，支持自定义域名及 `{owner}/{repo}/{branch}/{path}` 模板（如 jsDelivr）。
+  - **腾讯云 COS**：纯 Rust XML API V5 签名，自动规范化 Bucket/Region，支持自定义加速域名与可选「**网址后缀**」（如 `?imageMogr2/format/webp`、`!watermark`）。
+  - **阿里云 OSS (COS)**：纯 Rust OSS V1 HMAC-SHA1 签名，自动规范化 Endpoint，支持自定义加速域名与可选「**网址后缀**」（如 `?x-oss-process=image/format,webp`、`!watermark`）。
+  - **自定义 Web 图床**：兼容 PicGo `web-uploader`、兰空图床（LskyPro）、Chevereto、EasyImages、Cloudflare ImgBed 等任意 HTTP POST 接口；支持填写 **API 地址**、**POST 参数名**，以及可选的 **JSON 路径**（如 `data.links.url` / `0.src`，留空自动识别并补全相对路径）、**请求头**（JSON 或 `Key: Value`）、**自定义请求体**（附加 Multipart 表单字段或 `{base64}` / `{data_uri}` / `{filename}` 模板）。
+
+---
+
+## 三条不可突破的架构铁律
+
+1. **零系统字体扫描**：公式引擎仅通过全局 `OnceLock<SharedTypstResources>` 单例加载 `typst-assets` 内置字体，每次后台渲染后调用 `comemo::evict(32)` 严控内存水位。
+2. **BGRA，不是 RGBA**：GPUI 原生纹理格式为 BGRA，`typst_render::render` 传入 `(window.scale_factor() * 2.0)` 超采样后原地执行 `px.swap(0, 2)` 转换；单测与 `--headless-bench` 强制校验 `\textcolor{red}{E=mc^2}` 满足 `B==0 && G==0 && R==255`。
+3. **单块 ≤ 4096 字节硬上限**：SIMD 分块扫描器除识别段落空行外，任何超过 `4096B` 的单块必须在窗口内最近 `\n` 或合法 UTF-8 字符边界 `(byte & 0xC0) != 0x80` 强制切块，并以 `⚡ HARD CHUNK CAP` 卡片安全渲染，彻底杜绝超长 Base64 拖垮 UI。
+
+---
 
 ## 快捷键与交互指南
 
-| 操作 | 效果 |
+| 快捷键 / 操作 | 功能说明 |
 |---|---|
-| 单击任意段落 / 预览态 `Enter` | 原地切换为源码编辑卡片 |
-| `Esc` / 点击「完成」/ 点击画布空白 | 局部写回 Rope 并恢复预览态与全局焦点 |
-| `Ctrl/Cmd + Enter` | 写回当前块并在下方无缝新建并聚焦下一段 |
-| 双击公式 / 点击公式卡片 `🔍 2x` | 打开 2x Retina 高分屏 BGRA 放大灯箱 |
-| 点击任务框 `☐` / `☑` | 原地切换任务完成状态（支持 `Ctrl/Cmd + Z` 撤销） |
-| `↑` / `↓`（预览态） | 上下选中段落并平滑滚动 |
-| `Ctrl/Cmd + F` | 打开全文搜索（`Enter` 下一处，`Shift+Enter` 上一处，`Esc` 关闭） |
-| `Ctrl/Cmd + S` / `Shift + S` | 原子保存 / 另存为 |
-| `Ctrl/Cmd + O` / `N` | 打开本地 Markdown / 新建空白文稿 |
-| `Ctrl/Cmd + Z` / `Shift + Z` (`Y`) | 块级撤销 / 重做 |
-| `Ctrl/Cmd + \` | 折叠 / 展开左侧大纲与压测跳行栏 |
+| 单击段落 / 预览态 `Enter` | 原地切换为源码编辑卡片 |
+| `Esc` / 点击「完成」/ 点击画布空白 | 局部写回 Rope 并恢复富文本预览 |
+| `Ctrl/Cmd + Enter` | 写回当前块并在下方新建并聚焦下一段 |
+| `Ctrl/Cmd + V` | 剪贴板含截图/图片文件时直接落盘（或上传图床）并渲染；含多段/表格 Markdown 时即时分块渲染 |
+| 双击公式或图片 | 打开 2x Retina 公式灯箱 / 2400px 高清图片灯箱 |
+| 点击任务框 `☐` / `☑` | 原地切换待办状态（支持撤销） |
+| `Ctrl/Cmd + ,` | 打开 / 关闭「偏好设置」工作台 |
+| `Ctrl/Cmd + /` | 切换视图模式（实时预览 / 左右分栏 / 纯源码） |
+| `Ctrl/Cmd + F` / `Ctrl/Cmd + H` | 全文搜索 / 全文查找与批量替换 |
+| `Ctrl/Cmd + O` / `Ctrl/Cmd + Shift + O` | 打开 Markdown 文件 / 打开本地文件夹工作区 |
+| `Ctrl/Cmd + N` / `Ctrl/Cmd + Shift + N` | 新建空白文稿 / 新建独立窗口 |
+| `Ctrl/Cmd + S` / `Ctrl/Cmd + Shift + S` | 原子保存 / 另存为 |
+| `Ctrl/Cmd + P` | 导出并打开系统浏览器打印预览 |
+| `Ctrl/Cmd + Z` / `Ctrl/Cmd + Shift + Z` (`Y`) | 块级撤销 / 重做 |
+| `Ctrl/Cmd + B` / `I` / `K` / `` ` `` | 行内加粗 / 斜体 / 链接 / 行内代码 |
+| `Ctrl/Cmd + \` | 折叠 / 展开左侧栏（文件树 / 大纲 / 指标） |
 | `Ctrl/Cmd + Shift + E` | 切换专注模式（Zen Mode） |
 | `Ctrl/Cmd + Shift + L` | 切换暗黑极客 / 暖白纸感双主题 |
-| `F1` / 顶栏 `?` | 打开快捷键速查表 |
+| `F1` | 打开快捷键与交互指南 |
 
-## 模块结构
+---
 
+## 项目模块结构
+
+```text
+build.rs            编译期图标管线：预烘焙 256×256 BGRA 品牌图标 + Windows 多尺寸 .ico 与版本元数据
+src/main.rs         应用入口：GUI / --gen-stress / --headless-bench 三种运行模式
+src/document.rs     mmap + Rope + 单趟 SIMD 分块（4096B 硬上限）+ 局部写回 + 实时大纲解析 + 交互演示文稿
+src/markdown.rs     视口级多行 Markdown 解析（parse_rich_block）+ 自定义排版度量与 CJK 行高估算器
+src/typst_engine.rs MiTeX 0.2 + Typst 0.13 内存公式管线 + BGRA 2x 超采样 + 同步 LRU + OnceLock 字体册
+src/image_engine.rs Lookahead-3 渐进式图片引擎（本地 / Data URI / 远程 ureq 单飞磁盘缓存）+ 128 MiB LRU
+src/uploader.rs     纯 Rust 多云图床引擎（GitHub / 腾讯云 COS V5 / 阿里云 OSS V1 / 自定义 Web API）
+src/settings.rs     零依赖 RFC 8259 JSON 配置编解码、原子持久化与全局线程安全临时目录管理
+src/file_io.rs      原生文件/文件夹选择、最近文件、剪贴板图片落盘、HTML/文本导入导出与打印预览
+src/formatting.rs   块级与行内 Markdown 快捷格式化引擎
+src/editor_view.rs  主窗口工作台：菜单栏 / 工具栏 / 120Hz HUD / 侧栏 / 虚拟列表 / 双栏设置 / 灯箱 / 状态栏
+src/theme.rs        暗黑极客与暖白纸感双主题设计 Token
+src/stress_gen.rs   50MB 压力测试文档生成器（50 万段落 + 5,000 公式 + 5MB 无换行 Base64）
 ```
-src/document.rs     mmap + Rope + 单趟 SIMD 分块 + 局部写回 + 增量行高估算 + 交互演示文稿
-src/markdown.rs     视口级多行 Markdown 解析（parse_rich_block）+ CJK 感知行高估算器
-src/typst_engine.rs LaTeX -> Typst（含 \textcolor）-> BGRA 位图 + 同步 LRU 查表 + OnceLock 字体册
-src/editor_view.rs  标题栏 120Hz HUD / 滚动侧栏 / 虚拟列表多行富文本 / 2x 公式灯箱 / 欢迎页 / 状态栏
-src/theme.rs        暗黑极客与暖白纸感双主题设计 token
-src/stress_gen.rs   50MB 压力测试文档生成器（50 万段落 + 5,000 矩阵公式 + 5MB 无换行 Base64）
-src/main.rs         GUI / --gen-stress / --headless-bench 三种运行模式
-```
 
-## 运行方式
+---
+
+## 从源码运行与压测
 
 ```bash
-# GUI（无参数进入欢迎启动台，可一键体验内置交互演示文稿或 50MB 压测）
+# 启动桌面 GUI（无参数进入欢迎启动台，可一键体验演示文稿或 50MB 压测）
 cargo run --release
-cargo run --release -- 50MB_stress.md
+cargo run --release -- path/to/doc.md
 
 # 生成 50MB 压力测试文档
 cargo run --release -- --gen-stress 50MB_stress.md
 
-# 云端无头基准（CI 硬门禁：加载 + 首屏富文本 + 内存 + Typst 冷/热 + BGRA 红通道）
+# 运行无头 50MB 基准门禁（加载 + 首屏富文本 + 内存 + Typst 冷/热 + BGRA 红通道）
 cargo run --release -- --headless-bench 50MB_stress.md
 ```
 
-## 验收数字（GitHub Actions，windows-latest / macos-latest）
+---
 
+## 实测基准数据（GitHub Actions `v1.0`，`windows-latest` / `macos-latest`）
+
+```text
+压测载荷        52,261,771 B（49.84 MiB）· 506,281 块 · 硬切 1,280 块
+加载 + 首屏     63.8 ms / 68.8 ms                       硬门禁 120 ms（目标 80 ms）
+驻留内存        76.1 MiB / 88.5 MiB                     硬门禁 150 MiB
+单次块级写回    中位数 < 1 ms（1,000 次随机中英文/Emoji 改写）
+公式冷渲染      1.54 ms / 0.98 ms                       硬门禁 35 ms
+公式缓存命中    0.003 ms / 0.002 ms                     硬门禁 0.5 ms
+BGRA 红通道     \textcolor{red}{E=mc^2} 校验 B==0 && G==0 && R==255 -> PASS
 ```
-载荷            52,261,771 B（49.84 MiB）· 506,281 块 · 硬切 1,280 块
-加载 + 首屏     75.1 ms / 76.1 ms                      门禁 120 ms
-驻留内存        75.6 MiB / 87.6 MiB                     门禁 150 MiB
-单次块级写回    中位数 < 1 ms（1000 次随机中英文/Emoji 改写）
-富文本解析      30 个混合块中位数 < 800 µs
-公式冷渲染      2.01 ms / 1.50 ms                       门禁 35 ms
-公式缓存命中    0.024 ms / 0.066 ms                     门禁 0.5 ms
-BGRA 红通道     \textcolor{red}{E=mc^2} 校验 B==0 && G==0 && R==255
-```
 
-## 已知边界
+---
 
-- 单文件上限 4 GiB（块偏移用 `usize`）。
-- 编辑交互采用「块级整块源码卡片」（与 Typora / Notion 块模式一致），暂不做预览态行内光标。
-- 性能单测在共享 CI Runner 上采用**预热 + 多轮取中位数**口径，日志中同步打印 `p50 / p99 / max`。
+## 开源协议
+
+本项目基于 [Apache-2.0](LICENSE) 协议开源。
