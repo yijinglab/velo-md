@@ -455,13 +455,27 @@ fn default_pasted_images_dir() -> PathBuf {
 
 // ------------------------------------------------------------------ 最近打开文件持久化
 
-fn recent_store_path() -> PathBuf {
+fn legacy_recent_store_path() -> PathBuf {
     std::env::temp_dir().join("velo-md-recent-files.txt")
 }
 
+fn recent_store_path() -> PathBuf {
+    if let Some(dir) = crate::settings::config_file_path().parent() {
+        if !dir.as_os_str().is_empty() {
+            return dir.join("recent-files.txt");
+        }
+    }
+    legacy_recent_store_path()
+}
+
 pub fn load_recent_files() -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(recent_store_path()) else {
-        return Vec::new();
+    let primary = recent_store_path();
+    let content = match fs::read_to_string(&primary) {
+        Ok(s) => s,
+        Err(_) => match fs::read_to_string(legacy_recent_store_path()) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        },
     };
     let mut out = Vec::new();
     for line in content.lines() {
@@ -503,7 +517,43 @@ fn save_recent_files(recent: &[PathBuf]) {
             text.push('\n');
         }
     }
-    let _ = fs::write(recent_store_path(), text);
+    let path = recent_store_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, text);
+}
+
+/// Linux（Wayland / X11）剪贴板 PNG 图片兜底读取：
+/// 当 `wl-copy` / `grim` / `flameshot` / `spectacle` 写入剪贴板而窗口事件未携带内联位图时，
+/// 依次尝试 `wl-paste`（Wayland）与 `xclip`（X11）提取原始 PNG，并严格校验 8 字节 PNG 魔数。
+#[cfg(target_os = "linux")]
+pub fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+
+    if has_wayland {
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .args(["--no-newline", "--type", "image/png"])
+            .output()
+        {
+            if out.status.success() && out.stdout.starts_with(PNG_SIG) {
+                return Some(out.stdout);
+            }
+        }
+    }
+    if has_x11 {
+        if let Ok(out) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+            .output()
+        {
+            if out.status.success() && out.stdout.starts_with(PNG_SIG) {
+                return Some(out.stdout);
+            }
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ 智能导入（转规范 Markdown）

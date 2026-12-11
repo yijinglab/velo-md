@@ -1,0 +1,72 @@
+# Maintainer: yijinglab <https://github.com/yijinglab/velo-md>
+pkgname=velo-md
+pkgver=1.0.1
+pkgrel=1
+pkgdesc="High-performance streaming Markdown & Typst math desktop editor (Rust + GPUI + Ropey + Typst)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/yijinglab/velo-md"
+license=('Apache-2.0')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'fontconfig'
+  'freetype2'
+  'libxcb'
+  'libx11'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'openssl'
+  'vulkan-icd-loader'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'wayland: native Wayland display support'
+  'xdg-desktop-portal: native file chooser dialogs'
+  'xdg-utils: browser print preview via xdg-open'
+  'wl-clipboard: Wayland screenshot clipboard paste fallback'
+  'xclip: X11 screenshot clipboard paste fallback'
+)
+makedepends=(
+  'cargo'
+  'pkgconf'
+  'wayland'
+  'vulkan-headers'
+  'python'
+  'python-pillow'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/yijinglab/velo-md/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')" || cargo fetch --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "target/release/velo-md" "${pkgdir}/usr/bin/velo-md"
+  install -Dm644 "packaging/linux/velo-md.desktop" "${pkgdir}/usr/share/applications/velo-md.desktop"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+
+  python - "${pkgdir}/usr/share/icons/hicolor" <<'PY'
+import os, sys
+from PIL import Image
+
+out_root = sys.argv[1]
+src = Image.open("assets/logo.png").convert("RGBA")
+resample = getattr(Image, "Resampling", Image).LANCZOS
+for sz in (32, 48, 64, 128, 256, 512):
+    d = os.path.join(out_root, f"{sz}x{sz}", "apps")
+    os.makedirs(d, exist_ok=True)
+    resized = src if src.size == (sz, sz) else src.resize((sz, sz), resample)
+    resized.save(os.path.join(d, "velo-md.png"), format="PNG", optimize=True)
+PY
+}

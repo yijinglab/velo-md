@@ -328,6 +328,9 @@ pub fn spawn_editor_window(doc: Option<Document>, cx: &mut gpui_kit::App) {
             title: Some("Velo-MD".into()),
             ..Default::default()
         }),
+        app_id: Some("velo-md".to_owned()),
+        window_min_size: Some(gpui_kit::size(gpui_kit::px(760.0), gpui_kit::px(480.0))),
+        icon: editor_view::load_window_rgba_icon(),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
@@ -373,17 +376,25 @@ fn with_commas(n: u64) -> String {
     out
 }
 
-/// 当前进程驻留内存（MiB）。取不到时返回 `None`，对应门禁降级为 SKIP 而非误判。
+/// 当前进程驻留内存（MiB）。优先读当前 `VmRSS`，取不到时回退 `VmHWM` 与 macOS/Windows 对齐。
 #[cfg(target_os = "linux")]
 fn current_rss_mib() -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut hwm: Option<f64> = None;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024.0);
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                return Some(kb / 1024.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|kb| kb / 1024.0);
         }
     }
-    None
+    hwm
 }
 
 #[cfg(target_os = "macos")]

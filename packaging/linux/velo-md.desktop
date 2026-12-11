@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Velo-MD
+GenericName=Markdown Editor
+GenericName[zh_CN]=Markdown 编辑器
+Comment=High-performance streaming Markdown & Typst math editor
+Comment[zh_CN]=Rust 构建的高性能流式 Markdown 创作工作台
+Exec=velo-md %F
+Icon=velo-md
+Terminal=false
+Categories=Office;TextEditor;Utility;Development;
+MimeType=text/markdown;text/x-markdown;text/plain;
+Keywords=markdown;md;editor;typst;latex;notes;
+StartupNotify=true
+StartupWMClass=velo-md

@@ -12,14 +12,27 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: 1
+  MACOSX_DEPLOYMENT_TARGET: "12.3"
 
 jobs:
   build-and-verify:
+    name: build-and-verify (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            label: windows-x86_64
+          - os: macos-latest
+            label: macos-universal-12.3
+          - os: ubuntu-22.04
+            label: linux-x86_64
+            linux_arch: x86_64
+          - os: ubuntu-22.04-arm
+            label: linux-aarch64
+            linux_arch: aarch64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
 
@@ -27,8 +40,39 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Install Linux System Dependencies (Wayland, X11, Vulkan, Fontconfig, OpenSSL3)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libxcb1-dev \
+            libx11-xcb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            python3-pil \
+            dpkg-dev
+
       - name: Install Rust Stable Toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS Apple Silicon & Intel Targets
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Cache Cargo Registry & Build Artifacts
         uses: Swatinem/rust-cache@v2
@@ -40,11 +84,19 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo check --release 2>&1 | tee step1.log
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.3
+            (
+              cargo check --release --target aarch64-apple-darwin &&
+              cargo check --release --target x86_64-apple-darwin
+            ) 2>&1 | tee step1.log
+          else
+            cargo check --release 2>&1 | tee step1.log
+          fi
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             MSG=$(tail -n 140 step1.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
-            echo "::error title=Step 1 failed (${{ matrix.os }}) rc=${rc}::${MSG}"
+            echo "::error title=Step 1 failed (${{ matrix.label }}) rc=${rc}::${MSG}"
             exit "$rc"
           fi
           rm -f step1.log
@@ -54,11 +106,16 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo test --release -- --nocapture 2>&1 | tee step2.log
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.3
+            cargo test --release --target aarch64-apple-darwin -- --nocapture 2>&1 | tee step2.log
+          else
+            cargo test --release -- --nocapture 2>&1 | tee step2.log
+          fi
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             MSG=$(tail -n 140 step2.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
-            echo "::error title=Step 2 failed (${{ matrix.os }}) rc=${rc}::${MSG}"
+            echo "::error title=Step 2 failed (${{ matrix.label }}) rc=${rc}::${MSG}"
             exit "$rc"
           fi
           rm -f step2.log
@@ -68,11 +125,25 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo build --release 2>&1 | tee step3.log
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.3
+            (
+              cargo build --release --target aarch64-apple-darwin &&
+              cargo build --release --target x86_64-apple-darwin &&
+              mkdir -p target/release &&
+              lipo -create \
+                -output target/release/velo-md \
+                target/aarch64-apple-darwin/release/velo-md \
+                target/x86_64-apple-darwin/release/velo-md &&
+              chmod +x target/release/velo-md
+            ) 2>&1 | tee step3.log
+          else
+            cargo build --release 2>&1 | tee step3.log
+          fi
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             MSG=$(tail -n 140 step3.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
-            echo "::error title=Step 3 failed (${{ matrix.os }}) rc=${rc}::${MSG}"
+            echo "::error title=Step 3 failed (${{ matrix.label }}) rc=${rc}::${MSG}"
             exit "$rc"
           fi
           rm -f step3.log
@@ -95,7 +166,7 @@ jobs:
 
           # 把基准输出写进 Job Summary
           {
-            echo "### Headless bench (${{ matrix.os }})"
+            echo "### Headless bench (${{ matrix.label }})"
             echo '```'
             cat bench.log
             echo '```'
@@ -106,17 +177,32 @@ jobs:
           MSG=$(awk '{gsub(/%/,"%25"); printf "%s%%0A", $0}' bench.log)
           LEVEL=notice
           if [ "$bench_rc" -ne 0 ]; then LEVEL=error; fi
-          echo "::${LEVEL} title=velo-md bench (${{ matrix.os }}) gen_rc=${gen_rc} bench_rc=${bench_rc}::${MSG}"
+          echo "::${LEVEL} title=velo-md bench (${{ matrix.label }}) gen_rc=${gen_rc} bench_rc=${bench_rc}::${MSG}"
 
           if [ "$gen_rc" -ne 0 ]; then exit "$gen_rc"; fi
           exit "$bench_rc"
 
-      - name: Step 5 - Package macOS Velo-MD.app Bundle
+      - name: Step 5 - Verify macOS 12.3+ Universal2 Binary & Package .app Bundles
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS.zip
+          PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+
+          echo "=== Verifying Universal2 architectures ==="
+          ARCHS=$(lipo -archs target/release/velo-md)
+          echo "lipo -archs: ${ARCHS}"
+          echo "${ARCHS}" | grep -qw x86_64
+          echo "${ARCHS}" | grep -qw arm64
+
+          echo "=== Verifying macOS 12.3 deployment target (LC_BUILD_VERSION) ==="
+          for slice in target/aarch64-apple-darwin/release/velo-md target/x86_64-apple-darwin/release/velo-md; do
+            echo "--- ${slice} ---"
+            vtool -show-build "${slice}" | tee /tmp/vtool.out
+            grep -qE 'minos[[:space:]]+12\.3' /tmp/vtool.out
+          done
+
+          rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS-*.zip
           mkdir -p AppIcon.iconset
           sips -z 16 16     assets/logo.png --out AppIcon.iconset/icon_16x16.png >/dev/null
           sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_16x16@2x.png >/dev/null
@@ -130,12 +216,16 @@ jobs:
           sips -z 1024 1024 assets/logo.png --out AppIcon.iconset/icon_512x512@2x.png >/dev/null
           iconutil -c icns AppIcon.iconset -o AppIcon.icns
 
-          mkdir -p Velo-MD.app/Contents/MacOS Velo-MD.app/Contents/Resources
-          cp target/release/velo-md Velo-MD.app/Contents/MacOS/velo-md
-          chmod +x Velo-MD.app/Contents/MacOS/velo-md
-          cp AppIcon.icns Velo-MD.app/Contents/Resources/AppIcon.icns
+          build_macos_bundle() {
+            local bin_path="$1"
+            local out_zip="$2"
+            rm -rf Velo-MD.app
+            mkdir -p Velo-MD.app/Contents/MacOS Velo-MD.app/Contents/Resources
+            cp "${bin_path}" Velo-MD.app/Contents/MacOS/velo-md
+            chmod +x Velo-MD.app/Contents/MacOS/velo-md
+            cp AppIcon.icns Velo-MD.app/Contents/Resources/AppIcon.icns
 
-          cat <<'EOF' > Velo-MD.app/Contents/Info.plist
+            cat <<EOF > Velo-MD.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -147,30 +237,75 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.yijinglab.velo-md</string>
             <key>CFBundleVersion</key>
-            <string>1.0.1</string>
+            <string>${PKG_VER}</string>
             <key>CFBundleShortVersionString</key>
-            <string>1.0.1</string>
+            <string>${PKG_VER}</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleExecutable</key>
             <string>velo-md</string>
             <key>CFBundleIconFile</key>
             <string>AppIcon</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.3</string>
             <key>NSHighResolutionCapable</key>
             <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Markdown Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>md</string>
+                  <string>markdown</string>
+                  <string>mdown</string>
+                  <string>mkd</string>
+                </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>net.daringfireball.markdown</string>
+                  <string>public.plain-text</string>
+                </array>
+              </dict>
+            </array>
           </dict>
           </plist>
           EOF
 
-          ditto -c -k --sequesterRsrc --keepParent Velo-MD.app Velo-MD-macOS.zip
-          ls -lh AppIcon.icns Velo-MD-macOS.zip
+            codesign --force --deep --sign - Velo-MD.app
+            codesign --verify --deep --strict Velo-MD.app
+            ditto -c -k --sequesterRsrc --keepParent Velo-MD.app "${out_zip}"
+          }
 
-      - name: Upload macOS App Bundle Artifact
+          build_macos_bundle target/release/velo-md Velo-MD-macOS-universal.zip
+          build_macos_bundle target/aarch64-apple-darwin/release/velo-md Velo-MD-macOS-arm64.zip
+          build_macos_bundle target/x86_64-apple-darwin/release/velo-md Velo-MD-macOS-x86_64.zip
+
+          ls -lh AppIcon.icns Velo-MD-macOS-*.zip
+
+      - name: Step 5 - Package Linux Portable Tarball & Debian/Ubuntu .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          file target/release/velo-md
+          ldd target/release/velo-md
+          bash packaging/linux/package-linux.sh target/release/velo-md "${{ matrix.linux_arch }}" "${PKG_VER}" dist-linux
+
+      - name: Upload macOS App Bundle Artifacts
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: Velo-MD-macOS
-          path: Velo-MD-macOS.zip
+          path: Velo-MD-macOS-*.zip
           if-no-files-found: error
 
       - name: Upload Windows Executable Artifact
@@ -181,7 +316,15 @@ jobs:
           path: target/release/velo-md.exe
           if-no-files-found: error
 
-  # 打 v* tag 时把两平台安装包发到 GitHub Releases。
+      - name: Upload Linux Packages Artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Velo-MD-Linux-${{ matrix.linux_arch }}
+          path: dist-linux/*
+          if-no-files-found: error
+
+  # 打 v* tag 时把全平台安装包发到 GitHub Releases。
   # 用 runner 自带的 gh CLI，不引入第三方 action。
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -200,15 +343,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-out
-          MAC_ZIP=$(find dist/Velo-MD-macOS -name "Velo-MD-macOS.zip" | head -n 1 || true)
-          if [ -n "${MAC_ZIP}" ] && [ -f "${MAC_ZIP}" ]; then
-            cp "${MAC_ZIP}" release-out/Velo-MD-macOS.zip
-          fi
+
+          # macOS 12.3+ (Universal2 + arm64 + x86_64)
+          for z in Velo-MD-macOS-universal.zip Velo-MD-macOS-arm64.zip Velo-MD-macOS-x86_64.zip; do
+            FOUND=$(find dist/Velo-MD-macOS -name "$z" | head -n 1 || true)
+            if [ -n "${FOUND}" ] && [ -f "${FOUND}" ]; then
+              cp "${FOUND}" "release-out/${z}"
+            fi
+          done
+
+          # Windows x64
           WIN_EXE=$(find dist/Velo-MD-Windows -name "velo-md.exe" | head -n 1 || true)
           if [ -n "${WIN_EXE}" ] && [ -f "${WIN_EXE}" ]; then
             cp "${WIN_EXE}" release-out/velo-md.exe
             (cd release-out && zip -q Velo-MD-Windows.zip velo-md.exe)
           fi
+
+          # Linux x86_64 & ARM64 (Ubuntu/Debian .deb + portable .tar.gz for Arch/Ubuntu)
+          for arch in x86_64 aarch64; do
+            if [ -d "dist/Velo-MD-Linux-${arch}" ]; then
+              find "dist/Velo-MD-Linux-${arch}" -maxdepth 2 -type f \( -name "*.tar.gz" -o -name "*.deb" \) -exec cp {} release-out/ \;
+            fi
+          done
+
           ls -lh release-out/
 
       - name: Publish to GitHub Releases

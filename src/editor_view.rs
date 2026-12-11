@@ -1238,6 +1238,49 @@ impl EditorView {
     /// 2) 流式模式下，若当前编辑块为空且粘贴的是多段/结构化 Markdown（含标题、列表、表格、分割线等），
     ///    直接写入并提交渲染，避免几百行 Markdown 挤在未提交的原始输入框里；
     /// 3) 其余纯文本仍交由 `Textarea` 原生粘贴。
+    /// Linux（Wayland / X11）剪贴板截图兜底落盘与上传（兼容 `wl-paste` / `xclip`）。
+    #[cfg(target_os = "linux")]
+    fn try_paste_linux_external_clipboard_image(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(png_bytes) = file_io::read_linux_clipboard_image_png() else {
+            return false;
+        };
+        let doc_path = self.doc.path();
+        let ws_dir = self.workspace_folder.as_deref();
+        match file_io::save_pasted_image(&png_bytes, "png", false, doc_path, ws_dir) {
+            Ok(saved) => {
+                let hint = saved
+                    .saved_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned);
+                let upload = PendingUploadItem {
+                    local_markdown_url: saved.markdown_url.clone(),
+                    local_file_path: saved.saved_path,
+                };
+                self.last_image_paste_at = Some(Instant::now());
+                self.insert_pasted_images(
+                    vec![(saved.alt, saved.markdown_url)],
+                    hint,
+                    vec![upload],
+                    window,
+                    cx,
+                );
+                true
+            }
+            Err(err) => {
+                self.last_image_paste_at = Some(Instant::now());
+                self.show_toast(format!("保存剪贴板图片失败: {err}"), true);
+                cx.notify();
+                true
+            }
+        }
+    }
+
     fn try_intercept_active_paste(
         &mut self,
         window: &mut Window,
@@ -1249,6 +1292,10 @@ impl EditorView {
             }
         }
         let Some(item) = cx.read_from_clipboard() else {
+            #[cfg(target_os = "linux")]
+            if self.try_paste_linux_external_clipboard_image(window, cx) {
+                return true;
+            }
             return false;
         };
         match self.collect_pasted_images_from_item(&item, false) {
@@ -1264,6 +1311,10 @@ impl EditorView {
                 cx.notify();
                 return true;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if item.text().is_none() && self.try_paste_linux_external_clipboard_image(window, cx) {
+            return true;
         }
 
         if let Some(ix) = self.active_block {
@@ -1305,6 +1356,10 @@ impl EditorView {
             }
         }
         let Some(item) = cx.read_from_clipboard() else {
+            #[cfg(target_os = "linux")]
+            if self.try_paste_linux_external_clipboard_image(window, cx) {
+                return;
+            }
             self.show_toast("剪贴板为空", false);
             cx.notify();
             return;
@@ -1325,6 +1380,8 @@ impl EditorView {
         }
 
         let Some(raw_text) = item.text() else {
+            #[cfg(target_os = "linux")]
+            let _ = self.try_paste_linux_external_clipboard_image(window, cx);
             return;
         };
         let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1406,6 +1463,10 @@ impl EditorView {
     fn paste_image_from_clipboard_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         let Some(item) = cx.read_from_clipboard() else {
+            #[cfg(target_os = "linux")]
+            if self.try_paste_linux_external_clipboard_image(window, cx) {
+                return;
+            }
             self.show_toast("剪贴板为空，请先截图或复制图片文件", false);
             cx.notify();
             return;
@@ -1416,6 +1477,10 @@ impl EditorView {
                 self.insert_pasted_images(images, hint, uploads, window, cx);
             }
             Ok(_) => {
+                #[cfg(target_os = "linux")]
+                if self.try_paste_linux_external_clipboard_image(window, cx) {
+                    return;
+                }
                 self.show_toast(
                     "剪贴板中未检测到图片（可直接截图或复制图片文件后按 Ctrl+V）",
                     false,
@@ -10260,9 +10325,10 @@ impl EditorView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .child(spec_kv("UI 引擎", "Rust + GPUI (gpui-kit 0.13)".to_owned(), t.text_primary, t))
+                                    .child(spec_kv("UI 引擎", "Rust + GPUI (DX11 / Metal / Vulkan)".to_owned(), t.text_primary, t))
                                     .child(spec_kv("文本底座", "memmap2 + Ropey + 4096B SIMD".to_owned(), t.emerald, t))
                                     .child(spec_kv("公式管线", "MiTeX + Typst 0.13 + BGRA8 2x".to_owned(), t.accent_bar, t))
+                                    .child(spec_kv("平台支持", "Win10+ · macOS 12.3+ · Linux x64/ARM64".to_owned(), t.text_secondary, t))
                                     .child(spec_kv("开源协议", "Apache-2.0".to_owned(), t.text_secondary, t)),
                             )
                             .child(
@@ -11248,7 +11314,30 @@ impl EditorView {
         let body_content: AnyElement = match self.settings_tab {
             // Tab 0：外观与排版
             0 => {
-                // 1) 正文字体标本 2×4 网格
+                // 1) 正文字体标本 2×4 网格（按操作系统优先呈现原生与常见安装字体）
+                #[cfg(target_os = "linux")]
+                let font_presets: [(&str, &str, &str); 8] = [
+                    ("系统默认", "跟随系统 UI", ""),
+                    ("Noto 黑体", "Linux 中文首选", "Noto Sans CJK SC"),
+                    ("思源黑体", "现代无衬线", "Source Han Sans SC"),
+                    ("文泉驿微米黑", "开源屏显黑体", "WenQuanYi Micro Hei"),
+                    ("Noto 宋体", "书刊衬线体", "Noto Serif CJK SC"),
+                    ("霞鹜文楷", "温润人文楷书", "LXGW WenKai"),
+                    ("Ubuntu", "Ubuntu 原生", "Ubuntu"),
+                    ("JetBrains Mono", "极客等宽字体", "JetBrains Mono"),
+                ];
+                #[cfg(target_os = "macos")]
+                let font_presets: [(&str, &str, &str); 8] = [
+                    ("系统默认", "跟随系统 UI", ""),
+                    ("苹方黑体", "macOS 原生", "PingFang SC"),
+                    ("冬青黑体", "日系清晰黑体", "Hiragino Sans GB"),
+                    ("华文宋体", "macOS 书刊宋体", "Songti SC"),
+                    ("霞鹜文楷", "温润人文楷书", "LXGW WenKai"),
+                    ("思源黑体", "现代无衬线", "Source Han Sans SC"),
+                    ("Inter", "西文现代几何", "Inter"),
+                    ("JetBrains Mono", "极客等宽字体", "JetBrains Mono"),
+                ];
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let font_presets: [(&str, &str, &str); 8] = [
                     ("系统默认", "跟随系统 UI", ""),
                     ("微软雅黑", "清晰屏显黑体", "Microsoft YaHei"),
@@ -13937,6 +14026,15 @@ fn load_app_icon() -> Arc<RenderImage> {
     let buffer = image::RgbaImage::from_raw(256, 256, APP_ICON_BGRA_256.to_vec())
         .expect("pre-baked 256x256 BGRA app icon must match buffer length");
     Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+}
+
+/// 还原 256×256 RGBA 窗口图标，供 Linux X11 (`_NET_WM_ICON`) 在任务栏与 Alt+Tab 中展示品牌图标。
+pub(crate) fn load_window_rgba_icon() -> Option<Arc<image::RgbaImage>> {
+    let mut rgba = APP_ICON_BGRA_256.to_vec();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(256, 256, rgba).map(Arc::new)
 }
 
 /// 把渲染好的 BGRA 位图包成 GPUI `RenderImage`，并按 2x 超采样换算自然逻辑像素尺寸。

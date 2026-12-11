@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/yijinglab/velo-md/releases"><img src="https://img.shields.io/badge/Release-V1.0.1-6366F1?style=flat-square" alt="Release V1.0.1" /></a>
   <a href="https://github.com/yijinglab/velo-md/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yijinglab/velo-md/ci.yml?branch=main&style=flat-square&label=CI%20%26%2050MB%20Gate" alt="CI Status" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-10B981?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2B%20%7C%20macOS%2012.3%2B%20%7C%20Linux%20x64%2FARM64-10B981?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20GPUI%20%2B%20Ropey%20%2B%20Typst-4F46E5?style=flat-square" alt="Engine" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-64748B?style=flat-square" alt="License" />
 </p>
@@ -25,10 +25,12 @@
 
 前往 [GitHub Releases](https://github.com/yijinglab/velo-md/releases) 下载对应平台的预编译发布包（零运行时依赖，开箱即用）：
 
-| 平台 | 发布包 | 说明 |
+| 平台与系统基线 | 发布包 | 安装与说明 |
 |---|---|---|
-| **Windows (x64)** | `Velo-MD-Windows.zip` / `velo-md.exe` | 单文件绿色可执行程序，内嵌高清应用图标与版本元数据，双击直接运行 |
-| **macOS (Apple Silicon / Universal)** | `Velo-MD-macOS.zip` | 解压得到原生 `Velo-MD.app` 应用包，拖入 `/Applications` 即可使用 |
+| **Windows 10 (1903+) / 11 (x64)** | `Velo-MD-Windows.zip` / `velo-md.exe` | 单文件绿色可执行程序（DirectX 11 硬件加速），内嵌高清应用图标与版本元数据，双击直接运行 |
+| **macOS 12.3+ Monterey 及以上（Intel & M 系列通用）** | `Velo-MD-macOS-universal.zip`（另提供 `arm64` / `x86_64` 单架构包） | 原生 Universal2（`x86_64 + arm64`）`Velo-MD.app`（Metal 硬件加速，含 ad-hoc 签名），拖入 `/Applications` 使用；首次打开如遇 Gatekeeper 提示可执行 `xattr -cr /Applications/Velo-MD.app` |
+| **Ubuntu 22.04+ / 24.04+ & Debian 12+（`x86_64` / `ARM64`）** | `velo-md_<ver>_amd64.deb` / `velo-md_<ver>_arm64.deb` | 原生 Wayland & X11 + Vulkan 硬件加速；执行 `sudo apt install ./velo-md_*_amd64.deb`（ARM64 用 `arm64.deb`）自动补全运行库并注册桌面图标与 `.md` 文件关联 |
+| **Arch Linux & Arch Linux ARM（`x86_64` / `aarch64`）** | `Velo-MD-Linux-x86_64.tar.gz` / `Velo-MD-Linux-aarch64.tar.gz` + [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) | 解压后运行 `./install.sh`（用户级 `~/.local`，免 root）或 `sudo ./install.sh --system`；也可用 `packaging/arch/PKGBUILD` 执行 `makepkg -si` 构建原生 `pacman` 包 |
 
 ---
 
