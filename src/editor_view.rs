@@ -145,12 +145,19 @@ struct SettingsInputs {
     cos_region: Entity<InputState>,
     cos_prefix: Entity<InputState>,
     cos_domain: Entity<InputState>,
+    cos_url_suffix: Entity<InputState>,
     oss_ak_id: Entity<InputState>,
     oss_ak_secret: Entity<InputState>,
     oss_bucket: Entity<InputState>,
     oss_endpoint: Entity<InputState>,
     oss_prefix: Entity<InputState>,
     oss_domain: Entity<InputState>,
+    oss_url_suffix: Entity<InputState>,
+    web_api_url: Entity<InputState>,
+    web_post_param: Entity<InputState>,
+    web_json_path: Entity<InputState>,
+    web_headers: Entity<InputState>,
+    web_body: Entity<InputState>,
 }
 
 /// 已封装给 GPUI 的文档图片纹理（含渐进式质量阶段与原始分辨率）。
@@ -345,6 +352,7 @@ impl EditorView {
         let initial_bed_tab = match app_settings.image_bed_provider {
             ImageBedProvider::TencentCos => 1,
             ImageBedProvider::AliyunOss => 2,
+            ImageBedProvider::CustomWeb => 3,
             _ => 0,
         };
         let focus_handle = cx.focus_handle();
@@ -9380,7 +9388,8 @@ impl EditorView {
         self.settings_bed_tab = match self.settings.image_bed_provider {
             ImageBedProvider::TencentCos => 1,
             ImageBedProvider::AliyunOss => 2,
-            _ => self.settings_bed_tab.min(2),
+            ImageBedProvider::CustomWeb => 3,
+            _ => self.settings_bed_tab.min(3),
         };
         self.refresh_settings_cache_stats();
         sync_inputs_from_settings(&self.settings_inputs, &self.settings, window, cx);
@@ -9444,7 +9453,8 @@ impl EditorView {
         let provider = match self.settings_bed_tab {
             0 => ImageBedProvider::Github,
             1 => ImageBedProvider::TencentCos,
-            _ => ImageBedProvider::AliyunOss,
+            2 => ImageBedProvider::AliyunOss,
+            _ => ImageBedProvider::CustomWeb,
         };
         let mut test_cfg = self.settings.clone();
         test_cfg.sanitize();
@@ -9580,6 +9590,12 @@ impl EditorView {
             cx,
         );
         sync_single_line_input(
+            &self.settings_inputs.cos_url_suffix,
+            &mut self.settings.tencent_cos.url_suffix,
+            window,
+            cx,
+        );
+        sync_single_line_input(
             &self.settings_inputs.oss_ak_id,
             &mut self.settings.aliyun_oss.access_key_id,
             window,
@@ -9612,6 +9628,42 @@ impl EditorView {
         sync_single_line_input(
             &self.settings_inputs.oss_domain,
             &mut self.settings.aliyun_oss.custom_domain,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.oss_url_suffix,
+            &mut self.settings.aliyun_oss.url_suffix,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.web_api_url,
+            &mut self.settings.custom_web.api_url,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.web_post_param,
+            &mut self.settings.custom_web.post_param,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.web_json_path,
+            &mut self.settings.custom_web.json_path,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.web_headers,
+            &mut self.settings.custom_web.custom_headers,
+            window,
+            cx,
+        );
+        sync_single_line_input(
+            &self.settings_inputs.web_body,
+            &mut self.settings.custom_web.custom_body,
             window,
             cx,
         );
@@ -10066,6 +10118,7 @@ impl EditorView {
                     ImageBedProvider::Github => this.settings_bed_tab = 0,
                     ImageBedProvider::TencentCos => this.settings_bed_tab = 1,
                     ImageBedProvider::AliyunOss => this.settings_bed_tab = 2,
+                    ImageBedProvider::CustomWeb => this.settings_bed_tab = 3,
                     ImageBedProvider::Local => {}
                 }
                 this.save_settings_with_toast(false, cx);
@@ -11351,7 +11404,8 @@ impl EditorView {
                 let viewed_provider = match self.settings_bed_tab {
                     0 => ImageBedProvider::Github,
                     1 => ImageBedProvider::TencentCos,
-                    _ => ImageBedProvider::AliyunOss,
+                    2 => ImageBedProvider::AliyunOss,
+                    _ => ImageBedProvider::CustomWeb,
                 };
                 let viewed_is_active = self.settings.image_bed_provider == viewed_provider;
 
@@ -11359,6 +11413,7 @@ impl EditorView {
                     (0u8, "GitHub 图床"),
                     (1u8, "腾讯云 COS"),
                     (2u8, "阿里云 OSS"),
+                    (3u8, "自定义 Web"),
                 ];
                 let mut sub_track = div()
                     .p(px(2.5))
@@ -11546,8 +11601,16 @@ impl EditorView {
                                     t,
                                 ))),
                         )
+                        .child(self.settings_input_field(
+                            "网址后缀（可选）",
+                            "例如 ?imageMogr2/format/webp 或 !watermark，仅拼接到外链末尾",
+                            IconName::ExternalLink,
+                            &self.settings_inputs.cos_url_suffix,
+                            false,
+                            t,
+                        ))
                         .into_any_element(),
-                    _ => div()
+                    2 => div()
                         .w_full()
                         .flex()
                         .flex_col()
@@ -11621,6 +11684,92 @@ impl EditorView {
                                     t,
                                 ))),
                         )
+                        .child(self.settings_input_field(
+                            "网址后缀（可选）",
+                            "例如 ?x-oss-process=image/format,webp 或 !watermark，仅拼接到外链末尾",
+                            IconName::ExternalLink,
+                            &self.settings_inputs.oss_url_suffix,
+                            false,
+                            t,
+                        ))
+                        .into_any_element(),
+                    _ => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "API 地址",
+                                    "必填 · POST 上传接口地址",
+                                    IconName::Globe,
+                                    &self.settings_inputs.web_api_url,
+                                    false,
+                                    t,
+                                )))
+                                .child(div().w(px(196.0)).flex_shrink_0().child(
+                                    self.settings_input_field(
+                                        "POST 参数名",
+                                        "文件字段名，默认 file",
+                                        IconName::FileText,
+                                        &self.settings_inputs.web_post_param,
+                                        false,
+                                        t,
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text_muted))
+                                        .child("可选项 · 留空按标准 Multipart 上传并自动识别响应外链"),
+                                )
+                                .child(div().flex_1().h(px(1.0)).bg(rgb(t.border_hairline))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(12.0))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "JSON 路径（可选）",
+                                    "如 data.links.url / image.url / 0.src",
+                                    IconName::SquareTerminal,
+                                    &self.settings_inputs.web_json_path,
+                                    false,
+                                    t,
+                                )))
+                                .child(div().flex_1().min_w_0().child(self.settings_input_field(
+                                    "请求头（可选）",
+                                    "JSON 对象或 Key: Value 分号分隔",
+                                    IconName::Settings2,
+                                    &self.settings_inputs.web_headers,
+                                    false,
+                                    t,
+                                ))),
+                        )
+                        .child(self.settings_input_field(
+                            "自定义请求体（可选）",
+                            "JSON 附加表单字段（如 {\"strategy_id\": 1}），或含 {base64} / {filename} 模板",
+                            IconName::FileText,
+                            &self.settings_inputs.web_body,
+                            false,
+                            t,
+                        ))
                         .into_any_element(),
                 };
 
@@ -11826,6 +11975,15 @@ impl EditorView {
                                     .text_color(rgb(t.text_secondary))
                                     .child("生效上传目标"),
                             )
+                            .child(self.settings_provider_card(
+                                0,
+                                ImageBedProvider::Local,
+                                IconName::HardDrive,
+                                "Local Assets · 离线默认",
+                                "纯本地离线模式，图片直接存入文档同级 assets 目录，零网络请求",
+                                t,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -11833,20 +11991,20 @@ impl EditorView {
                                     .flex_row()
                                     .gap(px(10.0))
                                     .child(self.settings_provider_card(
-                                        0,
-                                        ImageBedProvider::Local,
-                                        IconName::HardDrive,
-                                        "Local Assets",
-                                        "纯本地离线模式，图片直接存入文档同级 assets 目录",
-                                        t,
-                                        cx,
-                                    ))
-                                    .child(self.settings_provider_card(
                                         1,
                                         ImageBedProvider::Github,
                                         IconName::Github,
                                         "GitHub REST v3",
-                                        "免服务器免费托管，原生支持 Raw 与 jsDelivr 加速",
+                                        "免服务器托管，原生支持 Raw 与 jsDelivr 加速",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_provider_card(
+                                        2,
+                                        ImageBedProvider::TencentCos,
+                                        IconName::Globe,
+                                        "COS XML V5 签名",
+                                        "直传腾讯云 COS，支持自定义域名与网址后缀",
                                         t,
                                         cx,
                                     )),
@@ -11858,20 +12016,20 @@ impl EditorView {
                                     .flex_row()
                                     .gap(px(10.0))
                                     .child(self.settings_provider_card(
-                                        2,
-                                        ImageBedProvider::TencentCos,
-                                        IconName::Globe,
-                                        "COS XML V5 签名",
-                                        "纯 Rust V5 签名直传腾讯云 COS，国内高并发秒开",
-                                        t,
-                                        cx,
-                                    ))
-                                    .child(self.settings_provider_card(
                                         3,
                                         ImageBedProvider::AliyunOss,
                                         IconName::Network,
                                         "OSS V1 HMAC 签名",
-                                        "直传阿里云 OSS / COS 对象存储，支持自定义域名",
+                                        "直传阿里云 OSS / COS，支持自定义域名与网址后缀",
+                                        t,
+                                        cx,
+                                    ))
+                                    .child(self.settings_provider_card(
+                                        4,
+                                        ImageBedProvider::CustomWeb,
+                                        IconName::SquareTerminal,
+                                        "HTTP Multipart / JSON",
+                                        "兼容兰空 LskyPro / Chevereto / EasyImages 与任意 API",
                                         t,
                                         cx,
                                     )),
@@ -12055,7 +12213,7 @@ impl EditorView {
                                         2,
                                         IconName::Globe,
                                         "云端图床",
-                                        "GitHub · COS · OSS",
+                                        "GitHub · COS · OSS · Web",
                                         t,
                                         cx,
                                     )),
@@ -13399,6 +13557,13 @@ fn build_settings_inputs(
             window,
             cx,
         ),
+        cos_url_suffix: make_setting_input(
+            &s.tencent_cos.url_suffix,
+            "可选，如 ?imageMogr2/format/webp 或 !watermark",
+            false,
+            window,
+            cx,
+        ),
         oss_ak_id: make_setting_input(
             &s.aliyun_oss.access_key_id,
             "LTAI...",
@@ -13425,6 +13590,48 @@ fn build_settings_inputs(
         oss_domain: make_setting_input(
             &s.aliyun_oss.custom_domain,
             "可选自定义域名",
+            false,
+            window,
+            cx,
+        ),
+        oss_url_suffix: make_setting_input(
+            &s.aliyun_oss.url_suffix,
+            "可选，如 ?x-oss-process=image/format,webp 或 !watermark",
+            false,
+            window,
+            cx,
+        ),
+        web_api_url: make_setting_input(
+            &s.custom_web.api_url,
+            "https://img.example.com/api/v1/upload",
+            false,
+            window,
+            cx,
+        ),
+        web_post_param: make_setting_input(
+            &s.custom_web.post_param,
+            "file",
+            false,
+            window,
+            cx,
+        ),
+        web_json_path: make_setting_input(
+            &s.custom_web.json_path,
+            "留空自动识别，如 data.links.url / 0.src",
+            false,
+            window,
+            cx,
+        ),
+        web_headers: make_setting_input(
+            &s.custom_web.custom_headers,
+            "可选，如 {\"Authorization\": \"Bearer xxx\"}",
+            false,
+            window,
+            cx,
+        ),
+        web_body: make_setting_input(
+            &s.custom_web.custom_body,
+            "可选，如 {\"strategy_id\": 1} 或 {\"image\": \"{base64}\"}",
             false,
             window,
             cx,
@@ -13464,6 +13671,7 @@ fn sync_inputs_from_settings(
     set_input_if_diff(&inputs.cos_region, &s.tencent_cos.region, window, cx);
     set_input_if_diff(&inputs.cos_prefix, &s.tencent_cos.path_prefix, window, cx);
     set_input_if_diff(&inputs.cos_domain, &s.tencent_cos.custom_domain, window, cx);
+    set_input_if_diff(&inputs.cos_url_suffix, &s.tencent_cos.url_suffix, window, cx);
     set_input_if_diff(&inputs.oss_ak_id, &s.aliyun_oss.access_key_id, window, cx);
     set_input_if_diff(
         &inputs.oss_ak_secret,
@@ -13475,6 +13683,12 @@ fn sync_inputs_from_settings(
     set_input_if_diff(&inputs.oss_endpoint, &s.aliyun_oss.endpoint, window, cx);
     set_input_if_diff(&inputs.oss_prefix, &s.aliyun_oss.path_prefix, window, cx);
     set_input_if_diff(&inputs.oss_domain, &s.aliyun_oss.custom_domain, window, cx);
+    set_input_if_diff(&inputs.oss_url_suffix, &s.aliyun_oss.url_suffix, window, cx);
+    set_input_if_diff(&inputs.web_api_url, &s.custom_web.api_url, window, cx);
+    set_input_if_diff(&inputs.web_post_param, &s.custom_web.post_param, window, cx);
+    set_input_if_diff(&inputs.web_json_path, &s.custom_web.json_path, window, cx);
+    set_input_if_diff(&inputs.web_headers, &s.custom_web.custom_headers, window, cx);
+    set_input_if_diff(&inputs.web_body, &s.custom_web.custom_body, window, cx);
 }
 
 fn sync_single_line_input(

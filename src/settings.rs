@@ -152,6 +152,7 @@ pub enum ImageBedProvider {
     Github,
     TencentCos,
     AliyunOss,
+    CustomWeb,
 }
 
 impl ImageBedProvider {
@@ -161,6 +162,7 @@ impl ImageBedProvider {
             Self::Github => "github",
             Self::TencentCos => "tencent_cos",
             Self::AliyunOss => "aliyun_oss",
+            Self::CustomWeb => "custom_web",
         }
     }
 
@@ -169,6 +171,7 @@ impl ImageBedProvider {
             "github" => Self::Github,
             "tencent_cos" | "tencent" | "cos" => Self::TencentCos,
             "aliyun_oss" | "aliyun_cos" | "aliyun" | "oss" => Self::AliyunOss,
+            "custom_web" | "custom" | "web" | "web_uploader" => Self::CustomWeb,
             _ => Self::Local,
         }
     }
@@ -179,6 +182,7 @@ impl ImageBedProvider {
             Self::Github => "GitHub 图床",
             Self::TencentCos => "腾讯云 COS",
             Self::AliyunOss => "阿里云 OSS (COS)",
+            Self::CustomWeb => "自定义 Web",
         }
     }
 }
@@ -216,6 +220,8 @@ pub struct TencentCosConfig {
     pub region: String,
     pub path_prefix: String,
     pub custom_domain: String,
+    /// 可选网址后缀（如数据万象 `?imageMogr2/format/webp` 或样式 `!watermark`，仅拼接到外链末尾）。
+    pub url_suffix: String,
 }
 
 impl Default for TencentCosConfig {
@@ -227,6 +233,7 @@ impl Default for TencentCosConfig {
             region: String::new(),
             path_prefix: "images".to_owned(),
             custom_domain: String::new(),
+            url_suffix: String::new(),
         }
     }
 }
@@ -240,6 +247,8 @@ pub struct AliyunOssConfig {
     pub endpoint: String,
     pub path_prefix: String,
     pub custom_domain: String,
+    /// 可选网址后缀（如图片处理 `?x-oss-process=image/format,webp` 或样式 `!watermark`，仅拼接到外链末尾）。
+    pub url_suffix: String,
 }
 
 impl Default for AliyunOssConfig {
@@ -251,6 +260,34 @@ impl Default for AliyunOssConfig {
             endpoint: String::new(),
             path_prefix: "images".to_owned(),
             custom_domain: String::new(),
+            url_suffix: String::new(),
+        }
+    }
+}
+
+/// 自定义 Web 图床配置（兼容 PicGo web-uploader / LskyPro / Chevereto / EasyImages / 自定义 API）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomWebBedConfig {
+    /// 必填：HTTP(S) POST 上传 API 地址。
+    pub api_url: String,
+    /// 必填：表单文件字段名（如 `file`、`image`、`source`、`smfile`），默认 `file`。
+    pub post_param: String,
+    /// 可选：从响应 JSON 提取外链的路径（如 `data.links.url`、`image.url`、`0.src`）。
+    pub json_path: String,
+    /// 可选：自定义请求头（支持 JSON 对象 `{"Authorization":"Bearer ..."}` 或 `Key: Value; ...`）。
+    pub custom_headers: String,
+    /// 可选：自定义请求体（JSON 附加表单字段，或含 `{base64}`/`{filename}` 模板的 Raw/JSON Body）。
+    pub custom_body: String,
+}
+
+impl Default for CustomWebBedConfig {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            post_param: "file".to_owned(),
+            json_path: String::new(),
+            custom_headers: String::new(),
+            custom_body: String::new(),
         }
     }
 }
@@ -277,6 +314,7 @@ pub struct AppSettings {
     pub github: GithubBedConfig,
     pub tencent_cos: TencentCosConfig,
     pub aliyun_oss: AliyunOssConfig,
+    pub custom_web: CustomWebBedConfig,
 }
 
 impl Default for AppSettings {
@@ -293,6 +331,7 @@ impl Default for AppSettings {
             github: GithubBedConfig::default(),
             tencent_cos: TencentCosConfig::default(),
             aliyun_oss: AliyunOssConfig::default(),
+            custom_web: CustomWebBedConfig::default(),
         }
     }
 }
@@ -344,6 +383,7 @@ impl AppSettings {
         self.tencent_cos.region = self.tencent_cos.region.trim().to_owned();
         self.tencent_cos.path_prefix = self.tencent_cos.path_prefix.trim().to_owned();
         self.tencent_cos.custom_domain = self.tencent_cos.custom_domain.trim().to_owned();
+        self.tencent_cos.url_suffix = self.tencent_cos.url_suffix.trim().to_owned();
 
         self.aliyun_oss.access_key_id = self.aliyun_oss.access_key_id.trim().to_owned();
         self.aliyun_oss.access_key_secret = self.aliyun_oss.access_key_secret.trim().to_owned();
@@ -351,6 +391,16 @@ impl AppSettings {
         self.aliyun_oss.endpoint = self.aliyun_oss.endpoint.trim().to_owned();
         self.aliyun_oss.path_prefix = self.aliyun_oss.path_prefix.trim().to_owned();
         self.aliyun_oss.custom_domain = self.aliyun_oss.custom_domain.trim().to_owned();
+        self.aliyun_oss.url_suffix = self.aliyun_oss.url_suffix.trim().to_owned();
+
+        self.custom_web.api_url = self.custom_web.api_url.trim().to_owned();
+        self.custom_web.post_param = self.custom_web.post_param.trim().to_owned();
+        if self.custom_web.post_param.is_empty() {
+            self.custom_web.post_param = "file".to_owned();
+        }
+        self.custom_web.json_path = self.custom_web.json_path.trim().to_owned();
+        self.custom_web.custom_headers = self.custom_web.custom_headers.trim().to_owned();
+        self.custom_web.custom_body = self.custom_web.custom_body.trim().to_owned();
     }
 
     /// 重置排版参数为出厂默认值（保留临时目录与图床凭证）。
@@ -479,6 +529,13 @@ impl AppSettings {
             "    ",
             "custom_domain",
             &self.tencent_cos.custom_domain,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "    ",
+            "url_suffix",
+            &self.tencent_cos.url_suffix,
             false,
         );
         out.push_str("  },\n");
@@ -518,6 +575,45 @@ impl AppSettings {
             "    ",
             "custom_domain",
             &self.aliyun_oss.custom_domain,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "    ",
+            "url_suffix",
+            &self.aliyun_oss.url_suffix,
+            false,
+        );
+        out.push_str("  },\n");
+
+        out.push_str("  \"custom_web\": {\n");
+        push_kv_str(&mut out, "    ", "api_url", &self.custom_web.api_url, true);
+        push_kv_str(
+            &mut out,
+            "    ",
+            "post_param",
+            &self.custom_web.post_param,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "    ",
+            "json_path",
+            &self.custom_web.json_path,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "    ",
+            "custom_headers",
+            &self.custom_web.custom_headers,
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "    ",
+            "custom_body",
+            &self.custom_web.custom_body,
             false,
         );
         out.push_str("  }\n");
@@ -597,6 +693,9 @@ impl AppSettings {
             if let Some(s) = obj_str(cos, "custom_domain") {
                 settings.tencent_cos.custom_domain = s.to_owned();
             }
+            if let Some(s) = obj_str(cos, "url_suffix") {
+                settings.tencent_cos.url_suffix = s.to_owned();
+            }
         }
 
         if let Some(oss) = obj_map(&root, "aliyun_oss") {
@@ -617,6 +716,27 @@ impl AppSettings {
             }
             if let Some(s) = obj_str(oss, "custom_domain") {
                 settings.aliyun_oss.custom_domain = s.to_owned();
+            }
+            if let Some(s) = obj_str(oss, "url_suffix") {
+                settings.aliyun_oss.url_suffix = s.to_owned();
+            }
+        }
+
+        if let Some(web) = obj_map(&root, "custom_web") {
+            if let Some(s) = obj_str(web, "api_url") {
+                settings.custom_web.api_url = s.to_owned();
+            }
+            if let Some(s) = obj_str(web, "post_param") {
+                settings.custom_web.post_param = s.to_owned();
+            }
+            if let Some(s) = obj_str(web, "json_path") {
+                settings.custom_web.json_path = s.to_owned();
+            }
+            if let Some(s) = obj_str(web, "custom_headers") {
+                settings.custom_web.custom_headers = s.to_owned();
+            }
+            if let Some(s) = obj_str(web, "custom_body") {
+                settings.custom_web.custom_body = s.to_owned();
             }
         }
 
@@ -735,7 +855,7 @@ pub fn push_json_string(out: &mut String, s: &str) {
 
 #[derive(Debug, PartialEq)]
 #[allow(dead_code)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -780,7 +900,7 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
-fn parse_json(raw: &str) -> Result<JsonVal, &'static str> {
+pub(crate) fn parse_json(raw: &str) -> Result<JsonVal, &'static str> {
     let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let mut p = JsonParser {
         src: stripped.as_bytes(),
@@ -997,10 +1117,17 @@ mod tests {
         orig.tencent_cos.secret_key = "SK_TEST_456".to_owned();
         orig.tencent_cos.bucket = "icfh-imgs-1313391192".to_owned();
         orig.tencent_cos.region = "ap-nanjing".to_owned();
+        orig.tencent_cos.url_suffix = "?imageMogr2/format/webp".to_owned();
         orig.aliyun_oss.access_key_id = "LTAI_TEST".to_owned();
         orig.aliyun_oss.access_key_secret = "SECRET_TEST".to_owned();
         orig.aliyun_oss.bucket = "my-oss-bucket".to_owned();
         orig.aliyun_oss.endpoint = "oss-cn-hangzhou.aliyuncs.com".to_owned();
+        orig.aliyun_oss.url_suffix = "?x-oss-process=image/format,webp".to_owned();
+        orig.custom_web.api_url = "https://img.example.com/api/v1/upload".to_owned();
+        orig.custom_web.post_param = "image".to_owned();
+        orig.custom_web.json_path = "data.links.url".to_owned();
+        orig.custom_web.custom_headers = r#"{"Authorization": "Bearer tok_123"}"#.to_owned();
+        orig.custom_web.custom_body = r#"{"strategy_id": 1}"#.to_owned();
 
         let json = orig.to_json_string();
         let parsed = AppSettings::from_json_str(&json);
