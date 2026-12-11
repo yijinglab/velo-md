@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
-use gpui_kit::component::input::{Input, InputState, Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Input, InputState, MoveDown, MoveLeft, MoveRight, MoveUp, Paste, Textarea, TextareaState,
+};
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
@@ -272,6 +274,8 @@ pub struct EditorView {
     last_scale_factor: f32,
     /// 最近一次主画布预览栏的实际内容宽度（逻辑像素），供异步图片/公式回写行高复用。
     last_preview_content_w: f32,
+    /// 最近一次纯源码模式栏的实际排版宽度（逻辑像素），供无框直编与跨块折行定位复用。
+    last_source_content_w: f32,
     /// 240 帧环形缓冲区：记录 `EditorView::render` 主线程耗时（微秒），计算实时 p99。
     frame_times_us: [u32; FRAME_RING_LEN],
     frame_cursor: usize,
@@ -280,6 +284,10 @@ pub struct EditorView {
     last_math_activate: Option<(usize, String, Instant)>,
     /// 防重入时间戳：拦截 `Paste` action + `capture_key_down` + 根快捷键冒泡重复触发图片粘贴。
     last_image_paste_at: Option<Instant>,
+    /// 防重入时间戳：避免同一物理方向键同时触发 `capture_action` 与 `capture_key_down` 跨跳两块。
+    last_cross_block_nav_at: Option<Instant>,
+    /// 连续上下跨块游走时记忆的水平目标列宽（逻辑像素），经过短行或空行后保持纵向对齐。
+    vertical_goal_x: Option<(f32, Instant)>,
     /// 2x Retina 公式放大灯箱。
     formula_modal: Option<FormulaModalState>,
     /// 最近点击「复制代码」的块编号与时间戳，用于短时展示「已复制 ✓」。
@@ -413,11 +421,14 @@ impl EditorView {
             last_typst_warm_ms: None,
             last_scale_factor: window.scale_factor().clamp(1.0, 4.0),
             last_preview_content_w: COLUMN_WIDTH - 26.0,
+            last_source_content_w: SOURCE_COLUMN_WIDTH - 24.0,
             frame_times_us: [0u32; FRAME_RING_LEN],
             frame_cursor: 0,
             frame_samples: 0,
             last_math_activate: None,
             last_image_paste_at: None,
+            last_cross_block_nav_at: None,
+            vertical_goal_x: None,
             formula_modal: None,
             copied_code_block: None,
             toast: None,
@@ -1540,6 +1551,11 @@ impl EditorView {
     /// 保存：有路径直接原子写回，没有路径走另存为。返回是否成功落盘。
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open_menu = None;
+        let resume_source = if self.view_mode == ViewMode::Source {
+            self.active_block.map(|_| self.input.read(cx).cursor())
+        } else {
+            None
+        };
         self.commit_active_block(Some(window), cx);
         if self.doc.path().is_none() {
             return self.save_as(window, cx);
@@ -1553,6 +1569,15 @@ impl EditorView {
                     .and_then(|s| s.to_str())
                     .unwrap_or("文档")
                     .to_owned();
+                if let Some(cur) = resume_source {
+                    if self.doc.block_count() > 0 {
+                        let target = self
+                            .selected_block
+                            .unwrap_or(0)
+                            .min(self.doc.block_count() - 1);
+                        self.activate_block_with_cursor(target, Some(cur), window, cx);
+                    }
+                }
                 self.show_toast(format!("✓ 已原子保存至 {name}"), false);
                 cx.notify();
                 true
@@ -1617,16 +1642,27 @@ impl EditorView {
         }
     }
 
-    /// 切换三态视图模式（源码 / 分栏 / 流式）并按需重算行高。
-    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+    /// 切换三态视图模式（源码 / 分栏 / 流式）并按需提交草稿、重算行高与自动进入源码直编。
+    fn set_view_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         if self.view_mode == mode {
             cx.notify();
             return;
         }
+        let anchor = self.active_block.or(self.selected_block);
+        self.commit_active_block(Some(window), cx);
+        self.vertical_goal_x = None;
         self.view_mode = mode;
+        self.last_source_content_w = self.source_content_width(window);
         self.rebuild_all_heights();
-        cx.notify();
+        if mode == ViewMode::Source && !self.welcome && self.doc.block_count() > 0 {
+            let target = anchor
+                .unwrap_or_else(|| self.visible_window.0.load(Ordering::Relaxed))
+                .min(self.doc.block_count() - 1);
+            self.activate_block_with_cursor(target, Some(0), window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     // ------------------------------------------------------------ 快捷格式与块级排版操作
@@ -1686,11 +1722,15 @@ impl EditorView {
             let body = self.input.read(cx).value().to_string();
             match formatting::apply_block_format(&body, fmt) {
                 BlockOutcome::ModifyCurrent(next) => {
-                    let lines = next.lines().count().max(1);
-                    let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
-                    let active_h = ((lines as f32) * 21.0 + 96.0)
-                        .clamp(140.0, 620.0)
-                        .max(base_h.min(620.0));
+                    let active_h = if self.view_mode == ViewMode::Source {
+                        self.source_editor_and_row_height(ix, &next, self.last_source_content_w).1
+                    } else {
+                        let lines = next.split('\n').count().max(1);
+                        let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
+                        ((lines as f32) * 21.0 + 96.0)
+                            .clamp(140.0, 620.0)
+                            .max(base_h.min(620.0))
+                    };
                     self.input
                         .update(cx, |state, cx| state.set_value(next, &mut *window, cx));
                     self.set_item_height(ix, active_h);
@@ -1783,18 +1823,172 @@ impl EditorView {
 
     // ------------------------------------------------------------ 增量行高与 AST 缓存
 
+    /// 纯源码模式字号与行高（与用户自定义排版字号联动）。
+    fn source_metrics(&self) -> (f32, f32) {
+        let tm = self.settings.typography_metrics();
+        let font_px = (tm.body_size() - 0.5).clamp(12.0, 25.0);
+        let line_h = (font_px * 1.56).round().max(19.0);
+        (font_px, line_h)
+    }
+
+    /// 计算纯源码模式居中栏内部可用文本宽度（逻辑像素）。
+    fn source_content_width(&self, window: &Window) -> f32 {
+        let win_w = window.viewport_size().width.as_f32();
+        let sidebar_w = if self.sidebar_open && !self.zen_mode {
+            SIDEBAR_WIDTH + 1.0
+        } else {
+            0.0
+        };
+        let canvas_w = (win_w - sidebar_w - 16.0).max(260.0);
+        let col_outer = (canvas_w - 32.0).clamp(220.0, SOURCE_COLUMN_WIDTH);
+        (col_outer - 24.0).max(160.0)
+    }
+
+    /// 纯源码模式下块尾视觉留白：4096B 硬切续块零缝隙衔接，普通空行分块保留自然段距。
+    fn source_trailing_gap(&self, ix: usize) -> f32 {
+        if self.doc.hard_splits.get(ix).copied().unwrap_or(false) {
+            0.0
+        } else {
+            (self.source_metrics().1 * 0.72).round()
+        }
+    }
+
+    fn char_visual_width(ch: char, font_px: f32) -> f32 {
+        if ch == '\t' {
+            font_px * 2.4
+        } else if ch.is_ascii() {
+            font_px * 0.60
+        } else {
+            font_px * 1.05
+        }
+    }
+
+    /// 将文本按硬换行与视觉软折行切分为有效 UTF-8 字节区间（保留末尾 `\n` 产生的空行）。
+    fn source_visual_lines(text: &str, avail_w: f32, font_px: f32) -> Vec<Range<usize>> {
+        let eff_w = (avail_w * 0.94).max(48.0);
+        let mut out = Vec::new();
+        let mut line_start = 0usize;
+        for raw_line in text.split('\n') {
+            let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let line_end = line_start + trimmed.len();
+            if trimmed.is_empty() {
+                out.push(line_start..line_end);
+            } else {
+                let mut row_start = line_start;
+                let mut cur_w = 0.0f32;
+                for (rel_off, ch) in trimmed.char_indices() {
+                    let ch_w = Self::char_visual_width(ch, font_px);
+                    if cur_w + ch_w > eff_w && cur_w > 0.0 {
+                        let split_at = line_start + rel_off;
+                        out.push(row_start..split_at);
+                        row_start = split_at;
+                        cur_w = ch_w;
+                    } else {
+                        cur_w += ch_w;
+                    }
+                }
+                out.push(row_start..line_end);
+            }
+            line_start += raw_line.len() + 1;
+        }
+        if out.is_empty() {
+            out.push(0..0);
+        }
+        out
+    }
+
+    fn visual_width_of_slice(slice: &str, font_px: f32) -> f32 {
+        slice
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .map(|c| Self::char_visual_width(c, font_px))
+            .sum()
+    }
+
+    /// 给定目标视觉行与水平像素偏移 `target_x`，定位最接近的合法 UTF-8 字符边界字节偏移。
+    fn byte_offset_at_visual_x(
+        text: &str,
+        row: Range<usize>,
+        target_x: f32,
+        font_px: f32,
+    ) -> usize {
+        let start = formatting::clamp_char_boundary(text, row.start.min(text.len()));
+        let end = formatting::clamp_char_boundary(text, row.end.min(text.len())).max(start);
+        if target_x <= 0.5 || start == end {
+            return start;
+        }
+        let mut acc_w = 0.0f32;
+        for (rel_off, ch) in text[start..end].char_indices() {
+            let ch_w = Self::char_visual_width(ch, font_px);
+            if acc_w + ch_w * 0.5 >= target_x {
+                return start + rel_off;
+            }
+            acc_w += ch_w;
+        }
+        end
+    }
+
+    fn visual_row_for_cursor(vlines: &[Range<usize>], cursor: usize) -> usize {
+        for (idx, r) in vlines.iter().enumerate() {
+            if cursor < r.end {
+                return idx;
+            }
+            if cursor == r.end {
+                if idx + 1 == vlines.len() || vlines[idx + 1].start > r.end {
+                    return idx;
+                }
+            }
+        }
+        vlines.len().saturating_sub(1)
+    }
+
+    /// 计算纯源码模式下单块的 `(文本区高度, 整行含段距高度)`，非激活态与激活态共享同一套几何公式实现 0px 跳动。
+    fn source_editor_and_row_height(&self, ix: usize, text: &str, avail_w: f32) -> (f32, f32) {
+        let (font_px, line_h) = self.source_metrics();
+        let vrows = Self::source_visual_lines(text, avail_w, font_px).len().max(1);
+        let editor_h = (vrows as f32) * line_h + 6.0;
+        let gap = self.source_trailing_gap(ix);
+        let row_h = (editor_h + gap).clamp(line_h + 6.0, 4800.0);
+        (editor_h, row_h)
+    }
+
+    fn maybe_sync_source_block_height(&mut self, ix: usize, body: &str, source_w: f32) -> bool {
+        if self.active_block == Some(ix) || self.view_mode != ViewMode::Source {
+            return false;
+        }
+        let (_, target_h) = self.source_editor_and_row_height(ix, body, source_w);
+        let current = self
+            .item_sizes
+            .get(ix)
+            .map(|s| s.height.as_f32())
+            .unwrap_or(0.0);
+        if (target_h - current).abs() > 1.5 {
+            self.set_item_height(ix, target_h);
+            return true;
+        }
+        false
+    }
+
     fn display_height_for(&self, ix: usize, base_h: f32) -> f32 {
         match self.view_mode {
             ViewMode::Live => base_h,
             ViewMode::Split => (base_h * 1.18 + 14.0).max(52.0),
             ViewMode::Source => {
+                if self.doc.block_count() <= 4096 {
+                    let body = self.doc.edit_text(ix);
+                    return self
+                        .source_editor_and_row_height(ix, &body, self.last_source_content_w)
+                        .1;
+                }
+                let (_, line_h) = self.source_metrics();
+                let gap = self.source_trailing_gap(ix);
                 let lines = self
                     .doc
                     .blocks
                     .get(ix)
-                    .map(|b| (b.len() / 84).max(1))
+                    .map(|b| (b.len() / 80).max(1))
                     .unwrap_or(1);
-                (base_h.max((lines as f32) * 19.0 + 28.0)).min(3600.0)
+                ((lines as f32) * line_h + 6.0 + gap).clamp(line_h + 6.0, 4800.0)
             }
         }
     }
@@ -1818,7 +2012,12 @@ impl EditorView {
 
     fn active_height_for(&self, ix: usize, base_h: f32) -> f32 {
         let text = self.doc.edit_text(ix);
-        let lines = text.lines().count().max(1);
+        if self.view_mode == ViewMode::Source {
+            return self
+                .source_editor_and_row_height(ix, &text, self.last_source_content_w)
+                .1;
+        }
+        let lines = text.split('\n').count().max(1);
         ((lines as f32) * 21.0 + 92.0)
             .clamp(140.0, 620.0)
             .max(base_h.min(620.0))
@@ -2229,31 +2428,72 @@ impl EditorView {
     // ------------------------------------------------------------ 块级编辑与操作
 
     fn activate_block(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.vertical_goal_x = None;
+        self.activate_block_with_cursor(ix, None, window, cx);
+    }
+
+    /// 激活指定块并可选将输入光标精准定位到 `cursor_byte`（UTF-8 字节偏移）。
+    fn activate_block_with_cursor(
+        &mut self,
+        ix: usize,
+        cursor_byte: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if ix >= self.doc.block_count() {
             return;
         }
         if self.active_block == Some(ix) {
+            if let Some(pos) = cursor_byte {
+                let text = self.input.read(cx).value().to_string();
+                let clamped = formatting::clamp_char_boundary(&text, pos.min(text.len()));
+                self.input.update(cx, |state, cx| {
+                    state.set_selected_range(clamped..clamped, cx);
+                });
+            }
+            let handle = self.input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            cx.notify();
             return;
         }
-        self.commit_active_block(None, cx);
+        self.commit_active_block_with_span(None, cx);
         if ix >= self.doc.block_count() {
             return;
         }
 
         let text = self.doc.edit_text(ix);
+        let clamped_cursor =
+            cursor_byte.map(|pos| formatting::clamp_char_boundary(&text, pos.min(text.len())));
         // 若该块含公式，记录激活瞬间，用于识别用户对公式块的快速双击 -> 2x 灯箱。
-        self.last_math_activate = first_latex_in_text(&text).map(|latex| (ix, latex, Instant::now()));
+        self.last_math_activate =
+            first_latex_in_text(&text).map(|latex| (ix, latex, Instant::now()));
 
-        let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
-        let disp_h = self.display_height_for(ix, base_h);
-        let lines = text.lines().count().max(1);
-        let active_h = ((lines as f32) * 21.0 + 92.0)
-            .clamp(140.0, 620.0)
-            .max(disp_h.min(620.0));
+        let active_h = if self.view_mode == ViewMode::Source {
+            self.source_editor_and_row_height(ix, &text, self.last_source_content_w)
+                .1
+        } else {
+            let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
+            let disp_h = self.display_height_for(ix, base_h);
+            let lines = text.split('\n').count().max(1);
+            ((lines as f32) * 21.0 + 92.0)
+                .clamp(140.0, 620.0)
+                .max(disp_h.min(620.0))
+        };
+
+        let placeholder = if self.view_mode == ViewMode::Source {
+            ""
+        } else {
+            "输入 Markdown 正文、代码块或 $LaTeX$ 公式（Esc 完成，Ctrl+Enter 新建下一段）"
+        };
 
         // 用 `&mut *window` 重借用，避免 `&mut Window` 被闭包移走。
-        self.input
-            .update(cx, |state, cx| state.set_value(text, &mut *window, cx));
+        self.input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, &mut *window, cx);
+            state.set_value(text, &mut *window, cx);
+            if let Some(pos) = clamped_cursor {
+                state.set_selected_range(pos..pos, cx);
+            }
+        });
 
         self.active_block = Some(ix);
         self.selected_block = Some(ix);
@@ -2264,13 +2504,36 @@ impl EditorView {
         cx.notify();
     }
 
-    /// 写回当前激活块，保留该块原有的空行分隔符；完成后按需恢复根节点焦点。
-    fn commit_active_block(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> Option<usize> {
+    /// 写回当前激活块并返回 `(原块下标, 写回后块数)`；若正文未改动走 O(1) 零开销快路径。
+    fn commit_active_block_with_span(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, usize)> {
         let ix = self.active_block.take()?;
 
         let value = self.input.read(cx).value().to_string();
         let raw = self.doc.block_text(ix);
         let body = raw.trim_end_matches(&['\n', '\r'][..]);
+
+        // 未改动快路径：跨块上下方向键游走时零 Rope 写入、零缓存清空、零大纲重扫。
+        if value == body {
+            let disp_h = if self.view_mode == ViewMode::Source {
+                self.source_editor_and_row_height(ix, body, self.last_source_content_w)
+                    .1
+            } else {
+                let h = self.base_heights.get(ix).copied().unwrap_or(38.0);
+                self.display_height_for(ix, h)
+            };
+            self.set_item_height(ix, disp_h);
+            self.selected_block = Some(ix.min(self.doc.block_count().saturating_sub(1)));
+            if let Some(w) = window {
+                self.focus_handle.focus(w, cx);
+            }
+            cx.notify();
+            return Some((ix, 1));
+        }
+
         let separator = &raw[body.len()..];
         let new_text = if separator.is_empty() {
             format!("{value}\n\n")
@@ -2281,7 +2544,7 @@ impl EditorView {
         let maybe_heading =
             text_may_contain_heading(&raw) || text_may_contain_heading(&new_text);
 
-        if let Some(edit) = self.doc.replace_block(ix, &new_text) {
+        let new_blocks = if let Some(edit) = self.doc.replace_block(ix, &new_text) {
             self.splice_heights(ix, 1, edit.new_blocks);
             self.parsed_cache.clear();
             self.refresh_headings_after_edit(ix, 1, edit.new_blocks, maybe_heading);
@@ -2303,18 +2566,250 @@ impl EditorView {
                 ix + edit.new_blocks - 1
             };
             self.selected_block = Some(landed.min(self.doc.block_count().saturating_sub(1)));
+            edit.new_blocks
         } else {
             // 极端兜底：恢复旧高度。
             let h = self.base_heights.get(ix).copied().unwrap_or(38.0);
             let disp_h = self.display_height_for(ix, h);
             self.set_item_height(ix, disp_h);
-        }
+            1
+        };
 
         if let Some(w) = window {
             self.focus_handle.focus(w, cx);
         }
         cx.notify();
-        Some(ix)
+        Some((ix, new_blocks))
+    }
+
+    /// 写回当前激活块，保留该块原有的空行分隔符；完成后按需恢复根节点焦点。
+    fn commit_active_block(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.commit_active_block_with_span(window, cx)
+            .map(|(ix, _)| ix)
+    }
+
+    /// 仅当目标块临近或越出当前可视窗口边缘时柔和滚动，避免视口内跨块游走产生画面跳动。
+    fn ensure_block_visible_for_nav(&mut self, target_ix: usize, moving_down: bool) {
+        let v_start = self.visible_window.0.load(Ordering::Relaxed);
+        let v_end = self.visible_window.1.load(Ordering::Relaxed);
+        if moving_down {
+            if target_ix + 2 >= v_end || target_ix < v_start {
+                self.scroll_handle
+                    .scroll_to_item(target_ix, ScrollStrategy::Bottom);
+            }
+        } else if target_ix <= v_start + 1 || target_ix >= v_end {
+            self.scroll_handle
+                .scroll_to_item(target_ix, ScrollStrategy::Top);
+        }
+    }
+
+    /// 跨块上下方向键游走：
+    /// - 仅当光标位于当前块真正的第一视觉行（按 `↑`）或最后视觉行（按 `↓`）时跨块；
+    /// - 优先读取 `TextareaState::range_to_bounds` 实际排版坐标以精确支持软折行段落，
+    ///   首帧未排版（如长按连发）时回退至 `source_visual_lines` 确定性折行模型；
+    /// - IME 组合输入期间或存在选区时一律放行给输入法 / 原生文本框。
+    fn try_cross_block_vertical_move(
+        &mut self,
+        dir: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .last_cross_block_nav_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(10))
+        {
+            return true;
+        }
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+
+        let (avail_w, font_px) = if self.view_mode == ViewMode::Source {
+            (self.last_source_content_w, self.source_metrics().0)
+        } else {
+            ((self.last_preview_content_w - 40.0).max(120.0), 13.5)
+        };
+
+        let (at_boundary, col_x, at_row_end, may_split) = {
+            let state = self.input.read(cx);
+            if state.is_composing() {
+                return false;
+            }
+            let sel = state.selected_range();
+            if sel.start != sel.end {
+                return false;
+            }
+            let val = state.value().to_string();
+            let len = val.len();
+            let cursor = formatting::clamp_char_boundary(&val, sel.start.min(len));
+            let vlines = Self::source_visual_lines(&val, avail_w, font_px);
+            let row_idx = Self::visual_row_for_cursor(&vlines, cursor);
+            let row_end = vlines[row_idx].end;
+            let row_at_end = cursor >= row_end;
+            let has_blank_split = val.contains("\n\n") || val.contains("\r\n\r\n");
+
+            if let (Some(cb), Some(fb), Some(lb)) = (
+                state.range_to_bounds(&(cursor..cursor)),
+                state.range_to_bounds(&(0..0)),
+                state.range_to_bounds(&(len..len)),
+            ) {
+                let lh = state
+                    .line_height()
+                    .map(|p| p.as_f32())
+                    .unwrap_or(20.0)
+                    .max(10.0);
+                let cy = cb.origin.y.as_f32();
+                let boundary = if dir < 0 {
+                    cy <= fb.origin.y.as_f32() + lh * 0.45
+                } else {
+                    cy >= lb.origin.y.as_f32() - lh * 0.45
+                };
+                let cx_px = (cb.origin.x.as_f32() - fb.origin.x.as_f32()).max(0.0);
+                (boundary, cx_px, row_at_end, has_blank_split)
+            } else {
+                let boundary = if dir < 0 {
+                    row_idx == 0
+                } else {
+                    row_idx + 1 >= vlines.len()
+                };
+                let row_start = vlines[row_idx].start.min(cursor);
+                let cx_px = Self::visual_width_of_slice(&val[row_start..cursor], font_px);
+                (boundary, cx_px, row_at_end, has_blank_split)
+            }
+        };
+
+        if !at_boundary {
+            return false;
+        }
+        if dir < 0 && ix == 0 {
+            return false;
+        }
+        if dir > 0 && ix + 1 >= self.doc.block_count() && !may_split {
+            return false;
+        }
+
+        let goal_x = match self.vertical_goal_x {
+            Some((gx, at)) if at_row_end && at.elapsed() < Duration::from_millis(1800) => {
+                gx.max(col_x)
+            }
+            _ => col_x,
+        };
+        self.vertical_goal_x = Some((goal_x, Instant::now()));
+
+        let Some((committed_ix, new_blocks)) = self.commit_active_block_with_span(None, cx) else {
+            return false;
+        };
+        let count = self.doc.block_count();
+        if count == 0 {
+            return true;
+        }
+
+        let target_ix = if dir < 0 {
+            if committed_ix == 0 {
+                return false;
+            }
+            committed_ix - 1
+        } else {
+            let after = committed_ix + new_blocks;
+            if after >= count {
+                // 已在文档末块：恢复末块编辑态，不丢焦点。
+                let last_ix = count - 1;
+                let last_len = self.doc.edit_text(last_ix).len();
+                self.activate_block_with_cursor(last_ix, Some(last_len), window, cx);
+                self.last_cross_block_nav_at = Some(Instant::now());
+                return true;
+            }
+            after
+        };
+
+        let target_text = self.doc.edit_text(target_ix);
+        let target_vlines = Self::source_visual_lines(&target_text, avail_w, font_px);
+        let target_row = if dir < 0 {
+            target_vlines.last().cloned().unwrap_or(0..0)
+        } else {
+            target_vlines.first().cloned().unwrap_or(0..0)
+        };
+        let target_byte =
+            Self::byte_offset_at_visual_x(&target_text, target_row, goal_x, font_px);
+
+        self.ensure_block_visible_for_nav(target_ix, dir > 0);
+        self.activate_block_with_cursor(target_ix, Some(target_byte), window, cx);
+        self.last_cross_block_nav_at = Some(Instant::now());
+        true
+    }
+
+    /// 跨块左右方向键游走：在块首按 `←` 跳至上一块末尾，在块尾按 `→` 跳至下一块开头。
+    fn try_cross_block_horizontal_move(
+        &mut self,
+        dir: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.vertical_goal_x = None;
+        if self
+            .last_cross_block_nav_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(10))
+        {
+            return true;
+        }
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+
+        let at_edge = {
+            let state = self.input.read(cx);
+            if state.is_composing() {
+                return false;
+            }
+            let sel = state.selected_range();
+            if sel.start != sel.end {
+                return false;
+            }
+            if dir < 0 {
+                sel.start == 0 && ix > 0
+            } else {
+                let val = state.value();
+                sel.start == val.len()
+                    && (ix + 1 < self.doc.block_count()
+                        || val.contains("\n\n")
+                        || val.contains("\r\n\r\n"))
+            }
+        };
+        if !at_edge {
+            return false;
+        }
+
+        let Some((committed_ix, new_blocks)) = self.commit_active_block_with_span(None, cx) else {
+            return false;
+        };
+        let count = self.doc.block_count();
+        if count == 0 {
+            return true;
+        }
+
+        let (target_ix, target_byte) = if dir < 0 {
+            let prev = committed_ix.saturating_sub(1);
+            (prev, self.doc.edit_text(prev).len())
+        } else {
+            let after = committed_ix + new_blocks;
+            if after >= count {
+                let last = count - 1;
+                let end = self.doc.edit_text(last).len();
+                self.activate_block_with_cursor(last, Some(end), window, cx);
+                self.last_cross_block_nav_at = Some(Instant::now());
+                return true;
+            }
+            (after, 0)
+        };
+
+        self.ensure_block_visible_for_nav(target_ix, dir > 0);
+        self.activate_block_with_cursor(target_ix, Some(target_byte), window, cx);
+        self.last_cross_block_nav_at = Some(Instant::now());
+        true
     }
 
     /// 在 `after` 之后插入新段落块并立即进入编辑态。
@@ -2670,7 +3165,7 @@ impl EditorView {
                         } else {
                             ViewMode::Source
                         };
-                        self.set_view_mode(next, cx);
+                        self.set_view_mode(next, window, cx);
                     }
                 }
                 ("d", true) => {
@@ -2680,7 +3175,7 @@ impl EditorView {
                         } else {
                             ViewMode::Split
                         };
-                        self.set_view_mode(next, cx);
+                        self.set_view_mode(next, window, cx);
                     }
                 }
                 ("l", true) => {
@@ -3722,8 +4217,8 @@ impl EditorView {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                this.set_view_mode(mode, cx);
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                this.set_view_mode(mode, window, cx);
             }))
             .child(icon_el)
     }
@@ -4865,7 +5360,7 @@ impl EditorView {
                         self.view_mode == ViewMode::Live,
                         no_doc,
                         t,
-                        |this, _, _window, cx| this.set_view_mode(ViewMode::Live, cx),
+                        |this, _, window, cx| this.set_view_mode(ViewMode::Live, window, cx),
                         cx,
                     ))
                     .child(self.menu_item_row(
@@ -4875,7 +5370,7 @@ impl EditorView {
                         self.view_mode == ViewMode::Split,
                         no_doc,
                         t,
-                        |this, _, _window, cx| this.set_view_mode(ViewMode::Split, cx),
+                        |this, _, window, cx| this.set_view_mode(ViewMode::Split, window, cx),
                         cx,
                     ))
                     .child(self.menu_item_row(
@@ -4885,7 +5380,7 @@ impl EditorView {
                         self.view_mode == ViewMode::Source,
                         no_doc,
                         t,
-                        |this, _, _window, cx| this.set_view_mode(ViewMode::Source, cx),
+                        |this, _, window, cx| this.set_view_mode(ViewMode::Source, window, cx),
                         cx,
                     ))
                     .child(self.menu_sep(t))
@@ -5147,9 +5642,9 @@ impl EditorView {
         let save_color = if dirty { t.accent_bar } else { fg };
 
         let right_hint = self.hovered_hint.unwrap_or(match self.view_mode {
-            ViewMode::Live => "流式视图 · 单击段落切源码，Esc 写回",
-            ViewMode::Split => "分栏对照 · 左源码实时同步右预览",
-            ViewMode::Source => "纯源码模式 · 点击任意块直接编辑",
+            ViewMode::Live => "流式视图 · 单击段落切源码，↑/↓ 跨段游走，Esc 写回",
+            ViewMode::Split => "分栏对照 · 左源码实时同步右预览，↑/↓ 跨段游走",
+            ViewMode::Source => "纯源码模式 · 原样直编 · ↑/↓ 跨段游走",
         });
 
         div()
@@ -7116,6 +7611,17 @@ impl EditorView {
                         cx.notify();
                     }))
                     .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        if this.view_mode == ViewMode::Source {
+                            if this.active_block.is_some() {
+                                let handle = this.input.read(cx).focus_handle(cx);
+                                handle.focus(window, cx);
+                            } else if this.doc.block_count() > 0 {
+                                let last = this.doc.block_count() - 1;
+                                let end = this.doc.edit_text(last).len();
+                                this.activate_block_with_cursor(last, Some(end), window, cx);
+                            }
+                            return;
+                        }
                         // 点击 780px 栏宽之外的画布留白区 -> 立即提交当前激活块。
                         if this.active_block.is_some() {
                             this.commit_active_block(Some(window), cx);
@@ -7135,6 +7641,8 @@ impl EditorView {
                         this.last_scale_factor = scale_factor;
                         let content_w = this.preview_content_width(window);
                         this.last_preview_content_w = content_w;
+                        let source_w = this.source_content_width(window);
+                        this.last_source_content_w = source_w;
                         this.visible_window.0.store(range.start, Ordering::Relaxed);
                         this.visible_window.1.store(range.end, Ordering::Relaxed);
 
@@ -7182,10 +7690,11 @@ impl EditorView {
                                     }
                                     ViewMode::Source => {
                                         let inner: AnyElement = if active {
-                                            this.render_active_block(ix, t, cx)
+                                            this.render_source_active_block(ix, source_w, t, cx)
                                         } else {
-                                            this.render_source_block(
+                                            this.render_source_plain_block(
                                                 ix,
+                                                source_w,
                                                 current_match_block,
                                                 t,
                                                 cx,
@@ -7281,7 +7790,211 @@ impl EditorView {
             .child(self.canvas_scrollbar(track_h, t, cx))
     }
 
-    /// 渲染纯源码块卡片（供「纯源码模式」与「分栏对照模式」左侧窗格使用）。
+    /// 纯源码模式非激活态原样显示块：无边框、无卡片、无 `#序号`、不截断，点击任意字符原地直编且 0px 跳动。
+    fn render_source_plain_block(
+        &mut self,
+        ix: usize,
+        source_w: f32,
+        current_match_block: Option<usize>,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = self.doc.edit_text(ix);
+        if !self.is_canvas_scrollbar_dragging()
+            && self.maybe_sync_source_block_height(ix, &body, source_w)
+        {
+            cx.notify();
+        }
+        let (font_px, line_h) = self.source_metrics();
+        let trailing_gap = self.source_trailing_gap(ix);
+        let is_current_match = current_match_block == Some(ix);
+        let is_search_hit = self.search_open && self.match_set.contains(&ix);
+
+        let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let bounds_probe = bounds_cell.clone();
+        let bounds_click = bounds_cell.clone();
+
+        let mut text_div = div()
+            .w_full()
+            .min_w_0()
+            .text_size(px(font_px))
+            .line_height(px(line_h))
+            .text_color(rgb(t.text_primary))
+            .child(body);
+        if !self.settings.font_family.trim().is_empty() {
+            text_div = text_div.font_family(SharedString::from(
+                self.settings.font_family.trim().to_owned(),
+            ));
+        }
+
+        let mut row = div()
+            .id(("src-plain", ix))
+            .relative()
+            .w_full()
+            .h_full()
+            .px(px(12.0))
+            .pt(px(3.0))
+            .pb(px(trailing_gap))
+            .cursor_text()
+            .overflow_hidden()
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    this.vertical_goal_x = None;
+                    let text = this.doc.edit_text(ix);
+                    let click_offset = if let Some(b) = bounds_click.get() {
+                        let (fp, lh) = this.source_metrics();
+                        let sw = this.source_content_width(window);
+                        let local_x = (ev.position.x.as_f32() - b.origin.x.as_f32() - 12.0).max(0.0);
+                        let local_y = (ev.position.y.as_f32() - b.origin.y.as_f32() - 3.0).max(0.0);
+                        let vlines = Self::source_visual_lines(&text, sw, fp);
+                        let row_idx = ((local_y / lh.max(1.0)).floor() as usize)
+                            .min(vlines.len().saturating_sub(1));
+                        Self::byte_offset_at_visual_x(&text, vlines[row_idx].clone(), local_x, fp)
+                    } else {
+                        text.len()
+                    };
+                    this.activate_block_with_cursor(ix, Some(click_offset), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(0.0))
+                    .h(px(0.0))
+                    .child(gpui_kit::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), _, _| {
+                            bounds_probe.set(Some(bounds));
+                        },
+                    )),
+            )
+            .child(text_div);
+
+        if is_current_match {
+            row = row
+                .bg(rgb(t.accent_soft_bg))
+                .border_l_2()
+                .border_color(rgb(t.accent));
+        } else if is_search_hit {
+            row = row
+                .bg(rgb(t.amber_soft_bg))
+                .border_l_2()
+                .border_color(rgb(t.amber));
+        }
+
+        row.into_any_element()
+    }
+
+    /// 纯源码模式激活态无框直编区：无弹框、无顶栏、无边框，与原样显示完全同位同高并支持上下左右跨块游走。
+    fn render_source_active_block(
+        &self,
+        ix: usize,
+        source_w: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (font_px, line_h) = self.source_metrics();
+        let trailing_gap = self.source_trailing_gap(ix);
+        let live_text = self.input.read(cx).value();
+        let (editor_h, _) = self.source_editor_and_row_height(ix, live_text.as_ref(), source_w);
+        let ta_h = (editor_h - 3.0).max(line_h + 2.0);
+
+        let mut ta = Textarea::new(&self.input)
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .h(px(ta_h))
+            .p_0()
+            .text_size(px(font_px))
+            .line_height(px(line_h))
+            .text_color(rgb(t.text_primary));
+        if !self.settings.font_family.trim().is_empty() {
+            ta = ta.font_family(SharedString::from(
+                self.settings.font_family.trim().to_owned(),
+            ));
+        }
+
+        div()
+            .id(("src-active", ix))
+            .w_full()
+            .h_full()
+            .px(px(12.0))
+            .pt(px(3.0))
+            .pb(px(trailing_gap))
+            .cursor_text()
+            .capture_action(cx.listener(|this, _action: &Paste, window, cx| {
+                if this.try_intercept_active_paste(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveUp, window, cx| {
+                if this.try_cross_block_vertical_move(-1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveDown, window, cx| {
+                if this.try_cross_block_vertical_move(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveLeft, window, cx| {
+                if this.try_cross_block_horizontal_move(-1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveRight, window, cx| {
+                if this.try_cross_block_horizontal_move(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let m = ev.keystroke.modifiers;
+                let cmd = m.control || m.platform;
+                let is_paste = (cmd && !m.alt && key == "v")
+                    || (m.shift && !cmd && !m.alt && key == "insert");
+                if is_paste && this.try_intercept_active_paste(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if !cmd && !m.alt && !m.shift {
+                    let handled = match key {
+                        "up" => this.try_cross_block_vertical_move(-1, window, cx),
+                        "down" => this.try_cross_block_vertical_move(1, window, cx),
+                        "left" => this.try_cross_block_horizontal_move(-1, window, cx),
+                        "right" => this.try_cross_block_horizontal_move(1, window, cx),
+                        _ => false,
+                    };
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let cmd = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                if key == "enter" && cmd {
+                    cx.stop_propagation();
+                    let committed = this.commit_active_block(None, cx);
+                    this.insert_and_edit_after(committed, window, cx);
+                }
+            }))
+            .child(ta)
+            .into_any_element()
+    }
+
+    /// 渲染纯源码块卡片（供「分栏对照模式」左侧窗格使用）。
     fn render_source_block(
         &self,
         ix: usize,
@@ -7458,6 +8171,26 @@ impl EditorView {
                     cx.stop_propagation();
                 }
             }))
+            .capture_action(cx.listener(|this, _action: &MoveUp, window, cx| {
+                if this.try_cross_block_vertical_move(-1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveDown, window, cx| {
+                if this.try_cross_block_vertical_move(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveLeft, window, cx| {
+                if this.try_cross_block_horizontal_move(-1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &MoveRight, window, cx| {
+                if this.try_cross_block_horizontal_move(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
@@ -7466,6 +8199,19 @@ impl EditorView {
                     || (m.shift && !cmd && !m.alt && key == "insert");
                 if is_paste && this.try_intercept_active_paste(window, cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                if !cmd && !m.alt && !m.shift {
+                    let handled = match key {
+                        "up" => this.try_cross_block_vertical_move(-1, window, cx),
+                        "down" => this.try_cross_block_vertical_move(1, window, cx),
+                        "left" => this.try_cross_block_horizontal_move(-1, window, cx),
+                        "right" => this.try_cross_block_horizontal_move(1, window, cx),
+                        _ => false,
+                    };
+                    if handled {
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -12808,21 +13554,32 @@ impl Render for EditorView {
             }
         }
 
-        // 激活态编辑卡片实时按当前输入行数自适应撑高，防止粘贴多行源码被固定 84px 输入框裁切。
+        // 激活态编辑区实时按当前输入行数自适应撑高，防止多行源码或按 Enter 新增行被裁切。
         if let Some(ix) = self.active_block {
             if ix < self.doc.block_count() {
-                let live_lines = self.input.read(cx).value().lines().count().max(1);
-                let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
-                let disp_h = self.display_height_for(ix, base_h);
-                let desired_h = ((live_lines as f32) * 21.0 + 96.0)
-                    .clamp(140.0, 620.0)
-                    .max(disp_h.min(620.0));
                 let cur_h = self
                     .item_sizes
                     .get(ix)
                     .map(|s| s.height.as_f32())
                     .unwrap_or(0.0);
-                if (desired_h - cur_h).abs() > 2.0 {
+                let (desired_h, threshold) = if self.view_mode == ViewMode::Source {
+                    let live_val = self.input.read(cx).value();
+                    let (_, row_h) = self.source_editor_and_row_height(
+                        ix,
+                        live_val.as_ref(),
+                        self.last_source_content_w,
+                    );
+                    (row_h, 0.5)
+                } else {
+                    let live_lines = self.input.read(cx).value().split('\n').count().max(1);
+                    let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
+                    let disp_h = self.display_height_for(ix, base_h);
+                    let card_h = ((live_lines as f32) * 21.0 + 96.0)
+                        .clamp(140.0, 620.0)
+                        .max(disp_h.min(620.0));
+                    (card_h, 2.0)
+                };
+                if (desired_h - cur_h).abs() > threshold {
                     self.set_item_height(ix, desired_h);
                 }
             }
