@@ -182,12 +182,20 @@ struct ImageModalState {
     error: Option<String>,
 }
 
-/// 右侧主滚动条拖拽状态：
+/// 滚动条拖拽目标区域：右侧主画布虚拟列表或左侧边栏（目录树 / 大纲 / 指标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollbarTarget {
+    Canvas,
+    Sidebar,
+}
+
+/// 滚动条拖拽状态（右侧主画布与左侧边栏共用窗口 Capture 级追踪）：
 /// - 用归一化抓握比例 `grab_ratio` 消除行高变化时的滑块跳动；
 /// - 记录真实指针坐标，彻底过滤 GPUI 重绘合成的 0 位移 `!ev.dragging()` 假事件；
 /// - 8ms (125Hz) 帧合并 + 代际尾部对齐定时器，消除 1000Hz 鼠标事件洪泛卡顿。
 #[derive(Clone, Copy)]
 struct ScrollbarDragState {
+    target: ScrollbarTarget,
     grab_ratio: f32,
     last_x: f32,
     last_y: f32,
@@ -298,6 +306,8 @@ pub struct EditorView {
     scrollbar_drag_gen: u64,
     /// 右侧主滚动条悬停态（高亮加宽滑块）。
     scrollbar_hovered: bool,
+    /// 左侧边栏滚动条悬停态（大纲 / 文件树 / 指标共用，悬停加宽高亮）。
+    sidebar_scrollbar_hovered: bool,
     /// 标题大纲。
     headings: Vec<HeadingEntry>,
     /// 全文搜索与替换输入框。
@@ -421,6 +431,7 @@ impl EditorView {
             scrollbar_dragging_flag: Rc::new(Cell::new(false)),
             scrollbar_drag_gen: 0,
             scrollbar_hovered: false,
+            sidebar_scrollbar_hovered: false,
             headings: Vec::new(),
             search_input,
             replace_input,
@@ -2824,8 +2835,8 @@ impl EditorView {
             }
         }
 
-        // 2) 快速拖拽滚动条期间暂停派发新后台公式编译（已缓存公式仍 0ms 同步直出），松手立即补齐。
-        if self.scrollbar_drag.is_some() || self.pending.len() >= MAX_IN_FLIGHT_FORMULAS {
+        // 2) 快速拖拽主画布滚动条期间暂停派发新后台公式编译（已缓存公式仍 0ms 同步直出），松手立即补齐。
+        if self.is_canvas_scrollbar_dragging() || self.pending.len() >= MAX_IN_FLIGHT_FORMULAS {
             return;
         }
         self.pending.insert(key);
@@ -3063,9 +3074,9 @@ impl EditorView {
             }
         }
 
-        // 快速拖拽滚动条期间暂停派发新后台图片解码（已缓存图片与头部元数据仍 0ms 同步命中），
+        // 快速拖拽主画布滚动条期间暂停派发新后台图片解码（已缓存图片与头部元数据仍 0ms 同步命中），
         // 彻底避免高速拖曳经过百张截图时打满磁盘与 CPU；松手瞬间立即加载目标视口 + Lookahead-3。
-        if self.scrollbar_drag.is_some() {
+        if self.is_canvas_scrollbar_dragging() {
             return;
         }
 
@@ -5780,6 +5791,9 @@ impl EditorView {
                 }
                 if this.sidebar_tab != index {
                     this.sidebar_tab = index;
+                    if this.is_sidebar_scrollbar_dragging() {
+                        this.clear_scrollbar_drag();
+                    }
                     this.sidebar_scroll.set_offset(Point::new(px(0.0), px(0.0)));
                     cx.notify();
                 } else if index == 1 {
@@ -5872,7 +5886,8 @@ impl EditorView {
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .px(px(10.0))
+            .pl(px(10.0))
+            .pr(px(13.0))
             .pb(px(10.0));
 
         if tab == 0 {
@@ -6488,32 +6503,9 @@ impl EditorView {
             .child(list);
 
         if sb_max_y > 1.0 {
-            let sb_cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, sb_max_y);
             let measured_h = self.sidebar_scroll.bounds().size.height.as_f32();
             let view_h = if measured_h > 40.0 { measured_h } else { 460.0 };
-            let rail_h = (view_h - 8.0).max(24.0);
-            let thumb_h = ((view_h / (view_h + sb_max_y)) * rail_h).clamp(24.0, rail_h);
-            let ratio = (sb_cur_y / sb_max_y).clamp(0.0, 1.0);
-            let thumb_top = 4.0 + ratio * (rail_h - thumb_h).max(0.0);
-            sb_body = sb_body.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right(px(1.0))
-                    .w(px(6.0))
-                    .h_full()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(thumb_top))
-                            .left(px(1.0))
-                            .w(px(4.0))
-                            .h(px(thumb_h))
-                            .rounded(px(2.0))
-                            .bg(rgb(t.border_subtle)),
-                    ),
-            );
+            sb_body = sb_body.child(self.sidebar_scrollbar(view_h, t, cx));
         }
 
         div()
@@ -6649,6 +6641,159 @@ impl EditorView {
         }
     }
 
+    /// 计算左侧边栏滚动区在窗口坐标系中的 `(top_y, viewport_height)`，供大纲/文件树滚动条拖拽映射。
+    fn sidebar_viewport_metrics(&self, window: &Window) -> (f32, f32) {
+        let bounds = self.sidebar_scroll.bounds();
+        let measured_h = bounds.size.height.as_f32();
+        if measured_h > 40.0 {
+            return (bounds.origin.y.as_f32(), measured_h);
+        }
+        let (canvas_top, canvas_h) = self.canvas_viewport_metrics(window);
+        let sb_top = canvas_top + 52.0;
+        let sb_h = (canvas_h - 148.0).max(80.0);
+        (sb_top, sb_h)
+    }
+
+    /// 计算左侧边栏滚动条滑块的 `(thumb_top, thumb_height, scrollable)`。
+    fn sidebar_scrollbar_thumb_metrics(&self, track_h: f32) -> (f32, f32, bool) {
+        let max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
+        let pad = 4.0f32;
+        let rail_h = (track_h - pad * 2.0).max(24.0);
+        if max_y <= 1.0 {
+            return (pad, rail_h, false);
+        }
+        let cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, max_y);
+        let thumb_h = ((track_h / (track_h + max_y)) * rail_h).clamp(24.0, rail_h);
+        let ratio = (cur_y / max_y).clamp(0.0, 1.0);
+        let travel = (rail_h - thumb_h).max(0.0);
+        (pad + ratio * travel, thumb_h, true)
+    }
+
+    /// 按像素增量滚动左侧边栏（供侧栏滚动条轨道滚轮转发使用）。
+    fn scroll_sidebar_by_pixels(&mut self, delta_y: f32) {
+        let max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
+        if max_y > 0.5 {
+            let next_y = (self.sidebar_scroll.offset().y.as_f32() + delta_y).clamp(-max_y, 0.0);
+            self.sidebar_scroll.set_offset(Point::new(px(0.0), px(next_y)));
+        }
+    }
+
+    /// 按 `[0.0, 1.0]` 比例将左侧边栏（大纲 / 文件树 / 指标）滚动到目标位置。
+    fn scroll_sidebar_to_ratio(&mut self, ratio: f32) {
+        let clamped = ratio.clamp(0.0, 1.0);
+        let max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
+        if max_y > 0.5 {
+            self.sidebar_scroll
+                .set_offset(Point::new(px(0.0), px(-(clamped * max_y))));
+        }
+    }
+
+    fn is_canvas_scrollbar_dragging(&self) -> bool {
+        matches!(
+            self.scrollbar_drag,
+            Some(d) if d.target == ScrollbarTarget::Canvas
+        )
+    }
+
+    fn is_sidebar_scrollbar_dragging(&self) -> bool {
+        matches!(
+            self.scrollbar_drag,
+            Some(d) if d.target == ScrollbarTarget::Sidebar
+        )
+    }
+
+    /// 左侧边栏可交互拖拽滚动条：支持悬停加宽、轨道点击直达、滚轮转发与 Capture 级跨区拖拽。
+    fn sidebar_scrollbar(&self, track_h: f32, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (thumb_top, thumb_h, _scrollable) = self.sidebar_scrollbar_thumb_metrics(track_h);
+        let dragging = self.is_sidebar_scrollbar_dragging();
+        let active = dragging || self.sidebar_scrollbar_hovered;
+        let thumb_w = if active { 7.0 } else { 4.5 };
+        let thumb_right = if active { 2.5 } else { 3.5 };
+        let thumb_color = if dragging {
+            t.accent
+        } else if self.sidebar_scrollbar_hovered {
+            t.text_secondary
+        } else {
+            t.text_muted
+        };
+
+        div()
+            .id("sidebar-scrollbar-rail")
+            .absolute()
+            .top_0()
+            .right(px(0.0))
+            .w(px(12.0))
+            .h_full()
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.sidebar_scrollbar_hovered != *hovered {
+                    this.sidebar_scrollbar_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                let delta = ev.delta.pixel_delta(px(24.0));
+                this.scroll_sidebar_by_pixels(delta.y.as_f32());
+                cx.notify();
+            }))
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    let (sb_top, live_track_h) = this.sidebar_viewport_metrics(window);
+                    let (thumb_top, thumb_h, scrollable) =
+                        this.sidebar_scrollbar_thumb_metrics(live_track_h);
+                    if !scrollable {
+                        cx.notify();
+                        return;
+                    }
+                    let mx = ev.position.x.as_f32();
+                    let my = ev.position.y.as_f32();
+                    let local_y = (my - sb_top).clamp(0.0, live_track_h);
+                    this.scrollbar_drag_gen = this.scrollbar_drag_gen.wrapping_add(1);
+                    let generation = this.scrollbar_drag_gen;
+
+                    let grab_ratio =
+                        if local_y >= thumb_top - 2.0 && local_y <= thumb_top + thumb_h + 2.0 {
+                            ((local_y - thumb_top) / thumb_h.max(1.0)).clamp(0.0, 1.0)
+                        } else {
+                            let rail_h = (live_track_h - 8.0).max(24.0);
+                            let grab = thumb_h * 0.5;
+                            let travel = (rail_h - thumb_h).max(1.0);
+                            let ratio = (local_y - 4.0 - grab) / travel;
+                            this.scroll_sidebar_to_ratio(ratio);
+                            0.5
+                        };
+
+                    this.set_scrollbar_drag(ScrollbarDragState {
+                        target: ScrollbarTarget::Sidebar,
+                        grab_ratio,
+                        last_x: mx,
+                        last_y: my,
+                        last_notify: Instant::now(),
+                        trailing_scheduled: false,
+                        generation,
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(thumb_top))
+                    .right(px(thumb_right))
+                    .w(px(thumb_w))
+                    .h(px(thumb_h))
+                    .rounded(px(thumb_w * 0.5))
+                    .bg(rgb(thumb_color)),
+            )
+    }
+
     /// 设置滚动条活跃拖拽状态并同步零开销主线程标志。
     fn set_scrollbar_drag(&mut self, state: ScrollbarDragState) {
         self.scrollbar_drag = Some(state);
@@ -6731,6 +6876,13 @@ impl EditorView {
                                     this.scrollbar_dragging_flag.set(false);
                                     return false;
                                 };
+                                if drag.target == ScrollbarTarget::Sidebar
+                                    && (!this.sidebar_open || this.zen_mode)
+                                {
+                                    this.clear_scrollbar_drag();
+                                    cx.notify();
+                                    return false;
+                                }
                                 let mx = ev.position.x.as_f32();
                                 let my = ev.position.y.as_f32();
                                 let moved = (mx - drag.last_x).abs() + (my - drag.last_y).abs();
@@ -6738,16 +6890,35 @@ impl EditorView {
                                 if ev.dragging() {
                                     drag.last_x = mx;
                                     drag.last_y = my;
-                                    let (canvas_top, track_h) =
-                                        this.canvas_viewport_metrics(window);
-                                    let (_, thumb_h, scrollable) =
-                                        this.scrollbar_thumb_metrics(track_h);
-                                    if scrollable {
-                                        let grab = drag.grab_ratio * thumb_h;
-                                        let local_y = my - canvas_top;
-                                        let travel = (track_h - 8.0 - thumb_h).max(1.0);
-                                        let ratio = (local_y - 4.0 - grab) / travel;
-                                        this.scroll_canvas_to_ratio(ratio);
+                                    match drag.target {
+                                        ScrollbarTarget::Canvas => {
+                                            let (canvas_top, track_h) =
+                                                this.canvas_viewport_metrics(window);
+                                            let (_, thumb_h, scrollable) =
+                                                this.scrollbar_thumb_metrics(track_h);
+                                            if scrollable {
+                                                let grab = drag.grab_ratio * thumb_h;
+                                                let local_y = my - canvas_top;
+                                                let rail_h = (track_h - 8.0).max(28.0);
+                                                let travel = (rail_h - thumb_h).max(1.0);
+                                                let ratio = (local_y - 4.0 - grab) / travel;
+                                                this.scroll_canvas_to_ratio(ratio);
+                                            }
+                                        }
+                                        ScrollbarTarget::Sidebar => {
+                                            let (sb_top, track_h) =
+                                                this.sidebar_viewport_metrics(window);
+                                            let (_, thumb_h, scrollable) =
+                                                this.sidebar_scrollbar_thumb_metrics(track_h);
+                                            if scrollable {
+                                                let grab = drag.grab_ratio * thumb_h;
+                                                let local_y = my - sb_top;
+                                                let rail_h = (track_h - 8.0).max(24.0);
+                                                let travel = (rail_h - thumb_h).max(1.0);
+                                                let ratio = (local_y - 4.0 - grab) / travel;
+                                                this.scroll_sidebar_to_ratio(ratio);
+                                            }
+                                        }
                                     }
                                     this.scrollbar_drag = Some(drag);
                                     this.request_coalesced_drag_notify(cx);
@@ -6784,15 +6955,35 @@ impl EditorView {
                                     return false;
                                 };
                                 this.clear_scrollbar_drag();
-                                let (canvas_top, track_h) = this.canvas_viewport_metrics(window);
-                                let (_, thumb_h, scrollable) =
-                                    this.scrollbar_thumb_metrics(track_h);
-                                if scrollable {
-                                    let grab = drag.grab_ratio * thumb_h;
-                                    let local_y = ev.position.y.as_f32() - canvas_top;
-                                    let travel = (track_h - 8.0 - thumb_h).max(1.0);
-                                    let ratio = (local_y - 4.0 - grab) / travel;
-                                    this.scroll_canvas_to_ratio(ratio);
+                                match drag.target {
+                                    ScrollbarTarget::Canvas => {
+                                        let (canvas_top, track_h) =
+                                            this.canvas_viewport_metrics(window);
+                                        let (_, thumb_h, scrollable) =
+                                            this.scrollbar_thumb_metrics(track_h);
+                                        if scrollable {
+                                            let grab = drag.grab_ratio * thumb_h;
+                                            let local_y = ev.position.y.as_f32() - canvas_top;
+                                            let rail_h = (track_h - 8.0).max(28.0);
+                                            let travel = (rail_h - thumb_h).max(1.0);
+                                            let ratio = (local_y - 4.0 - grab) / travel;
+                                            this.scroll_canvas_to_ratio(ratio);
+                                        }
+                                    }
+                                    ScrollbarTarget::Sidebar => {
+                                        let (sb_top, track_h) =
+                                            this.sidebar_viewport_metrics(window);
+                                        let (_, thumb_h, scrollable) =
+                                            this.sidebar_scrollbar_thumb_metrics(track_h);
+                                        if scrollable {
+                                            let grab = drag.grab_ratio * thumb_h;
+                                            let local_y = ev.position.y.as_f32() - sb_top;
+                                            let rail_h = (track_h - 8.0).max(24.0);
+                                            let travel = (rail_h - thumb_h).max(1.0);
+                                            let ratio = (local_y - 4.0 - grab) / travel;
+                                            this.scroll_sidebar_to_ratio(ratio);
+                                        }
+                                    }
                                 }
                                 cx.notify();
                                 true
@@ -6808,7 +6999,7 @@ impl EditorView {
 
     fn canvas_scrollbar(&self, track_h: f32, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let (thumb_top, thumb_h, scrollable) = self.scrollbar_thumb_metrics(track_h);
-        let dragging = self.scrollbar_drag.is_some();
+        let dragging = self.is_canvas_scrollbar_dragging();
         let active = dragging || self.scrollbar_hovered;
         let thumb_w = if active { 10.0 } else { 7.0 };
         let thumb_color = if !scrollable {
@@ -6869,6 +7060,7 @@ impl EditorView {
                     };
 
                     this.set_scrollbar_drag(ScrollbarDragState {
+                        target: ScrollbarTarget::Canvas,
                         grab_ratio,
                         last_x: mx,
                         last_y: my,
@@ -7076,8 +7268,8 @@ impl EditorView {
                                 }
                             })
                             .collect::<Vec<_>>();
-                        // 拖拽滚动条高速掠过时暂停 Lookahead-3 预加载，松手立即预加载目标视口后续 3 张图。
-                        if this.scrollbar_drag.is_none() {
+                        // 拖拽主画布滚动条高速掠过时暂停 Lookahead-3 预加载，松手立即预加载目标视口后续 3 张图。
+                        if !this.is_canvas_scrollbar_dragging() {
                             this.schedule_lookahead_images(prefetch_after, scale_factor, cx);
                         }
                         rows
@@ -7553,7 +7745,7 @@ impl EditorView {
                 .into_any_element();
         }
 
-        if self.scrollbar_drag.is_none()
+        if !self.is_canvas_scrollbar_dragging()
             && self.maybe_sync_rich_block_height(ix, &block, content_w)
         {
             cx.notify();
