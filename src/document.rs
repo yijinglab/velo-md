@@ -24,8 +24,8 @@ pub const MAX_BLOCK_BYTES: usize = 4096;
 /// 就会重新分配并整表拷贝（12MB 量级），把单次写回从 0.8ms 推到 1.8ms。
 const EDIT_HEADROOM: usize = 8192;
 
-/// 撤销栈上限。每步只存一块的文本，1000 步也不过百 KB 量级。
-const HISTORY_LIMIT: usize = 1000;
+/// 撤销栈上限。细粒度原子步每步只存单块文本，2048 步也不过几百 KB 量级。
+const HISTORY_LIMIT: usize = 2048;
 
 /// 单行渲染时单块最多展示的字符数（Day 1 纯文本模式）。
 const ROW_MAX_CHARS: usize = 200;
@@ -150,6 +150,16 @@ impl EditHistory {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// 预览下一次撤销将影响的块起点下标（供 UI 滚屏与高亮定位）。
+    pub fn peek_undo_index(&self) -> Option<usize> {
+        self.undo.last().map(|r| r.index)
+    }
+
+    /// 预览下一次重做将影响的块起点下标（供 UI 滚屏与高亮定位）。
+    pub fn peek_redo_index(&self) -> Option<usize> {
+        self.redo.last().map(|r| r.index)
     }
 }
 
@@ -988,10 +998,16 @@ impl Document {
              - [x] 视口级多行富文本排版（表格、引用、嵌套列表、代码块一键复制）\n\
              - [ ] 点击此复选框直接切换完成状态，按 `Ctrl/Cmd+Z` 可完整撤销\n\n\
              ## 2. 印刷级异步数学公式（双击或点右上角 2x 检验 Retina 锐度）\n\n\
-             $$\\int_0^\\infty e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2} \\qquad \\nabla \\times \\mathbf{B} = \\mu_0 \\left( \\mathbf{J} + \\varepsilon_0 \\frac{\\partial \\mathbf{E}}{\\partial t} \\right)$$\n\n\
-             $$f(x) = \\sum_{n=0}^{\\infty} \\frac{f^{(n)}(a)}{n!}(x-a)^n \\quad \\Longleftrightarrow \\quad \\mathbf{H}\\psi = \\begin{pmatrix} \\alpha & \\beta & 0 \\\\ \\beta^* & \\gamma & \\delta \\\\ 0 & \\delta^* & \\omega \\end{pmatrix} \\begin{pmatrix} c_1 \\\\ c_2 \\\\ c_3 \\end{pmatrix}$$\n\n\
+             $$\n\
+             \\int_0^\\infty e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2} \\qquad \\nabla \\times \\mathbf{B} = \\mu_0 \\left( \\mathbf{J} + \\varepsilon_0 \\frac{\\partial \\mathbf{E}}{\\partial t} \\right)\n\
+             $$\n\n\
+             $$\n\
+             f(x) = \\sum_{n=0}^{\\infty} \\frac{f^{(n)}(a)}{n!}(x-a)^n \\quad \\Longleftrightarrow \\quad \\mathbf{H}\\psi = \\begin{pmatrix} \\alpha & \\beta & 0 \\\\ \\beta^* & \\gamma & \\delta \\\\ 0 & \\delta^* & \\omega \\end{pmatrix} \\begin{pmatrix} c_1 \\\\ c_2 \\\\ c_3 \\end{pmatrix}\n\
+             $$\n\n\
              ### 2.1 BGRA 通道红蓝校验（纯正红色无偏色）\n\n\
-             $$\\textcolor{red}{E = mc^2} \\qquad + \\qquad \\textcolor{blue}{\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}}$$\n\n\
+             $$\n\
+             \\textcolor{red}{E = mc^2} \\qquad + \\qquad \\textcolor{blue}{\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}}\n\
+             $$\n\n\
              > **交互操作提示**：单击任意段落进入源码卡片；按 `Esc` 写回 Rope 并即时重排；按 `Ctrl/Cmd+Enter` 在当前块下方无缝新建下一段；双击公式或点击 `2x` 按钮打开高分屏放大灯箱。\n\n\
              ## 3. 核心性能门禁一览（GFM 表格渲染）\n\n\
              | 验收维度 | 实测表现 | CI 硬门禁 | 核心机制 |\n\
@@ -1289,6 +1305,93 @@ impl Document {
         Some(BlockEdit {
             index: ix,
             new_blocks: new_count,
+            delta,
+            rope_us,
+            splice_us,
+        })
+    }
+
+    /// 将第 `ix` 块一次性写回为最终文本（O(1) Rope 局部替换），同时将本次编辑会话内的
+    /// 细粒度原子步骤序列 `steps`（不含初值，按时间顺序排列，最后一项等于最终文本）
+    /// 拆分为首尾衔接的独立 `EditRecord` 链压入撤销栈，使每次 `Ctrl+Z` 仅撤销一步操作。
+    pub fn replace_block_with_steps(
+        &mut self,
+        ix: usize,
+        steps: &[String],
+    ) -> Option<BlockEdit> {
+        let final_text = steps.last()?;
+        let old = *self.blocks.get(ix)?;
+        let old_text = self.block_text(ix);
+        if steps.len() <= 1 || old_text == *final_text {
+            return self.replace_block(ix, final_text);
+        }
+
+        let old_len = old.len();
+        let new_len = final_text.len();
+        let char_start = self.rope.byte_to_char(old.start);
+        let char_end = self.rope.byte_to_char(old.end);
+
+        let t_rope = Instant::now();
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
+        }
+        if new_len > 0 {
+            self.rope.insert(char_start, final_text);
+        }
+        let rope_us = t_rope.elapsed().as_micros() as u32;
+
+        let t_splice = Instant::now();
+        let sub = index_blocks(final_text.as_bytes());
+        let final_count = sub.len();
+        let replacement: Vec<BlockRange> = sub
+            .iter()
+            .map(|b| BlockRange {
+                start: old.start + b.start,
+                end: old.start + b.end,
+            })
+            .collect();
+        let replacement_hard: Vec<bool> = sub.iter().map(|b| b.hard_split).collect();
+        let replacement_code: Vec<bool> = sub.iter().map(|b| b.code_chunk).collect();
+        let delta = new_len as isize - old_len as isize;
+        rewrite_tail(
+            &mut self.blocks,
+            &mut self.hard_splits,
+            &mut self.code_chunks,
+            ix,
+            &replacement,
+            &replacement_hard,
+            &replacement_code,
+            delta,
+        );
+        let splice_us = t_splice.elapsed().as_micros() as u32;
+
+        let mut prev_text = old_text;
+        let mut prev_count = 1usize;
+        for (si, step_text) in steps.iter().enumerate() {
+            if *step_text == prev_text {
+                continue;
+            }
+            let step_count = if si + 1 == steps.len() {
+                final_count
+            } else {
+                index_blocks(step_text.as_bytes()).len()
+            };
+            let had_redo = self.history.can_redo();
+            self.history.push(EditRecord {
+                index: ix,
+                old_text: prev_text,
+                new_text: step_text.clone(),
+                old_count: prev_count,
+                new_count: step_count,
+            });
+            self.bump_revision(had_redo);
+            prev_text = step_text.clone();
+            prev_count = step_count;
+        }
+
+        Some(BlockEdit {
+            index: ix,
+            new_blocks: final_count,
             delta,
             rope_us,
             splice_us,
@@ -2541,6 +2644,52 @@ msf5 >\n\
         assert_eq!(doc.edit_text(0), "");
         assert!(doc.undo());
         assert_eq!(doc.block_count(), 4);
+    }
+
+    #[test]
+    fn replace_block_with_steps_undoes_one_atomic_step_at_a_time() {
+        let mut doc = Document::from_bytes("你好\n\n结尾\n\n".as_bytes());
+        assert!(!doc.is_dirty());
+
+        let steps = vec![
+            "你好 世界\n\n".to_owned(),
+            "你好 世界\n\n新增段落\n\n".to_owned(),
+            "你好 世界\n\n新增段落！\n\n".to_owned(),
+        ];
+        let edit = doc.replace_block_with_steps(0, &steps).expect("stepped edit");
+        assert_eq!(edit.new_blocks, 2);
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(0), "你好 世界");
+        assert_eq!(doc.edit_text(1), "新增段落！");
+        assert_eq!(doc.history.depth(), 3);
+        assert!(doc.is_dirty());
+
+        // 第 1 次撤销：只撤销「！」
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(1), "新增段落");
+        assert!(doc.is_dirty());
+
+        // 第 2 次撤销：只撤销拆出的第二段落
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.edit_text(0), "你好 世界");
+        assert!(doc.is_dirty());
+
+        // 第 3 次撤销：回到初始未修改状态，is_dirty 自动清零
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.edit_text(0), "你好");
+        assert!(!doc.is_dirty());
+
+        // 逐步重做 3 次可完全还原
+        assert!(doc.redo());
+        assert_eq!(doc.edit_text(0), "你好 世界");
+        assert!(doc.redo());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(1), "新增段落");
+        assert!(doc.redo());
+        assert_eq!(doc.edit_text(1), "新增段落！");
     }
 }
 

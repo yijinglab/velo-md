@@ -17,6 +17,7 @@ mod image_engine;
 mod markdown;
 mod settings;
 mod stress_gen;
+mod syntax;
 mod theme;
 mod typst_engine;
 mod updater;

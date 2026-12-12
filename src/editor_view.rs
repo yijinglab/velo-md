@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
 use gpui_kit::component::input::{
-    Input, InputState, MoveDown, MoveLeft, MoveRight, MoveUp, Paste, Textarea, TextareaState,
+    Enter, Escape, IndentInline, Input, InputState, MoveDown, MoveLeft, MoveRight, MoveUp, Paste,
+    Redo, Textarea, TextareaState, Undo,
 };
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
 use gpui_kit::component::{Icon, IconName, Sizable};
@@ -33,6 +34,7 @@ use crate::formatting::{self, BlockFormat, BlockOutcome, InlineFormat};
 use crate::image_engine::{self, DecodedImage, ImageMeta, ImageQuality, ImageSource};
 use crate::markdown::{self, InlineItem, ListMarker, RichBlock, RichNode, SpanStyle};
 use crate::settings::{self, AppSettings, ChinaMirrorId, ImageBedProvider, UpdateChannelMode};
+use crate::syntax;
 use crate::theme::Theme;
 use crate::typst_engine::{self, RenderedFormula};
 use crate::updater::{self, DownloadProgress, UpdateCheckOutcome, VerifiedUpdateInfo};
@@ -185,6 +187,48 @@ struct ImageModalState {
     loading: bool,
     entry: Option<ImageViewEntry>,
     error: Option<String>,
+}
+
+/// 块内细粒度撤销步分类：相邻同词连续敲击可温和合并，换行/删字/粘贴/格式化/自动闭合均严格独立成步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicEditKind {
+    TypingWord,
+    WhitespaceOrPunct,
+    Newline,
+    Delete,
+    Discrete,
+}
+
+#[derive(Debug, Clone)]
+struct DraftStep {
+    text: String,
+    cursor: usize,
+    kind: AtomicEditKind,
+    run_chars: usize,
+    at: Instant,
+}
+
+/// 当前激活编辑块的原子级撤销栈：
+/// - 在块内按 `Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` 时每次严格回退/重做单步操作；
+/// - 切块或按 `Esc` 提交时将每一步拆分为首尾衔接的 `EditRecord` 压入 `Document::history`，
+///   彻底杜绝「一次撤销回滚整个区块内多次操作」的问题。
+struct ActiveBlockHistory {
+    block_ix: usize,
+    steps: Vec<DraftStep>,
+    cursor_idx: usize,
+    /// 若用户主动编辑了已有闭合代码块的开头 ```` ``` ```` 行，记录其行首偏移以触发语言补全浮层。
+    edited_fence_line: Option<usize>,
+}
+
+/// ```` ``` ```` 代码块语言自动补全浮层状态（支持前缀筛选、`↑`/`↓` 选择、`Enter`/`Tab`/点击确认、`Esc` 关闭）。
+#[derive(Debug, Clone)]
+struct FenceCompletionPopup {
+    block_ix: usize,
+    line_start: usize,
+    line_end: usize,
+    prefix: String,
+    candidates: Vec<syntax::CodeLangOption>,
+    selected_idx: usize,
 }
 
 /// 滚动条与分栏拖拽目标区域：右侧主画布滚动条、左侧边栏滚动条、或双栏模式中间分栏线。
@@ -422,6 +466,14 @@ pub struct EditorView {
     /// 渲染单个预览块时的临时字节选区范围与流式游标（与 `collect_rich_block_plain_text` 逐字节对齐）。
     current_preview_sel: Option<Range<usize>>,
     preview_text_cursor: usize,
+    /// 当前激活块的细粒度原子撤销栈（支持块内单步撤销与提交后跨块单步撤销）。
+    active_history: Option<ActiveBlockHistory>,
+    /// 代码块语言自动补全浮层状态（输入 ```` ``` ```` 或 ```` ```b ```` 时弹出）。
+    fence_popup: Option<FenceCompletionPopup>,
+    /// 用户按 `Esc` 主动收起补全浮层时的上下文 `(block_ix, line_start, prefix)`，前缀变化后自动恢复。
+    dismissed_fence_key: Option<(usize, usize, String)>,
+    /// 防重入时间戳：防止单次物理按键同时被 `capture_action` 与 `capture_key_down` 执行两次。
+    last_key_intercept_at: Option<Instant>,
     /// 轻量状态提示（保存成功 / 已复制 / 打开失败等），替代不可见的 `eprintln!`。
     toast: Option<(String, bool, Instant)>,
     /// 脏文档保护：存在未保存改动时先提示保存/放弃/取消。
@@ -581,6 +633,10 @@ impl EditorView {
             visible_row_bounds: Rc::new(RefCell::new(Vec::with_capacity(64))),
             current_preview_sel: None,
             preview_text_cursor: 0,
+            active_history: None,
+            fence_popup: None,
+            dismissed_fence_key: None,
+            last_key_intercept_at: None,
             toast: None,
             pending_action: None,
             allow_close_without_prompt: false,
@@ -1536,12 +1592,16 @@ impl EditorView {
                 && self.input.read(cx).value().trim().is_empty()
             {
                 if let Some(raw_text) = item.text() {
-                    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+                    let normalized = formatting::normalize_standalone_display_math(
+                        &raw_text.replace("\r\n", "\n").replace('\r', "\n"),
+                    );
                     if is_structured_multiline_markdown(&normalized) {
                         self.last_image_paste_at = Some(Instant::now());
+                        let end_pos = normalized.len();
                         self.input.update(cx, |state, cx| {
-                            state.set_value(normalized, &mut *window, cx);
+                            state.set_value(normalized.clone(), &mut *window, cx);
                         });
+                        self.record_active_discrete_step(normalized, end_pos);
                         self.commit_active_block(Some(window), cx);
                         self.selected_block =
                             Some(ix.min(self.doc.block_count().saturating_sub(1)));
@@ -1598,7 +1658,9 @@ impl EditorView {
             let _ = self.try_paste_linux_external_clipboard_image(window, cx);
             return;
         };
-        let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = formatting::normalize_standalone_display_math(
+            &raw_text.replace("\r\n", "\n").replace('\r', "\n"),
+        );
         if normalized.is_empty() {
             return;
         }
@@ -1613,9 +1675,11 @@ impl EditorView {
                 && is_structured_multiline_markdown(&normalized)
             {
                 self.last_image_paste_at = Some(Instant::now());
+                let end_pos = normalized.len();
                 self.input.update(cx, |state, cx| {
-                    state.set_value(normalized, &mut *window, cx);
+                    state.set_value(normalized.clone(), &mut *window, cx);
                 });
+                self.record_active_discrete_step(normalized, end_pos);
                 self.commit_active_block(Some(window), cx);
                 self.selected_block = Some(ix.min(self.doc.block_count().saturating_sub(1)));
                 self.scroll_handle.scroll_to_item(ix, ScrollStrategy::Top);
@@ -1623,14 +1687,22 @@ impl EditorView {
                 cx.notify();
                 return;
             }
+            self.sync_active_draft_history(cx);
             self.input
                 .update(cx, |state, cx| state.replace(normalized, &mut *window, cx));
             let next_val = self.input.read(cx).value().to_string();
+            let next_cur = self.input.read(cx).cursor();
+            self.record_active_discrete_step(next_val.clone(), next_cur);
             let lines = next_val.lines().count().max(1);
-            let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
-            let active_h = ((lines as f32) * 21.0 + 96.0)
-                .clamp(140.0, 620.0)
-                .max(base_h.min(620.0));
+            let base_h = self.base_heights.get(ix).copied().unwrap_or(172.0);
+            let active_h = if self.view_mode == ViewMode::Source {
+                self.source_editor_and_row_height(ix, &next_val, self.last_source_content_w)
+                    .1
+            } else {
+                ((lines as f32) * 21.0 + 124.0)
+                    .clamp(172.0, 650.0)
+                    .max(base_h.min(650.0))
+            };
             self.set_item_height(ix, active_h);
             let handle = self.input.read(cx).focus_handle(cx);
             handle.focus(window, cx);
@@ -1758,6 +1830,9 @@ impl EditorView {
         self.open_menu = None;
         self.clear_scrollbar_drag();
         self.clear_canvas_selection();
+        self.active_history = None;
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
         self.visible_row_bounds.borrow_mut().clear();
         self.parsed_cache.clear();
         self.formulas.clear();
@@ -1962,6 +2037,7 @@ impl EditorView {
             return;
         }
         if self.active_block.is_some() {
+            self.sync_active_draft_history(cx);
             let val = self.input.read(cx).value().to_string();
             let sel = self.input.read(cx).selected_range();
             let s = formatting::clamp_char_boundary(&val, sel.start);
@@ -1975,6 +2051,9 @@ impl EditorView {
                 self.input
                     .update(cx, |state, cx| state.replace(rep, &mut *window, cx));
             }
+            let next_val = self.input.read(cx).value().to_string();
+            let next_cur = self.input.read(cx).cursor();
+            self.record_active_discrete_step(next_val, next_cur);
             let handle = self.input.read(cx).focus_handle(cx);
             handle.focus(window, cx);
             cx.notify();
@@ -2008,6 +2087,7 @@ impl EditorView {
             return;
         }
         if let Some(ix) = self.active_block {
+            self.sync_active_draft_history(cx);
             let body = self.input.read(cx).value().to_string();
             match formatting::apply_block_format(&body, fmt) {
                 BlockOutcome::ModifyCurrent(next) => {
@@ -2015,13 +2095,15 @@ impl EditorView {
                         self.source_editor_and_row_height(ix, &next, self.last_source_content_w).1
                     } else {
                         let lines = next.split('\n').count().max(1);
-                        let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
-                        ((lines as f32) * 21.0 + 96.0)
-                            .clamp(140.0, 620.0)
-                            .max(base_h.min(620.0))
+                        let base_h = self.base_heights.get(ix).copied().unwrap_or(172.0);
+                        ((lines as f32) * 21.0 + 124.0)
+                            .clamp(172.0, 650.0)
+                            .max(base_h.min(650.0))
                     };
+                    let next_cur = next.len();
                     self.input
-                        .update(cx, |state, cx| state.set_value(next, &mut *window, cx));
+                        .update(cx, |state, cx| state.set_value(next.clone(), &mut *window, cx));
+                    self.record_active_discrete_step(next, next_cur);
                     self.set_item_height(ix, active_h);
                     let handle = self.input.read(cx).focus_handle(cx);
                     handle.focus(window, cx);
@@ -2801,6 +2883,8 @@ impl EditorView {
             "输入 Markdown 正文、代码块或 $LaTeX$ 公式（Esc 完成，Ctrl+Enter 新建下一段）"
         };
 
+        let init_cursor = clamped_cursor.unwrap_or(text.len());
+        let init_text_for_hist = text.clone();
         // 用 `&mut *window` 重借用，避免 `&mut Window` 被闭包移走。
         self.input.update(cx, |state, cx| {
             state.set_placeholder(placeholder, &mut *window, cx);
@@ -2812,6 +2896,9 @@ impl EditorView {
 
         self.active_block = Some(ix);
         self.selected_block = Some(ix);
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
+        self.reset_active_history(ix, init_text_for_hist, init_cursor);
         self.set_item_height(ix, active_h);
 
         let handle = self.input.read(cx).focus_handle(cx);
@@ -2819,20 +2906,25 @@ impl EditorView {
         cx.notify();
     }
 
-    /// 写回当前激活块并返回 `(原块下标, 写回后块数)`；若正文未改动走 O(1) 零开销快路径。
+    /// 写回当前激活块并返回 `(原块下标, 写回后块数)`；
+    /// 若存在块内多次原子操作，按步骤链逐条压入 `Document::history`，确保跨提交撤销依然每次仅退一步。
     fn commit_active_block_with_span(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<(usize, usize)> {
+        self.sync_active_draft_history(cx);
         let ix = self.active_block.take()?;
+        let hist = self.active_history.take();
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
 
-        let value = self.input.read(cx).value().to_string();
+        let raw_value = self.input.read(cx).value().to_string();
         let raw = self.doc.block_text(ix);
         let body = raw.trim_end_matches(&['\n', '\r'][..]);
 
         // 未改动快路径：跨块上下方向键游走时零 Rope 写入、零缓存清空、零大纲重扫。
-        if value == body {
+        if raw_value == body {
             let disp_h = if self.view_mode == ViewMode::Source {
                 self.source_editor_and_row_height(ix, body, self.last_source_content_w)
                     .1
@@ -2849,17 +2941,30 @@ impl EditorView {
             return Some((ix, 1));
         }
 
+        // 已编辑的独立单行公式块（如 `$$E=mc^2$$`）自动规范化为标准三行源码形式 `"$$\nE=mc^2\n$$"`。
+        let value = formatting::normalize_standalone_display_math(&raw_value);
         let separator = &raw[body.len()..];
-        let new_text = if separator.is_empty() {
-            format!("{value}\n\n")
-        } else {
-            format!("{value}{separator}")
-        };
+        let suffix = if separator.is_empty() { "\n\n" } else { separator };
+        let new_text = format!("{value}{suffix}");
+
+        // 构造原子步骤写回序列：保留本次编辑会话中每一步（含最终规范化态），供 Ctrl+Z 逐步回退。
+        let mut step_payloads: Vec<String> = Vec::new();
+        if let Some(h) = hist.filter(|h| h.block_ix == ix && h.cursor_idx > 0) {
+            for step in h.steps.iter().skip(1).take(h.cursor_idx) {
+                let payload = format!("{}{suffix}", step.text);
+                if step_payloads.last().map(|s| s.as_str()) != Some(payload.as_str()) {
+                    step_payloads.push(payload);
+                }
+            }
+        }
+        if step_payloads.last().map(|s| s.as_str()) != Some(new_text.as_str()) {
+            step_payloads.push(new_text.clone());
+        }
 
         let maybe_heading =
             text_may_contain_heading(&raw) || text_may_contain_heading(&new_text);
 
-        let new_blocks = if let Some(edit) = self.doc.replace_block(ix, &new_text) {
+        let new_blocks = if let Some(edit) = self.doc.replace_block_with_steps(ix, &step_payloads) {
             self.splice_heights(ix, 1, edit.new_blocks);
             self.parsed_cache.clear();
             self.refresh_headings_after_edit(ix, 1, edit.new_blocks, maybe_heading);
@@ -3188,6 +3293,9 @@ impl EditorView {
     /// 删除当前激活块（支持 `Ctrl+Z` 完整撤销）。
     fn delete_active_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_canvas_selection();
+        self.active_history = None;
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
         let Some(ix) = self.active_block.take() else {
             return;
         };
@@ -3232,11 +3340,584 @@ impl EditorView {
     /// 历史操作（撤销 / 重做）后刷新派生状态。
     fn refresh_after_history(&mut self, cx: &mut Context<Self>) {
         self.active_block = None;
+        self.active_history = None;
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
         self.clear_canvas_selection();
         self.parsed_cache.clear();
         self.refresh_headings();
         self.rebuild_all_heights();
         cx.notify();
+    }
+
+    // ------------------------------------------------------------ 细粒度单步撤销 / 重做与围栏智能补全
+
+    fn reset_active_history(&mut self, ix: usize, initial_text: String, cursor: usize) {
+        self.active_history = Some(ActiveBlockHistory {
+            block_ix: ix,
+            steps: vec![DraftStep {
+                text: initial_text,
+                cursor,
+                kind: AtomicEditKind::Discrete,
+                run_chars: 0,
+                at: Instant::now(),
+            }],
+            cursor_idx: 0,
+            edited_fence_line: None,
+        });
+    }
+
+    /// 显式记入一条不可合并的独立原子操作（粘贴、格式化、围栏自动闭合、代码语言补全等）。
+    fn record_active_discrete_step(&mut self, text: String, cursor: usize) {
+        let Some(ix) = self.active_block else {
+            return;
+        };
+        let now = Instant::now();
+        match self.active_history.as_mut() {
+            Some(h) if h.block_ix == ix => {
+                if h.steps[h.cursor_idx].text == text {
+                    h.steps[h.cursor_idx].cursor = cursor;
+                    return;
+                }
+                h.steps.truncate(h.cursor_idx + 1);
+                h.steps.push(DraftStep {
+                    text,
+                    cursor,
+                    kind: AtomicEditKind::Discrete,
+                    run_chars: 0,
+                    at: now,
+                });
+                if h.steps.len() > 256 {
+                    let excess = h.steps.len() - 256;
+                    h.steps.drain(1..=excess);
+                }
+                h.cursor_idx = h.steps.len() - 1;
+            }
+            _ => {
+                self.reset_active_history(ix, text, cursor);
+            }
+        }
+    }
+
+    /// 增量采样当前激活输入框的实时改动，按词/标点/换行/删除边界拆分为细粒度原子撤销步（IME 组合态跳过）。
+    fn sync_active_draft_history(&mut self, cx: &App) {
+        let Some(ix) = self.active_block else {
+            return;
+        };
+        let (live_text, cursor, is_composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.cursor(),
+                state.is_composing(),
+            )
+        };
+        if is_composing {
+            return;
+        }
+        let now = Instant::now();
+        let needs_init = !matches!(self.active_history.as_ref(), Some(h) if h.block_ix == ix);
+        if needs_init {
+            let saved = self.doc.edit_text(ix);
+            self.reset_active_history(ix, saved, 0);
+        }
+        let Some(h) = self.active_history.as_mut() else {
+            return;
+        };
+        if h.steps[h.cursor_idx].text == live_text {
+            h.steps[h.cursor_idx].cursor = cursor;
+            return;
+        }
+
+        let prev_text = h.steps[h.cursor_idx].text.clone();
+        let (kind, delta_chars) = classify_draft_edit(&prev_text, &live_text);
+
+        // 若此次编辑发生在开头的 ```` ``` ```` 围栏行上，标记行首以便已有闭合代码块也能弹出语言补全。
+        let line_start = line_bounds_at(&live_text, cursor).0;
+        let line_end = line_bounds_at(&live_text, cursor).1;
+        let line_trimmed = live_text[line_start..line_end].trim_start();
+        if line_trimmed.starts_with("```") {
+            h.edited_fence_line = Some(line_start);
+        } else if h.edited_fence_line == Some(line_start) {
+            h.edited_fence_line = None;
+        }
+
+        let at_tip = h.cursor_idx + 1 == h.steps.len();
+        let prev_step = &h.steps[h.cursor_idx];
+        let elapsed_ms = now.saturating_duration_since(prev_step.at).as_millis();
+        let can_coalesce = at_tip
+            && h.cursor_idx > 0
+            && match (prev_step.kind, kind) {
+                (AtomicEditKind::TypingWord, AtomicEditKind::TypingWord) => {
+                    elapsed_ms <= 480 && prev_step.run_chars + delta_chars <= 14
+                }
+                (AtomicEditKind::Delete, AtomicEditKind::Delete) => {
+                    elapsed_ms <= 420 && delta_chars <= 1 && prev_step.run_chars + delta_chars <= 10
+                }
+                (AtomicEditKind::WhitespaceOrPunct, AtomicEditKind::WhitespaceOrPunct) => {
+                    elapsed_ms <= 280 && delta_chars <= 1 && prev_step.run_chars + delta_chars <= 4
+                }
+                _ => false,
+            };
+
+        if can_coalesce {
+            let cur = &mut h.steps[h.cursor_idx];
+            cur.text = live_text;
+            cur.cursor = cursor;
+            cur.run_chars += delta_chars;
+            cur.at = now;
+        } else {
+            h.steps.truncate(h.cursor_idx + 1);
+            h.steps.push(DraftStep {
+                text: live_text,
+                cursor,
+                kind,
+                run_chars: delta_chars,
+                at: now,
+            });
+            if h.steps.len() > 256 {
+                let excess = h.steps.len() - 256;
+                h.steps.drain(1..=excess);
+            }
+            h.cursor_idx = h.steps.len() - 1;
+        }
+    }
+
+    fn active_in_block_undo_steps(&self, cx: &App) -> usize {
+        let Some(ix) = self.active_block else {
+            return 0;
+        };
+        let Some(h) = self.active_history.as_ref().filter(|h| h.block_ix == ix) else {
+            return 0;
+        };
+        let extra = usize::from(self.input.read(cx).value().as_ref() != h.steps[h.cursor_idx].text);
+        h.cursor_idx + extra
+    }
+
+    fn can_undo_any(&self, cx: &App) -> bool {
+        self.active_in_block_undo_steps(cx) > 0 || self.doc.history.can_undo()
+    }
+
+    fn can_redo_any(&self) -> bool {
+        let in_block = self
+            .active_block
+            .and_then(|ix| self.active_history.as_ref().filter(|h| h.block_ix == ix))
+            .is_some_and(|h| h.cursor_idx + 1 < h.steps.len());
+        in_block || self.doc.history.can_redo()
+    }
+
+    fn total_undo_depth(&self, cx: &App) -> usize {
+        self.doc.history.depth() + self.active_in_block_undo_steps(cx)
+    }
+
+    /// 统一单步撤销入口（覆盖 `Ctrl/Cmd+Z`、工具栏、编辑菜单，同时打通块内单步与跨块单步）。
+    fn perform_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.welcome {
+            return false;
+        }
+        self.sync_active_draft_history(cx);
+
+        // 1) 优先在当前激活块内仅撤销 1 步（保留编辑焦点与精准光标，不退出编辑态）。
+        if let Some(ix) = self.active_block {
+            if let Some(h) = self.active_history.as_mut().filter(|h| h.block_ix == ix) {
+                if h.cursor_idx > 0 {
+                    h.cursor_idx -= 1;
+                    let target_text = h.steps[h.cursor_idx].text.clone();
+                    let target_cursor = formatting::clamp_char_boundary(
+                        &target_text,
+                        h.steps[h.cursor_idx].cursor.min(target_text.len()),
+                    );
+                    self.fence_popup = None;
+                    self.dismissed_fence_key = None;
+                    self.input.update(cx, |state, cx| {
+                        state.set_value(target_text.clone(), &mut *window, cx);
+                        state.set_selected_range(target_cursor..target_cursor, cx);
+                    });
+                    self.update_active_row_height_for_text(ix, &target_text);
+                    let handle = self.input.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                    self.show_toast("已撤销上一步操作", false);
+                    cx.notify();
+                    return true;
+                }
+            }
+            // 当前块已回退到刚进入该块时的初态 -> 提交空改动并平滑衔接撤销文档历史中的上一步。
+            self.commit_active_block(None, cx);
+        }
+
+        let target_ix = self.doc.history.peek_undo_index();
+        if self.doc.undo() {
+            self.refresh_after_history(cx);
+            if let Some(tix) = target_ix {
+                let clamped = tix.min(self.doc.block_count().saturating_sub(1));
+                self.selected_block = Some(clamped);
+                self.scroll_handle
+                    .scroll_to_item(clamped, ScrollStrategy::Center);
+                if self.view_mode == ViewMode::Source && self.doc.block_count() > 0 {
+                    let end_off = self.doc.edit_text(clamped).len();
+                    self.activate_block_with_cursor(clamped, Some(end_off), window, cx);
+                }
+            }
+            self.show_toast("已撤销上一步修改", false);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// 统一单步重做入口（覆盖 `Ctrl/Cmd+Y`、`Ctrl/Cmd+Shift+Z`、工具栏、编辑菜单）。
+    fn perform_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.welcome {
+            return false;
+        }
+        self.sync_active_draft_history(cx);
+
+        if let Some(ix) = self.active_block {
+            if let Some(h) = self.active_history.as_mut().filter(|h| h.block_ix == ix) {
+                if h.cursor_idx + 1 < h.steps.len() {
+                    h.cursor_idx += 1;
+                    let target_text = h.steps[h.cursor_idx].text.clone();
+                    let target_cursor = formatting::clamp_char_boundary(
+                        &target_text,
+                        h.steps[h.cursor_idx].cursor.min(target_text.len()),
+                    );
+                    self.fence_popup = None;
+                    self.dismissed_fence_key = None;
+                    self.input.update(cx, |state, cx| {
+                        state.set_value(target_text.clone(), &mut *window, cx);
+                        state.set_selected_range(target_cursor..target_cursor, cx);
+                    });
+                    self.update_active_row_height_for_text(ix, &target_text);
+                    let handle = self.input.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                    self.show_toast("已重做下一步操作", false);
+                    cx.notify();
+                    return true;
+                }
+            }
+            if self.doc.history.can_redo() {
+                self.commit_active_block(None, cx);
+            }
+        }
+
+        let target_ix = self.doc.history.peek_redo_index();
+        if self.doc.redo() {
+            self.refresh_after_history(cx);
+            if let Some(tix) = target_ix {
+                let clamped = tix.min(self.doc.block_count().saturating_sub(1));
+                self.selected_block = Some(clamped);
+                self.scroll_handle
+                    .scroll_to_item(clamped, ScrollStrategy::Center);
+                if self.view_mode == ViewMode::Source && self.doc.block_count() > 0 {
+                    let end_off = self.doc.edit_text(clamped).len();
+                    self.activate_block_with_cursor(clamped, Some(end_off), window, cx);
+                }
+            }
+            self.show_toast("已重做修改", false);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn update_active_row_height_for_text(&mut self, ix: usize, text: &str) {
+        let active_h = if self.view_mode == ViewMode::Source {
+            self.source_editor_and_row_height(ix, text, self.last_source_content_w)
+                .1
+        } else {
+            let lines = text.split('\n').count().max(1);
+            let base_h = self.base_heights.get(ix).copied().unwrap_or(172.0);
+            let disp_h = self.display_height_for(ix, base_h);
+            ((lines as f32) * 21.0 + 124.0)
+                .clamp(172.0, 650.0)
+                .max(disp_h.min(650.0))
+        };
+        self.set_item_height(ix, active_h);
+    }
+
+    fn dedup_active_key_intercept(&mut self) -> bool {
+        if self
+            .last_key_intercept_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(16))
+        {
+            return true;
+        }
+        self.last_key_intercept_at = Some(Instant::now());
+        false
+    }
+
+    fn try_intercept_active_undo(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.input.read(cx).is_composing() {
+            return false;
+        }
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        self.perform_undo(window, cx);
+        true
+    }
+
+    fn try_intercept_active_redo(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.input.read(cx).is_composing() {
+            return false;
+        }
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        self.perform_redo(window, cx);
+        true
+    }
+
+    /// 实时同步代码块语言自动补全浮层（当光标位于开头的 ```` ``` ```` 或 ```` ```b ```` 行时触发）。
+    fn sync_fence_completion_popup(&mut self, cx: &App) {
+        let Some(ix) = self.active_block else {
+            self.fence_popup = None;
+            return;
+        };
+        if self.settings_open
+            || self.help_open
+            || self.about_open
+            || self.search_open
+            || self.pending_action.is_some()
+            || self.formula_modal.is_some()
+            || self.image_modal.is_some()
+        {
+            self.fence_popup = None;
+            return;
+        }
+
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing || sel.start != sel.end {
+            self.fence_popup = None;
+            return;
+        }
+        let cursor = formatting::clamp_char_boundary(&text, sel.start.min(text.len()));
+        let edited_line = self
+            .active_history
+            .as_ref()
+            .filter(|h| h.block_ix == ix)
+            .and_then(|h| h.edited_fence_line);
+
+        let Some((line_start, line_end, prefix, is_unclosed)) =
+            detect_opening_code_fence_at_cursor(&text, cursor)
+        else {
+            self.fence_popup = None;
+            return;
+        };
+
+        // 对已经闭合的既有代码块，仅在用户主动编辑开头围栏行且有非空前缀时弹出，绝不干扰方向键浏览。
+        let allow_popup = is_unclosed || (edited_line == Some(line_start) && !prefix.is_empty());
+        if !allow_popup {
+            self.fence_popup = None;
+            return;
+        }
+
+        if let Some((d_ix, d_ls, ref d_pref)) = self.dismissed_fence_key {
+            if d_ix == ix && d_ls == line_start && d_pref == &prefix {
+                self.fence_popup = None;
+                return;
+            }
+        }
+
+        let candidates = syntax::complete_code_languages(&prefix);
+        if candidates.is_empty() {
+            self.fence_popup = None;
+            return;
+        }
+
+        let selected_idx = match self.fence_popup.as_ref() {
+            Some(prev)
+                if prev.block_ix == ix
+                    && prev.line_start == line_start
+                    && prev.prefix == prefix =>
+            {
+                prev.selected_idx.min(candidates.len().saturating_sub(1))
+            }
+            _ => 0,
+        };
+
+        self.fence_popup = Some(FenceCompletionPopup {
+            block_ix: ix,
+            line_start,
+            line_end,
+            prefix,
+            candidates,
+            selected_idx,
+        });
+    }
+
+    fn try_fence_popup_move(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.input.read(cx).is_composing() {
+            return false;
+        }
+        self.sync_active_draft_history(cx);
+        self.sync_fence_completion_popup(cx);
+        let Some(popup) = self.fence_popup.as_mut() else {
+            return false;
+        };
+        if popup.candidates.is_empty() {
+            return false;
+        }
+        // 仅输入了 ```（前缀为空）且停在首项「纯代码块」时按 ↑，自动收起浮层并放行光标向上移动。
+        if delta < 0 && popup.prefix.is_empty() && popup.selected_idx == 0 {
+            self.dismissed_fence_key = Some((
+                popup.block_ix,
+                popup.line_start,
+                popup.prefix.clone(),
+            ));
+            self.fence_popup = None;
+            cx.notify();
+            return false;
+        }
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        let len = popup.candidates.len() as isize;
+        popup.selected_idx = ((popup.selected_idx as isize + delta).rem_euclid(len)) as usize;
+        cx.notify();
+        true
+    }
+
+    fn try_dismiss_fence_popup(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = self.fence_popup.take() else {
+            return false;
+        };
+        self.dismissed_fence_key = Some((popup.block_ix, popup.line_start, popup.prefix));
+        self.last_key_intercept_at = Some(Instant::now());
+        cx.notify();
+        true
+    }
+
+    fn confirm_fence_candidate(
+        &mut self,
+        candidate_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+        let Some(popup) = self.fence_popup.clone() else {
+            return false;
+        };
+        let Some(opt) = popup.candidates.get(candidate_idx) else {
+            return false;
+        };
+        self.sync_active_draft_history(cx);
+        let text = self.input.read(cx).value().to_string();
+        let cursor = self.input.read(cx).cursor();
+        let Some((next_text, next_cursor)) =
+            compute_auto_close_on_enter(&text, cursor, Some(opt.id))
+        else {
+            return false;
+        };
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
+        if let Some(h) = self.active_history.as_mut().filter(|h| h.block_ix == ix) {
+            h.edited_fence_line = None;
+        }
+        self.input.update(cx, |state, cx| {
+            state.set_value(next_text.clone(), &mut *window, cx);
+            state.set_selected_range(next_cursor..next_cursor, cx);
+        });
+        self.record_active_discrete_step(next_text.clone(), next_cursor);
+        self.update_active_row_height_for_text(ix, &next_text);
+        let handle = self.input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn try_confirm_fence_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.input.read(cx).is_composing() {
+            return false;
+        }
+        let Some(idx) = self.fence_popup.as_ref().map(|p| p.selected_idx) else {
+            return false;
+        };
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        self.confirm_fence_candidate(idx, window, cx)
+    }
+
+    /// 激活编辑态按 `Enter`：
+    /// 1. 若代码块语言补全浮层开启，确定选中语言并自动闭合尾部 ```` ``` ````，光标停在中间空行；
+    /// 2. 否则检测当前行是否为未闭合的 ```` ``` ```` / ```` ```lang ```` 或 `"$$"`，自动补全尾部闭合标记并将光标移至中间行。
+    fn try_handle_active_enter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing || sel.start != sel.end {
+            return false;
+        }
+
+        // 先同步草稿与语言补全浮层，杜绝高速连打时的跨帧竞态。
+        self.sync_active_draft_history(cx);
+        self.sync_fence_completion_popup(cx);
+
+        // 检查是否触发了语言补全浮层或自动闭合
+        let override_lang = self
+            .fence_popup
+            .as_ref()
+            .and_then(|p| p.candidates.get(p.selected_idx))
+            .map(|o| o.id);
+
+        let Some((next_text, next_cursor)) =
+            compute_auto_close_on_enter(&text, sel.start, override_lang)
+        else {
+            return false;
+        };
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+
+        self.fence_popup = None;
+        self.dismissed_fence_key = None;
+        if let Some(h) = self.active_history.as_mut().filter(|h| h.block_ix == ix) {
+            h.edited_fence_line = None;
+        }
+        self.input.update(cx, |state, cx| {
+            state.set_value(next_text.clone(), &mut *window, cx);
+            state.set_selected_range(next_cursor..next_cursor, cx);
+        });
+        self.record_active_discrete_step(next_text.clone(), next_cursor);
+        self.update_active_row_height_for_text(ix, &next_text);
+        let handle = self.input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+        true
     }
 
     // ------------------------------------------------------------ 搜索与导航
@@ -3471,15 +4152,13 @@ impl EditorView {
                 }
                 ("q", false) => self.request_action(PendingAction::QuitApp, window, cx),
                 ("z", false) => {
-                    if !self.welcome && self.active_block.is_none() && self.doc.undo() {
-                        self.refresh_after_history(cx);
-                        self.show_toast("已撤销上一步修改", false);
+                    if !self.welcome {
+                        self.perform_undo(window, cx);
                     }
                 }
                 ("z", true) | ("y", false) => {
-                    if !self.welcome && self.active_block.is_none() && self.doc.redo() {
-                        self.refresh_after_history(cx);
-                        self.show_toast("已重做修改", false);
+                    if !self.welcome {
+                        self.perform_redo(window, cx);
                     }
                 }
                 ("v", false) | ("v", true) if !m.alt => {
@@ -3734,6 +4413,9 @@ impl EditorView {
         standalone_display: bool,
         cx: &mut Context<Self>,
     ) {
+        if latex.trim().is_empty() {
+            return;
+        }
         let key = typst_engine::formula_key(&latex, display, scale_factor, is_dark);
         if self.formulas.contains_key(&key)
             || self.formula_errors.contains_key(&key)
@@ -5466,8 +6148,8 @@ impl EditorView {
                     ));
             }
             MenuId::Edit => {
-                let can_undo = !no_doc && self.doc.history.can_undo();
-                let can_redo = !no_doc && self.doc.history.can_redo();
+                let can_undo = !no_doc && self.can_undo_any(cx);
+                let can_redo = !no_doc && self.can_redo_any();
                 panel = panel
                     .child(self.menu_item_row(
                         201,
@@ -5476,11 +6158,8 @@ impl EditorView {
                         false,
                         !can_undo,
                         t,
-                        |this, _, _window, cx| {
-                            if this.doc.undo() {
-                                this.refresh_after_history(cx);
-                                this.show_toast("已撤销上一步修改", false);
-                            }
+                        |this, _, window, cx| {
+                            this.perform_undo(window, cx);
                         },
                         cx,
                     ))
@@ -5491,11 +6170,8 @@ impl EditorView {
                         false,
                         !can_redo,
                         t,
-                        |this, _, _window, cx| {
-                            if this.doc.redo() {
-                                this.refresh_after_history(cx);
-                                this.show_toast("已重做修改", false);
-                            }
+                        |this, _, window, cx| {
+                            this.perform_redo(window, cx);
                         },
                         cx,
                     ))
@@ -6125,8 +6801,8 @@ impl EditorView {
         let fg = t.text_secondary;
         let muted = t.text_muted;
         let dirty = self.has_unsaved_changes(cx);
-        let can_undo = self.doc.history.can_undo();
-        let can_redo = self.doc.history.can_redo();
+        let can_undo = self.can_undo_any(cx);
+        let can_redo = self.can_redo_any();
         let save_color = if dirty { t.accent_bar } else { fg };
 
         let right_hint = self.hovered_hint.unwrap_or(match self.view_mode {
@@ -6225,11 +6901,8 @@ impl EditorView {
                     .text_color(rgb(if can_undo { fg } else { muted }))
                     .into_any_element(),
                 t,
-                |this, _, _window, cx| {
-                    if this.doc.undo() {
-                        this.refresh_after_history(cx);
-                        this.show_toast("已撤销上一步修改", false);
-                    }
+                |this, _, window, cx| {
+                    this.perform_undo(window, cx);
                 },
                 cx,
             ))
@@ -6243,11 +6916,8 @@ impl EditorView {
                     .text_color(rgb(if can_redo { fg } else { muted }))
                     .into_any_element(),
                 t,
-                |this, _, _window, cx| {
-                    if this.doc.redo() {
-                        this.refresh_after_history(cx);
-                        this.show_toast("已重做修改", false);
-                    }
+                |this, _, window, cx| {
+                    this.perform_redo(window, cx);
                 },
                 cx,
             ))
@@ -9790,13 +10460,45 @@ impl EditorView {
                     cx.stop_propagation();
                 }
             }))
+            .capture_action(cx.listener(|this, _action: &Undo, window, cx| {
+                if this.try_intercept_active_undo(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &Redo, window, cx| {
+                if this.try_intercept_active_redo(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if !action.secondary
+                    && !action.shift
+                    && this.try_handle_active_enter(window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &IndentInline, window, cx| {
+                if this.try_confirm_fence_popup(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &Escape, _window, cx| {
+                if this.try_dismiss_fence_popup(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|this, _action: &MoveUp, window, cx| {
-                if this.try_cross_block_vertical_move(-1, window, cx) {
+                if this.try_fence_popup_move(-1, cx)
+                    || this.try_cross_block_vertical_move(-1, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _action: &MoveDown, window, cx| {
-                if this.try_cross_block_vertical_move(1, window, cx) {
+                if this.try_fence_popup_move(1, cx)
+                    || this.try_cross_block_vertical_move(1, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -9820,12 +10522,40 @@ impl EditorView {
                     cx.stop_propagation();
                     return;
                 }
+                if cmd && !m.alt {
+                    if key == "z" {
+                        let handled = if m.shift {
+                            this.try_intercept_active_redo(window, cx)
+                        } else {
+                            this.try_intercept_active_undo(window, cx)
+                        };
+                        if handled {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    } else if key == "y"
+                        && !m.shift
+                        && this.try_intercept_active_redo(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if !cmd && !m.alt && !m.shift {
                     let handled = match key {
-                        "up" => this.try_cross_block_vertical_move(-1, window, cx),
-                        "down" => this.try_cross_block_vertical_move(1, window, cx),
+                        "up" => {
+                            this.try_fence_popup_move(-1, cx)
+                                || this.try_cross_block_vertical_move(-1, window, cx)
+                        }
+                        "down" => {
+                            this.try_fence_popup_move(1, cx)
+                                || this.try_cross_block_vertical_move(1, window, cx)
+                        }
                         "left" => this.try_cross_block_horizontal_move(-1, window, cx),
                         "right" => this.try_cross_block_horizontal_move(1, window, cx),
+                        "enter" => this.try_handle_active_enter(window, cx),
+                        "tab" => this.try_confirm_fence_popup(window, cx),
+                        "escape" => this.try_dismiss_fence_popup(cx),
                         _ => false,
                     };
                     if handled {
@@ -10103,13 +10833,45 @@ impl EditorView {
                     cx.stop_propagation();
                 }
             }))
+            .capture_action(cx.listener(|this, _action: &Undo, window, cx| {
+                if this.try_intercept_active_undo(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &Redo, window, cx| {
+                if this.try_intercept_active_redo(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if !action.secondary
+                    && !action.shift
+                    && this.try_handle_active_enter(window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &IndentInline, window, cx| {
+                if this.try_confirm_fence_popup(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _action: &Escape, _window, cx| {
+                if this.try_dismiss_fence_popup(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|this, _action: &MoveUp, window, cx| {
-                if this.try_cross_block_vertical_move(-1, window, cx) {
+                if this.try_fence_popup_move(-1, cx)
+                    || this.try_cross_block_vertical_move(-1, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _action: &MoveDown, window, cx| {
-                if this.try_cross_block_vertical_move(1, window, cx) {
+                if this.try_fence_popup_move(1, cx)
+                    || this.try_cross_block_vertical_move(1, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -10133,12 +10895,40 @@ impl EditorView {
                     cx.stop_propagation();
                     return;
                 }
+                if cmd && !m.alt {
+                    if key == "z" {
+                        let handled = if m.shift {
+                            this.try_intercept_active_redo(window, cx)
+                        } else {
+                            this.try_intercept_active_undo(window, cx)
+                        };
+                        if handled {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    } else if key == "y"
+                        && !m.shift
+                        && this.try_intercept_active_redo(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if !cmd && !m.alt && !m.shift {
                     let handled = match key {
-                        "up" => this.try_cross_block_vertical_move(-1, window, cx),
-                        "down" => this.try_cross_block_vertical_move(1, window, cx),
+                        "up" => {
+                            this.try_fence_popup_move(-1, cx)
+                                || this.try_cross_block_vertical_move(-1, window, cx)
+                        }
+                        "down" => {
+                            this.try_fence_popup_move(1, cx)
+                                || this.try_cross_block_vertical_move(1, window, cx)
+                        }
                         "left" => this.try_cross_block_horizontal_move(-1, window, cx),
                         "right" => this.try_cross_block_horizontal_move(1, window, cx),
+                        "enter" => this.try_handle_active_enter(window, cx),
+                        "tab" => this.try_confirm_fence_popup(window, cx),
+                        "escape" => this.try_dismiss_fence_popup(cx),
                         _ => false,
                     };
                     if handled {
@@ -10156,6 +10946,13 @@ impl EditorView {
                 let cmd = m.control || m.platform;
                 if key == "escape" {
                     cx.stop_propagation();
+                    if this.try_dismiss_fence_popup(cx)
+                        || this
+                            .last_key_intercept_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(16))
+                    {
+                        return;
+                    }
                     this.commit_active_block(Some(window), cx);
                 } else if key == "enter" && cmd {
                     cx.stop_propagation();
@@ -10790,7 +11587,8 @@ impl EditorView {
                 col.into_any_element()
             }
             RichNode::CodeBlock { lang, code } => {
-                let label = if lang.is_empty() { "plain" } else { lang.as_str() };
+                let display_lang = syntax::language_display_name(lang);
+                let lang_accent = syntax::language_accent_color(lang, self.dark);
                 let line_count = code.lines().count().max(1);
                 let is_copied = self
                     .copied_code_block
@@ -10801,20 +11599,25 @@ impl EditorView {
                 let seg_start = self.preview_text_cursor;
                 let seg_end = seg_start + code.len();
                 self.preview_text_cursor = seg_end;
-                let code_el: AnyElement = if let Some(ref sel) = self.current_preview_sel {
+                let syntax_hl = syntax::highlight_code(lang, code, self.dark);
+                let final_hl = if let Some(ref sel) = self.current_preview_sel {
                     let ov_s = sel.start.max(seg_start);
                     let ov_e = sel.end.min(seg_end);
                     if ov_s < ov_e {
                         let local = (ov_s - seg_start)..(ov_e - seg_start);
-                        let hl = merge_text_selection_highlight(code, Vec::new(), local, t);
-                        StyledText::new(code.clone())
-                            .with_highlights(hl)
-                            .into_any_element()
+                        merge_text_selection_highlight(code, syntax_hl, local, t)
                     } else {
-                        code.clone().into_any_element()
+                        syntax_hl
                     }
                 } else {
+                    syntax_hl
+                };
+                let code_el: AnyElement = if final_hl.is_empty() {
                     code.clone().into_any_element()
+                } else {
+                    StyledText::new(code.clone())
+                        .with_highlights(final_hl)
+                        .into_any_element()
                 };
 
                 div()
@@ -10840,13 +11643,20 @@ impl EditorView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(lang_accent)),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.accent_bar))
-                                            .child(label.to_owned()),
+                                            .text_color(rgb(lang_accent))
+                                            .child(display_lang),
                                     )
                                     .child(
                                         div()
@@ -10912,7 +11722,7 @@ impl EditorView {
             }
             RichNode::DisplayMath { latex } => {
                 let seg_start = self.preview_text_cursor;
-                let seg_end = seg_start + latex.len() + 4;
+                let seg_end = seg_start + latex.len() + 6;
                 self.preview_text_cursor = seg_end;
                 let math_selected = self
                     .current_preview_sel
@@ -11375,6 +12185,28 @@ impl EditorView {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if latex.trim().is_empty() {
+            return div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(14.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(rgb(if selected { t.accent } else { t.border_hairline }))
+                .bg(rgb(if selected {
+                    t.accent_soft_bg
+                } else {
+                    t.bg_math_card
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .italic()
+                .text_color(rgb(t.text_muted))
+                .child("∑ 空白公式块 — 点击在 $$ 之间输入 LaTeX / Typst 数学公式…")
+                .into_any_element();
+        }
         if let Some(message) = error {
             return div()
                 .w_full()
@@ -11397,7 +12229,7 @@ impl EditorView {
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(t.text_primary))
-                        .child(format!("$${latex}$$")),
+                        .child(format!("$$\n{latex}\n$$")),
                 )
                 .into_any_element();
         }
@@ -17483,7 +18315,7 @@ impl EditorView {
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(t.text_muted))
-                    .child(format!("撤销 {}", self.doc.history.depth())),
+                    .child(format!("撤销 {}", self.total_undo_depth(cx))),
             )
             .child(div().w(px(1.0)).h(px(11.0)).bg(rgb(t.border_subtle)))
             .child(
@@ -17498,11 +18330,266 @@ impl EditorView {
                     .child(if is_dirty { "未保存" } else { "已保存" }),
             )
     }
+
+    /// ```` ``` ```` 代码块语言自动补全浮层：顶层绝对定位、永不被虚拟列表裁剪，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc` 与鼠标点击。
+    fn fence_completion_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.welcome || self.open_menu.is_some() {
+            return None;
+        }
+        let popup = self.fence_popup.as_ref()?;
+        if popup.candidates.is_empty() {
+            return None;
+        }
+
+        const MAX_VISIBLE: usize = 8;
+        let t = self.theme();
+        let vp = window.viewport_size();
+        let win_w = vp.width.as_f32().max(320.0);
+        let win_h = vp.height.as_f32().max(240.0);
+
+        let total = popup.candidates.len();
+        let visible_count = total.min(MAX_VISIBLE);
+        let popup_w = 276.0_f32;
+        let row_h = 28.0_f32;
+        let header_h = 26.0_f32;
+        let footer_h = if total > MAX_VISIBLE { 20.0 } else { 0.0 };
+        let popup_h = header_h + (visible_count as f32) * row_h + footer_h + 12.0;
+
+        let (cursor_bounds, line_h) = {
+            let state = self.input.read(cx);
+            let val = state.value();
+            let len = val.len();
+            let c = formatting::clamp_char_boundary(val.as_ref(), state.cursor().min(len));
+            let ls = formatting::clamp_char_boundary(val.as_ref(), popup.line_start.min(len));
+            let le = formatting::clamp_char_boundary(val.as_ref(), popup.line_end.min(len));
+            let b = state
+                .range_to_bounds(&(c..c))
+                .or_else(|| state.range_to_bounds(&(ls..le.max(ls))));
+            let lh = state
+                .line_height()
+                .map(|p| p.as_f32())
+                .unwrap_or(21.0)
+                .max(16.0);
+            (b, lh)
+        };
+
+        let (raw_left, anchor_top, anchor_bottom) = if let Some(b) = cursor_bounds {
+            let bx = b.origin.x.as_f32();
+            let by = b.origin.y.as_f32();
+            let bh = b.size.height.as_f32().max(line_h);
+            (bx, by, by + bh + 6.0)
+        } else if let Some(row) = self
+            .visible_row_bounds
+            .borrow()
+            .iter()
+            .copied()
+            .find(|r| r.ix == popup.block_ix)
+        {
+            (row.x + 28.0, row.y + 34.0, row.y + 62.0)
+        } else {
+            let fx = if self.sidebar_open && !self.zen_mode {
+                SIDEBAR_WIDTH + 48.0
+            } else {
+                48.0
+            };
+            (
+                fx,
+                MENUBAR_HEIGHT + TOOLBAR_HEIGHT + 64.0,
+                MENUBAR_HEIGHT + TOOLBAR_HEIGHT + 92.0,
+            )
+        };
+
+        let left = raw_left.clamp(12.0, (win_w - popup_w - 12.0).max(12.0));
+        let top = if anchor_bottom + popup_h <= win_h - STATUSBAR_HEIGHT - 8.0 {
+            anchor_bottom
+        } else if anchor_top - popup_h - 6.0 >= MENUBAR_HEIGHT + 4.0 {
+            anchor_top - popup_h - 6.0
+        } else {
+            (win_h - STATUSBAR_HEIGHT - popup_h - 8.0).max(MENUBAR_HEIGHT + 4.0)
+        };
+
+        let sel = popup.selected_idx.min(total.saturating_sub(1));
+        let win_start = if total <= MAX_VISIBLE {
+            0
+        } else {
+            sel.saturating_sub(MAX_VISIBLE / 2)
+                .min(total.saturating_sub(MAX_VISIBLE))
+        };
+        let win_end = (win_start + MAX_VISIBLE).min(total);
+
+        let header_title = if popup.prefix.is_empty() {
+            "选择代码块语言".to_owned()
+        } else {
+            format!("语言补全 · ```{}", popup.prefix)
+        };
+
+        let mut card = div()
+            .id("fence-completion-popup")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(popup_w))
+            .p(px(5.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(rgb(t.accent))
+            .bg(rgb(t.bg_elevated))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .h(px(header_h))
+                    .px(px(7.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_secondary))
+                            .child(header_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(t.text_muted))
+                            .child("↑↓ 选择 · Enter 确认"),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
+
+        for idx in win_start..win_end {
+            let opt = popup.candidates[idx];
+            let is_sel = idx == sel;
+            let dot_color = if self.dark {
+                opt.accent_dark
+            } else {
+                opt.accent_light
+            };
+            let id_label = if opt.id.is_empty() { "plain" } else { opt.id };
+            let row_bg = if is_sel {
+                t.accent_soft_bg
+            } else {
+                t.bg_elevated
+            };
+            let id_fg = if is_sel { t.accent_bar } else { t.text_primary };
+
+            card = card.child(
+                div()
+                    .id(("fence-lang-opt", idx))
+                    .w_full()
+                    .h(px(row_h))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(row_bg))
+                    .hover(move |s| {
+                        s.bg(rgb(if is_sel {
+                            t.accent_soft_bg
+                        } else {
+                            t.bg_hover
+                        }))
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.confirm_fence_candidate(idx, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(rgb(id_fg))
+                                    .child(id_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_muted))
+                                    .child(opt.label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(rgb(if is_sel { t.accent_bar } else { t.text_muted }))
+                            .child(opt.category),
+                    ),
+            );
+        }
+
+        if total > MAX_VISIBLE {
+            card = card
+                .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                .child(
+                    div()
+                        .h(px(footer_h))
+                        .px(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(9.5))
+                        .text_color(rgb(t.text_muted))
+                        .child(format!("第 {}/{} 项", sel + 1, total))
+                        .child("继续输入筛选 · Esc 关闭"),
+                );
+        }
+
+        Some(card.into_any_element())
+    }
 }
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_t0 = Instant::now();
+        self.sync_active_draft_history(cx);
+        self.sync_fence_completion_popup(cx);
         self.sync_window_title(window, cx);
         self.source_active_flag
             .set(self.view_mode == ViewMode::Source && self.active_block.is_some());
@@ -17668,6 +18755,10 @@ impl Render for EditorView {
             tree = tree.child(self.help_modal_overlay(cx));
         } else if self.about_open {
             tree = tree.child(self.about_modal_overlay(cx));
+        }
+
+        if let Some(popup) = self.fence_completion_overlay(window, cx) {
+            tree = tree.child(popup);
         }
 
         // 未保存修改确认弹窗永远置于最高层级，即使正在打开设置/关于弹窗也能立即提醒。
@@ -18834,9 +19925,9 @@ fn collect_rich_block_plain_text(block: &RichBlock) -> String {
                 out.push_str(code);
             }
             RichNode::DisplayMath { latex } => {
-                out.push_str("$$");
+                out.push_str("$$\n");
                 out.push_str(latex);
-                out.push_str("$$");
+                out.push_str("\n$$");
             }
             RichNode::Image { alt, src, .. } => {
                 out.push_str("![");
@@ -19017,13 +20108,385 @@ fn merge_text_selection_highlight(
     out
 }
 
+/// 判断字符是否为撤销分词边界（空白与常见中英文标点，保证单步撤销按词/标点/换行自然拆分）。
+fn is_word_break_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '，' | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+}
+
+/// 对比块内草稿前后快照，将本次改动归类为细粒度原子撤销步（返回 `(步类型, 变更字符数)`）。
+fn classify_draft_edit(old: &str, new: &str) -> (AtomicEditKind, usize) {
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let mut suffix = 0usize;
+    let max_suffix = min_len - prefix;
+    while suffix < max_suffix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(old.len() - suffix)
+            || !new.is_char_boundary(new.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let removed = &old[prefix..old.len() - suffix];
+    let inserted = &new[prefix..new.len() - suffix];
+    let rem_chars = removed.chars().count();
+    let ins_chars = inserted.chars().count();
+
+    if ins_chars == 0 && rem_chars > 0 {
+        if rem_chars == 1 && !removed.contains('\n') && !removed.contains('\r') {
+            return (AtomicEditKind::Delete, 1);
+        }
+        return (AtomicEditKind::Discrete, rem_chars);
+    }
+
+    if rem_chars == 0 && ins_chars > 0 {
+        if inserted.contains('\n') || inserted.contains('\r') {
+            return (AtomicEditKind::Newline, ins_chars);
+        }
+        if ins_chars == 1 {
+            if let Some(ch) = inserted.chars().next() {
+                if is_word_break_char(ch) {
+                    return (AtomicEditKind::WhitespaceOrPunct, 1);
+                }
+                return (AtomicEditKind::TypingWord, 1);
+            }
+        }
+        return (AtomicEditKind::Discrete, ins_chars);
+    }
+
+    (AtomicEditKind::Discrete, rem_chars.max(ins_chars).max(1))
+}
+
+/// 计算字节偏移 `cursor` 所在逻辑行的 `(line_start, line_end)`（自动剥离行尾 `\r`，保证 UTF-8 合法边界）。
+fn line_bounds_at(text: &str, cursor: usize) -> (usize, usize) {
+    let pos = formatting::clamp_char_boundary(text, cursor.min(text.len()));
+    let start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut end = text[pos..]
+        .find('\n')
+        .map(|i| pos + i)
+        .unwrap_or(text.len());
+    if end > start && text.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    (start, end)
+}
+
+fn iter_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            out.push((start, end));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let end = if bytes.len() > start && bytes[bytes.len() - 1] == b'\r' {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    out.push((start, end));
+    out
+}
+
+/// 解析单行反引号代码块围栏（最多 3 个前导空格，至少 3 个 `` ` ``），返回 `(前导缩进, 反引号数, 围栏后内容)`。
+fn parse_backtick_fence_line(line: &str) -> Option<(&str, usize, &str)> {
+    let indent_len = line.bytes().take_while(|&b| b == b' ').count();
+    if indent_len > 3 {
+        return None;
+    }
+    let rest = &line[indent_len..];
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    Some((&line[..indent_len], ticks, &rest[ticks..]))
+}
+
+/// 检测光标是否正位于一个开头代码块围栏行（如 ```` ``` ```` 或 ```` ```b ````），
+/// 返回 `Some((line_start, line_end, lang_prefix, is_unclosed))`；若位于闭合围栏行或已有代码块内部则返回 `None`。
+fn detect_opening_code_fence_at_cursor(
+    text: &str,
+    cursor: usize,
+) -> Option<(usize, usize, String, bool)> {
+    let pos = formatting::clamp_char_boundary(text, cursor.min(text.len()));
+    let (line_start, line_end) = line_bounds_at(text, pos);
+    let cur_line = &text[line_start..line_end];
+    let (indent, ticks, after) = parse_backtick_fence_line(cur_line)?;
+    let fence_end = line_start + indent.len() + ticks;
+    if pos < fence_end {
+        return None;
+    }
+    if after.contains('`') || after.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let lines = iter_line_ranges(text);
+    let mut open_before: Option<usize> = None;
+    for &(ls, le) in &lines {
+        if ls >= line_start {
+            break;
+        }
+        if let Some((_, t, a)) = parse_backtick_fence_line(&text[ls..le]) {
+            if let Some(open) = open_before {
+                if t >= open && a.trim().is_empty() {
+                    open_before = None;
+                }
+            } else if !a.contains('`') {
+                open_before = Some(t);
+            }
+        }
+    }
+    if open_before.is_some() {
+        return None;
+    }
+
+    let mut open_after: Option<usize> = Some(ticks);
+    for &(ls, le) in &lines {
+        if ls <= line_start {
+            continue;
+        }
+        if let Some((_, t, a)) = parse_backtick_fence_line(&text[ls..le]) {
+            if let Some(open) = open_after {
+                if t >= open && a.trim().is_empty() {
+                    open_after = None;
+                }
+            } else if !a.contains('`') {
+                open_after = Some(t);
+            }
+        }
+    }
+    Some((line_start, line_end, after.to_owned(), open_after.is_some()))
+}
+
+/// 在开头围栏行按下 `Enter`（或从语言补全浮层确认候选语言）时计算自动闭合结果 `(next_text, next_cursor)`：
+/// - ```` ``` ```` / ```` ```lang ```` -> 自动补全尾部 ```` ``` ```` 并将光标置于首尾标记之间的空行；
+/// - 已闭合代码块确认语言补全 -> 仅更新开头语言名并将光标移至下一行，不重复插入尾部 ```` ``` ````；
+/// - `$$` -> 自动补全为 `"$$\n\n$$"` 并将光标置于首尾 `$$` 之间的空行；
+/// - 处于闭合围栏行或代码块内部时返回 `None`，不误触发。
+fn compute_auto_close_on_enter(
+    text: &str,
+    cursor: usize,
+    override_lang: Option<&str>,
+) -> Option<(String, usize)> {
+    let pos = formatting::clamp_char_boundary(text, cursor.min(text.len()));
+    let (line_start, line_end) = line_bounds_at(text, pos);
+    let cur_line = &text[line_start..line_end];
+    let lines = iter_line_ranges(text);
+
+    // 先扫描光标所在行之前是否已处于未闭合代码块内部，并统计此前块外 `$$` 围栏数。
+    let mut open_code_before: Option<usize> = None;
+    let mut math_fences_before = 0usize;
+    for &(ls, le) in &lines {
+        if ls >= line_start {
+            break;
+        }
+        let ln = &text[ls..le];
+        if let Some((_, t, a)) = parse_backtick_fence_line(ln) {
+            if let Some(open) = open_code_before {
+                if t >= open && a.trim().is_empty() {
+                    open_code_before = None;
+                }
+            } else if !a.contains('`') {
+                open_code_before = Some(t);
+            }
+        } else if open_code_before.is_none() && ln.trim() == "$$" {
+            math_fences_before += 1;
+        }
+    }
+
+    if open_code_before.is_some() {
+        return None;
+    }
+
+    // 1) 代码块开头围栏：``` 或 ```lang
+    if let Some((indent, ticks, after)) = parse_backtick_fence_line(cur_line) {
+        let fence_end = line_start + indent.len() + ticks;
+        let at_eol = text[pos.min(line_end)..line_end].trim().is_empty();
+        if pos < fence_end || after.contains('`') || (override_lang.is_none() && !at_eol) {
+            return None;
+        }
+
+        let mut open_after: Option<usize> = Some(ticks);
+        for &(ls, le) in &lines {
+            if ls <= line_start {
+                continue;
+            }
+            if let Some((_, t, a)) = parse_backtick_fence_line(&text[ls..le]) {
+                if let Some(open) = open_after {
+                    if t >= open && a.trim().is_empty() {
+                        open_after = None;
+                    }
+                } else if !a.contains('`') {
+                    open_after = Some(t);
+                }
+            }
+        }
+        let is_unclosed = open_after.is_some();
+        if !is_unclosed && override_lang.is_none() {
+            return None;
+        }
+
+        let lang = override_lang.unwrap_or_else(|| after.trim());
+        let ticks_str = "`".repeat(ticks);
+        let header = format!("{indent}{ticks_str}{lang}");
+        let tail = &text[line_end..];
+
+        if !is_unclosed {
+            let nl_len = if tail.starts_with("\r\n") {
+                2
+            } else if tail.starts_with('\n') {
+                1
+            } else {
+                0
+            };
+            let next_text = format!("{}{}{}", &text[..line_start], header, tail);
+            let next_cursor = line_start + header.len() + nl_len;
+            return Some((next_text, next_cursor));
+        }
+
+        if tail.trim().is_empty() {
+            let next_text = format!(
+                "{}{header}\n{indent}\n{indent}{ticks_str}",
+                &text[..line_start]
+            );
+            let next_cursor = line_start + header.len() + 1 + indent.len();
+            return Some((next_text, next_cursor));
+        }
+
+        let trimmed_tail = tail.trim_end_matches(['\r', '\n']);
+        if override_lang.is_some() {
+            let nl_len = if tail.starts_with("\r\n") {
+                2
+            } else if tail.starts_with('\n') {
+                1
+            } else {
+                0
+            };
+            let next_text = format!(
+                "{}{header}{trimmed_tail}\n{indent}{ticks_str}",
+                &text[..line_start]
+            );
+            let next_cursor = line_start + header.len() + nl_len;
+            return Some((next_text, next_cursor));
+        }
+
+        let next_text = format!(
+            "{}{header}\n{indent}{trimmed_tail}\n{indent}{ticks_str}",
+            &text[..line_start]
+        );
+        let next_cursor = line_start + header.len() + 1 + indent.len();
+        return Some((next_text, next_cursor));
+    }
+
+    // 2) 公式块开头围栏：$$
+    if override_lang.is_some() {
+        return None;
+    }
+    let indent_len = cur_line.bytes().take_while(|&b| b == b' ').count();
+    if indent_len > 3 || cur_line[indent_len..].trim() != "$$" {
+        return None;
+    }
+    let at_eol = text[pos.min(line_end)..line_end].trim().is_empty();
+    if pos < line_start + indent_len + 2 || !at_eol {
+        return None;
+    }
+    // 此前块外已有奇数个 `$$` -> 当前行为闭合围栏，直接放行普通换行。
+    if math_fences_before % 2 == 1 {
+        return None;
+    }
+
+    let mut code_open: Option<usize> = None;
+    let mut math_open = true;
+    for &(ls, le) in &lines {
+        if ls <= line_start {
+            continue;
+        }
+        let ln = &text[ls..le];
+        if let Some((_, t, a)) = parse_backtick_fence_line(ln) {
+            if let Some(open) = code_open {
+                if t >= open && a.trim().is_empty() {
+                    code_open = None;
+                }
+            } else if !a.contains('`') {
+                code_open = Some(t);
+            }
+        } else if code_open.is_none() && ln.trim() == "$$" {
+            math_open = !math_open;
+        }
+    }
+    if !math_open {
+        return None;
+    }
+
+    let indent = &cur_line[..indent_len];
+    let tail = &text[line_end..];
+    if tail.trim().is_empty() {
+        let next_text = format!("{}{indent}$$\n{indent}\n{indent}$$", &text[..line_start]);
+        let next_cursor = line_start + indent.len() + 3 + indent.len();
+        return Some((next_text, next_cursor));
+    }
+
+    let trimmed_tail = tail.trim_end_matches(['\r', '\n']);
+    let next_text = format!(
+        "{}{indent}$$\n{indent}{trimmed_tail}\n{indent}$$",
+        &text[..line_start]
+    );
+    let next_cursor = line_start + indent.len() + 3 + indent.len();
+    Some((next_text, next_cursor))
+}
+
 #[cfg(test)]
 mod editor_interaction_tests {
     use gpui_kit::FontWeight;
 
     use super::{
-        collect_rich_block_plain_text, detect_block_format_label, merge_text_selection_highlight,
-        reconstruct_gfm_table_markdown, span_highlight, table_markdown_for_copy,
+        classify_draft_edit, collect_rich_block_plain_text, compute_auto_close_on_enter,
+        detect_block_format_label, detect_opening_code_fence_at_cursor,
+        merge_text_selection_highlight, reconstruct_gfm_table_markdown, span_highlight,
+        table_markdown_for_copy, AtomicEditKind,
     };
     use crate::markdown::{self, RichNode, SpanStyle};
     use crate::theme::Theme;
@@ -19104,5 +20567,81 @@ mod editor_interaction_tests {
         let block = markdown::parse_rich_block("| A | B |\n| --- | --- |\n| 1 | 2 |");
         let plain = collect_rich_block_plain_text(&block);
         assert_eq!(plain, "A\tB\n1\t2");
+
+        let math_block = markdown::parse_rich_block("$$\nE = mc^2\n$$");
+        let math_plain = collect_rich_block_plain_text(&math_block);
+        assert_eq!(math_plain, "$$\nE = mc^2\n$$");
+    }
+
+    #[test]
+    fn auto_close_code_fence_and_math_fence_on_enter() {
+        // 1) 纯 ``` + Enter -> 自动补全尾部 ```，光标停在首尾之间空行
+        assert_eq!(
+            compute_auto_close_on_enter("```", 3, None),
+            Some(("```\n\n```".to_owned(), 4))
+        );
+
+        // 2) ```b + 补全确认 bash -> ```bash\n\n``` 且光标停在中间空行
+        assert_eq!(
+            compute_auto_close_on_enter("```b", 4, Some("bash")),
+            Some(("```bash\n\n```".to_owned(), 8))
+        );
+
+        // 3) ```rust + Enter（无补全覆盖）-> 自动补全尾部 ```
+        assert_eq!(
+            compute_auto_close_on_enter("```rust", 7, None),
+            Some(("```rust\n\n```".to_owned(), 8))
+        );
+
+        // 4) 已闭合代码块更新语言名，绝不重复插入尾部 ```
+        let existing = "```py\nprint(1)\n```";
+        assert_eq!(
+            compute_auto_close_on_enter(existing, 5, Some("python")),
+            Some(("```python\nprint(1)\n```".to_owned(), 10))
+        );
+        // 已闭合代码块无补全覆盖按 Enter -> 返回 None（放行普通换行）
+        assert_eq!(compute_auto_close_on_enter(existing, 5, None), None);
+
+        // 5) 光标位于闭合尾部 ``` 行 -> 不误触发自动闭合
+        let closed = "```rust\nfn main() {}\n```";
+        assert_eq!(detect_opening_code_fence_at_cursor(closed, closed.len()), None);
+        assert_eq!(compute_auto_close_on_enter(closed, closed.len(), None), None);
+
+        // 6) $$ + Enter -> 自动补全为标准三行公式源码，光标停在中间空行
+        assert_eq!(
+            compute_auto_close_on_enter("$$", 2, None),
+            Some(("$$\n\n$$".to_owned(), 3))
+        );
+        // 闭合的 $$ 行按 Enter -> 返回 None
+        let closed_math = "$$\nE = mc^2\n$$";
+        assert_eq!(
+            compute_auto_close_on_enter(closed_math, closed_math.len(), None),
+            None
+        );
+        // 代码块内部的 $$ 绝不误触发公式自动闭合
+        let inside_code = "```tex\n$$";
+        assert_eq!(
+            compute_auto_close_on_enter(inside_code, inside_code.len(), None),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_draft_edit_distinguishes_typing_newline_delete_and_discrete() {
+        assert_eq!(classify_draft_edit("a", "ab"), (AtomicEditKind::TypingWord, 1));
+        assert_eq!(
+            classify_draft_edit("ab", "ab "),
+            (AtomicEditKind::WhitespaceOrPunct, 1)
+        );
+        assert_eq!(classify_draft_edit("ab", "ab\n"), (AtomicEditKind::Newline, 1));
+        assert_eq!(classify_draft_edit("abc", "ab"), (AtomicEditKind::Delete, 1));
+        assert_eq!(
+            classify_draft_edit("", "你好世界"),
+            (AtomicEditKind::Discrete, 4)
+        );
+        assert_eq!(
+            classify_draft_edit("hello", "world"),
+            (AtomicEditKind::Discrete, 5)
+        );
     }
 }

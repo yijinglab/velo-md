@@ -280,6 +280,15 @@ pub fn apply_block_format(current_body: &str, fmt: BlockFormat) -> BlockOutcome 
             let tpl = "$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$".to_owned();
             if trimmed.is_empty() {
                 BlockOutcome::ModifyCurrent(tpl)
+            } else if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4 {
+                let inner = trimmed[2..trimmed.len() - 2].trim();
+                if !trimmed.contains('\n') && !inner.is_empty() {
+                    // 单行 `$$formula$$` 直接规范化为 `$$\nformula\n$$`
+                    BlockOutcome::ModifyCurrent(format!("$$\n{inner}\n$$"))
+                } else {
+                    // 已是多行公式块时二次点击取消公式围栏
+                    BlockOutcome::ModifyCurrent(inner.to_owned())
+                }
             } else {
                 BlockOutcome::InsertNew(tpl)
             }
@@ -300,6 +309,67 @@ pub fn apply_block_format(current_body: &str, fmt: BlockFormat) -> BlockOutcome 
             }
         }
     }
+}
+
+/// 将独立单行块级公式 `$$公式$$`（或 `\[公式\]`）规范化为标准三行源码形式
+/// `"$$\n公式\n$$"`；代码块围栏内部及行内正文中的公式原样保留。
+pub fn normalize_standalone_display_math(text: &str) -> String {
+    if !text.contains("$$") && !text.contains("\\[") {
+        return text.to_owned();
+    }
+    let mut out = Vec::new();
+    let mut in_code_fence: Option<(u8, usize)> = None;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed_start = line.trim_start();
+        let lead = line.len() - trimmed_start.len();
+        let indent = &line[..lead];
+        let trimmed = trimmed_start.trim_end();
+
+        if let Some((marker, min_len)) = in_code_fence {
+            if lead <= 3 {
+                let run = trimmed.bytes().take_while(|&b| b == marker).count();
+                if run >= min_len && trimmed[run..].trim().is_empty() {
+                    in_code_fence = None;
+                }
+            }
+            out.push(line.to_owned());
+            continue;
+        }
+        if lead <= 3 {
+            let b = trimmed.as_bytes();
+            if let Some(&first) = b.first() {
+                if first == b'`' || first == b'~' {
+                    let run = b.iter().take_while(|&&c| c == first).count();
+                    if run >= 3 && !(first == b'`' && b[run..].contains(&b'`')) {
+                        in_code_fence = Some((first, run));
+                        out.push(line.to_owned());
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if trimmed.len() > 4 && trimmed.starts_with("$$") && trimmed.ends_with("$$") {
+            let inner = trimmed[2..trimmed.len() - 2].trim();
+            if !inner.is_empty() && !inner.contains("$$") {
+                out.push(format!("{indent}$$"));
+                out.push(format!("{indent}{inner}"));
+                out.push(format!("{indent}$$"));
+                continue;
+            }
+        } else if trimmed.len() > 4 && trimmed.starts_with("\\[") && trimmed.ends_with("\\]") {
+            let inner = trimmed[2..trimmed.len() - 2].trim();
+            if !inner.is_empty() && !inner.contains("\\]") {
+                out.push(format!("{indent}$$"));
+                out.push(format!("{indent}{inner}"));
+                out.push(format!("{indent}$$"));
+                continue;
+            }
+        }
+        out.push(line.to_owned());
+    }
+    out.join("\n")
 }
 
 fn leading_heading_level(trimmed: &str) -> usize {
@@ -402,5 +472,23 @@ mod tests {
             BlockOutcome::InsertNew(tbl) => assert!(tbl.contains("| --- |")),
             other => panic!("expected InsertNew, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn normalize_standalone_display_math_formats_to_multiline_and_skips_code_fences() {
+        assert_eq!(
+            normalize_standalone_display_math("$$E = mc^2$$"),
+            "$$\nE = mc^2\n$$"
+        );
+        assert_eq!(
+            normalize_standalone_display_math("\\[a^2 + b^2 = c^2\\]"),
+            "$$\na^2 + b^2 = c^2\n$$"
+        );
+        // 代码围栏内部绝不改写
+        let fenced = "```tex\n$$E = mc^2$$\n```";
+        assert_eq!(normalize_standalone_display_math(fenced), fenced);
+        // 已经是标准多行形式保持不变
+        let multi = "$$\nE = mc^2\n$$";
+        assert_eq!(normalize_standalone_display_math(multi), multi);
     }
 }

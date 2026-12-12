@@ -918,12 +918,44 @@ fn find_closing_latex_delim(
     None
 }
 
+/// 识别独立多行公式围栏 `$$\n...\n$$`（或 `\[\n...\n\]`），涵盖刚自动闭合的空公式块 `$$\n\n$$`
+/// 以及内部含空行的多行对齐公式，避免 `pulldown-cmark` 因内部空行将 `$$` 拆碎为普通段落。
+fn extract_standalone_fenced_display_math(trimmed: &str) -> Option<String> {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let first = lines.first()?.trim();
+    let last = lines.last()?.trim();
+    let (open, close) = if first == "$$" && last == "$$" {
+        ("$$", "$$")
+    } else if first == "\\[" && last == "\\]" {
+        ("\\[", "\\]")
+    } else {
+        return None;
+    };
+    let inner_lines = &lines[1..lines.len() - 1];
+    if inner_lines.iter().any(|l| {
+        let t = l.trim();
+        t == open || t == close
+    }) {
+        return None;
+    }
+    Some(inner_lines.join("\n").trim().to_owned())
+}
+
 /// 多行块级解析：完整支持标题、段落、引用、嵌套列表、任务框、围栏代码块、
 /// GFM 表格、水平分割线、行内/块级公式与 Windows/HTML 图片。
 pub fn parse_rich_block(text: &str) -> RichBlock {
     let trimmed = text.trim_end_matches(&['\n', '\r'][..]);
     if trimmed.trim().is_empty() {
         return RichBlock::default();
+    }
+
+    if let Some(latex) = extract_standalone_fenced_display_math(trimmed) {
+        return RichBlock {
+            nodes: vec![RichNode::DisplayMath { latex }],
+        };
     }
 
     let img_normalized = normalize_markdown_images_for_cmark(trimmed);
@@ -2478,5 +2510,20 @@ mod tests {
             }
             other => panic!("期望无表头续接表格，实际: {other:?}"),
         }
+    }
+
+    #[test]
+    fn fenced_multiline_and_empty_display_math_parse_cleanly() {
+        let empty_math = parse_rich_block("$$\n\n$$");
+        assert!(matches!(
+            empty_math.nodes.as_slice(),
+            [RichNode::DisplayMath { latex }] if latex.is_empty()
+        ));
+
+        let with_blank = parse_rich_block("$$\na = 1\n\nb = 2\n$$");
+        assert!(matches!(
+            with_blank.nodes.as_slice(),
+            [RichNode::DisplayMath { latex }] if latex == "a = 1\n\nb = 2"
+        ));
     }
 }
