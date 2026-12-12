@@ -20619,7 +20619,7 @@ fn compute_auto_close_on_enter(
 
 /// 估算左侧边栏当前页签内容总高度（用于展开目录首帧在 GPUI 排版产出 `max_offset` 前即刻显示滚动条）。
 fn estimate_sidebar_tab_content_height(
-    tab: u8,
+    tab: usize,
     has_workspace: bool,
     folder_entry_count: usize,
     recent_count: usize,
