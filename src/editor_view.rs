@@ -3767,28 +3767,37 @@ impl EditorView {
         }
         self.sync_active_draft_history(cx);
         self.sync_fence_completion_popup(cx);
-        let Some(popup) = self.fence_popup.as_mut() else {
+        let Some((block_ix, line_start, prefix_empty, selected_idx, len)) =
+            self.fence_popup.as_ref().map(|p| {
+                (
+                    p.block_ix,
+                    p.line_start,
+                    p.prefix.is_empty(),
+                    p.selected_idx,
+                    p.candidates.len(),
+                )
+            })
+        else {
             return false;
         };
-        if popup.candidates.is_empty() {
+        if len == 0 {
             return false;
         }
         // 仅输入了 ```（前缀为空）且停在首项「纯代码块」时按 ↑，自动收起浮层并放行光标向上移动。
-        if delta < 0 && popup.prefix.is_empty() && popup.selected_idx == 0 {
-            self.dismissed_fence_key = Some((
-                popup.block_ix,
-                popup.line_start,
-                popup.prefix.clone(),
-            ));
-            self.fence_popup = None;
+        if delta < 0 && prefix_empty && selected_idx == 0 {
+            if let Some(p) = self.fence_popup.take() {
+                self.dismissed_fence_key = Some((block_ix, line_start, p.prefix));
+            }
             cx.notify();
             return false;
         }
         if self.dedup_active_key_intercept() {
             return true;
         }
-        let len = popup.candidates.len() as isize;
-        popup.selected_idx = ((popup.selected_idx as isize + delta).rem_euclid(len)) as usize;
+        if let Some(popup) = self.fence_popup.as_mut() {
+            let n = len as isize;
+            popup.selected_idx = ((selected_idx as isize + delta).rem_euclid(n)) as usize;
+        }
         cx.notify();
         true
     }
