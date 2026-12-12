@@ -332,7 +332,12 @@ pub fn spawn_editor_window(doc: Option<Document>, cx: &mut gpui_kit::App) {
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| EditorView::new(doc, window, cx))
+        let view = cx.new(|cx| EditorView::new(doc, window, cx));
+        let view_handle = view.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            view_handle.update(cx, |this, cx| this.handle_window_should_close(window, cx))
+        });
+        view
     })
     .detach_and_log_err(cx);
 }

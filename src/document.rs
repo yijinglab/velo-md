@@ -820,6 +820,43 @@ impl Document {
         self.replace_block(ix, "")
     }
 
+    /// 删除 `[start_ix, end_ix]`（含两端）范围内的连续块，支持单次 `Ctrl+Z` 完整撤销。
+    /// 若整份文档所有块都被删除，则保留一个空白可编辑块以确保画布始终可点击。
+    pub fn delete_block_range(&mut self, start_ix: usize, end_ix: usize) -> Option<BlockEdit> {
+        if self.blocks.is_empty() || start_ix >= self.blocks.len() {
+            return None;
+        }
+        let end_clamped = end_ix.min(self.blocks.len() - 1);
+        if end_clamped < start_ix {
+            return None;
+        }
+        let count = end_clamped - start_ix + 1;
+        if count == 1 {
+            return self.delete_block(start_ix);
+        }
+        let first = *self.blocks.get(start_ix)?;
+        let last = *self.blocks.get(end_clamped)?;
+        let old_text = self.rope.byte_slice(first.start..last.end).to_string();
+        let new_text = if count >= self.blocks.len() {
+            "\n\n"
+        } else {
+            ""
+        };
+        let edit = self.replace_span(start_ix, count, new_text)?;
+        let had_redo = self.history.can_redo();
+        if old_text != new_text {
+            self.history.push(EditRecord {
+                index: start_ix,
+                old_text,
+                new_text: new_text.to_owned(),
+                old_count: count,
+                new_count: edit.new_blocks,
+            });
+            self.bump_revision(had_redo);
+        }
+        Some(edit)
+    }
+
     /// 单趟为全文估算预览行高（GUI 打开文档时调用一次，不影响 `--headless-bench`）。
     ///
     /// 无换行超长硬切块（如 Base64）返回固定摘要高度；超长多行表格/列表与围栏代码块按实际内容估算。
@@ -2459,6 +2496,51 @@ msf5 >\n\
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].level, 3);
         assert_eq!(live[0].title, "实时草稿标题");
+    }
+
+    #[test]
+    fn insert_before_and_delete_block_range_roundtrip_with_undo() {
+        let mut doc = Document::from_bytes("第一段\n\n第二段\n\n第三段\n\n".as_bytes());
+        assert_eq!(doc.block_count(), 3);
+
+        // 在第 0 块上方插入（anchor = None）
+        let new0 = doc.insert_block_after(None, "顶置段落");
+        assert_eq!(new0, 0);
+        assert_eq!(doc.block_count(), 4);
+        assert_eq!(doc.edit_text(0), "顶置段落");
+        assert_eq!(doc.edit_text(1), "第一段");
+
+        // 在第 2 块（"第二段"）上方插入（anchor = Some(1)）
+        let new2 = doc.insert_block_after(Some(1), "中间插入");
+        assert_eq!(new2, 2);
+        assert_eq!(doc.block_count(), 5);
+        assert_eq!(doc.edit_text(2), "中间插入");
+        assert_eq!(doc.edit_text(3), "第二段");
+
+        // 撤销中间插入
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 4);
+        assert_eq!(doc.edit_text(2), "第二段");
+
+        // 批量删除第 1..=2 块并支持单次撤销/重做
+        let edit = doc.delete_block_range(1, 2).expect("range delete");
+        assert_eq!(edit.new_blocks, 0);
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.edit_text(0), "顶置段落");
+        assert_eq!(doc.edit_text(1), "第三段");
+
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 4);
+        assert_eq!(doc.edit_text(1), "第一段");
+        assert_eq!(doc.edit_text(2), "第二段");
+
+        // 全选删除全部块后仍保留一个空白可编辑块
+        let full_edit = doc.delete_block_range(0, 3).expect("full range delete");
+        assert_eq!(full_edit.new_blocks, 1);
+        assert_eq!(doc.block_count(), 1);
+        assert_eq!(doc.edit_text(0), "");
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 4);
     }
 }
 

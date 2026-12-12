@@ -8,7 +8,7 @@
 //! - 按 `Ctrl/Cmd + Enter` -> 写回当前块并在下方无缝新建并聚焦下一块；
 //! - 双击公式或点 `2x` -> 打开 2x Retina BGRA 放大检验灯箱。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -101,6 +101,8 @@ enum PendingAction {
     Import,
     New,
     GoWelcome,
+    CloseWindow,
+    QuitApp,
 }
 
 /// 已上传/封装给 GPUI 的公式位图及其逻辑显示尺寸。
@@ -185,11 +187,76 @@ struct ImageModalState {
     error: Option<String>,
 }
 
-/// 滚动条拖拽目标区域：右侧主画布虚拟列表或左侧边栏（目录树 / 大纲 / 指标）。
+/// 滚动条与分栏拖拽目标区域：右侧主画布滚动条、左侧边栏滚动条、或双栏模式中间分栏线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollbarTarget {
     Canvas,
     Sidebar,
+    SplitDivider,
+}
+
+/// 画布文本选区端点：块下标 + 该块纯文本（预览态）或源码（源码态）内的合法 UTF-8 字节偏移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CanvasSelectionPoint {
+    block_ix: usize,
+    offset: usize,
+}
+
+/// 画布级文本与跨块选区（在流式视图、分栏模式与源码跨块拖拽中共享）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CanvasSelection {
+    anchor: CanvasSelectionPoint,
+    focus: CanvasSelectionPoint,
+    /// `true` 表示按源码文本坐标系选区（纯源码模式 / 分栏左侧源码栏）；
+    /// `false` 表示按流式预览渲染文本坐标系选区（流式视图 / 分栏右侧预览栏）。
+    source_pane: bool,
+}
+
+impl CanvasSelection {
+    fn ordered(&self) -> (CanvasSelectionPoint, CanvasSelectionPoint) {
+        if self.anchor.block_ix < self.focus.block_ix
+            || (self.anchor.block_ix == self.focus.block_ix
+                && self.anchor.offset <= self.focus.offset)
+        {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
+/// 视口内单行窗格的实时屏幕命中盒（每帧由 0×0 探针更新，零事件拦截）。
+#[derive(Clone, Copy)]
+struct RowHitBox {
+    ix: usize,
+    source_pane: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// 鼠标拖拽文本选区实时状态（由窗口 Capture 级事件驱动，支持单块划词 + 跨块连选 + 边缘滚动）。
+#[derive(Clone, Copy)]
+struct DragSelectState {
+    anchor: CanvasSelectionPoint,
+    source_pane: bool,
+    start_x: f32,
+    start_y: f32,
+    last_x: f32,
+    last_y: f32,
+    /// 是否已超过拖动阈值或越出起始块边界而升级为可见画布选区。
+    promoted: bool,
+    /// 纯源码模式激活态内的初始拖拽：先放行 Textarea 原生单块划词，一旦指针跨出起始块立即无缝接管为跨块选区。
+    deferred_source_multi: bool,
+    last_notify: Instant,
+    last_autoscroll: Instant,
+    trailing_scheduled: bool,
+    generation: u64,
 }
 
 /// 滚动条拖拽状态（右侧主画布与左侧边栏共用窗口 Capture 级追踪）：
@@ -316,12 +383,16 @@ pub struct EditorView {
     last_preview_content_w: f32,
     /// 最近一次纯源码模式栏的实际排版宽度（逻辑像素），供无框直编与跨块折行定位复用。
     last_source_content_w: f32,
+    /// 最近一次双栏模式左侧源码栏的实际外部宽度（逻辑像素），供左右行高同步与拖拽命中复用。
+    last_split_left_w: f32,
+    /// 双栏模式左右分栏比例（`0.22..=0.78`，默认 `0.50`，双击中间分栏线重置）。
+    split_ratio: f32,
+    /// 双栏模式中间分栏拖拽柄悬停态。
+    split_divider_hovered: bool,
     /// 240 帧环形缓冲区：记录 `EditorView::render` 主线程耗时（微秒），计算实时 p99。
     frame_times_us: [u32; FRAME_RING_LEN],
     frame_cursor: usize,
     frame_samples: usize,
-    /// 双击公式块检测：刚单击激活含公式块时记录 `(block_ix, latex, Instant)`。
-    last_math_activate: Option<(usize, String, Instant)>,
     /// 防重入时间戳：拦截 `Paste` action + `capture_key_down` + 根快捷键冒泡重复触发图片粘贴。
     last_image_paste_at: Option<Instant>,
     /// 防重入时间戳：避免同一物理方向键同时触发 `capture_action` 与 `capture_key_down` 跨跳两块。
@@ -330,12 +401,33 @@ pub struct EditorView {
     vertical_goal_x: Option<(f32, Instant)>,
     /// 2x Retina 公式放大灯箱。
     formula_modal: Option<FormulaModalState>,
-    /// 最近点击「复制代码」的块编号与时间戳，用于短时展示「已复制 ✓」。
+    /// 最近点击「复制代码」的块编号与时间戳，用于短时展示「✓ 已复制」。
     copied_code_block: Option<(usize, Instant)>,
+    /// 最近点击「复制表格」的块编号与时间戳，用于短时展示「✓ 已复制」。
+    copied_table_block: Option<(usize, Instant)>,
+    /// 画布级单块/跨块文本选区（流式视图 / 分栏模式 / 源码跨块模式共享）。
+    canvas_selection: Option<CanvasSelection>,
+    /// 窗口 Capture 级鼠标拖拽选区状态。
+    drag_select: Option<DragSelectState>,
+    /// 零开销主线程标志：仅当正在划词拖拽时才进入 `entity.update`。
+    drag_select_flag: Rc<Cell<bool>>,
+    /// 拖拽选区代数，用于取消过期帧合并定时器。
+    drag_select_gen: u64,
+    /// 零开销标志：当前是否处于纯源码激活编辑态，供 Capture 级左键按压探针决定是否武装跨块升级。
+    source_active_flag: Rc<Cell<bool>>,
+    /// 拖拽选区或 Shift+Click 刚结束后的短时屏蔽窗口，防止尾随 `ClickEvent` 误进编辑态。
+    suppress_click_activate_until: Option<Instant>,
+    /// 当前可视行的窗格屏幕坐标表（按帧刷新，供指针坐标映射到块下标与字节偏移）。
+    visible_row_bounds: Rc<RefCell<Vec<RowHitBox>>>,
+    /// 渲染单个预览块时的临时字节选区范围与流式游标（与 `collect_rich_block_plain_text` 逐字节对齐）。
+    current_preview_sel: Option<Range<usize>>,
+    preview_text_cursor: usize,
     /// 轻量状态提示（保存成功 / 已复制 / 打开失败等），替代不可见的 `eprintln!`。
     toast: Option<(String, bool, Instant)>,
     /// 脏文档保护：存在未保存改动时先提示保存/放弃/取消。
     pending_action: Option<PendingAction>,
+    /// 用户已明确确认关闭/退出（或正在执行自更新重启）时放行 `on_window_should_close`，避免二次弹窗。
+    allow_close_without_prompt: bool,
     /// 上一次同步给操作系统的窗口标题，避免每帧重复调用系统接口。
     last_window_title: String,
     /// 是否停在欢迎页。
@@ -468,17 +560,30 @@ impl EditorView {
             last_scale_factor: window.scale_factor().clamp(1.0, 4.0),
             last_preview_content_w: COLUMN_WIDTH - 26.0,
             last_source_content_w: SOURCE_COLUMN_WIDTH - 24.0,
+            last_split_left_w: 360.0,
+            split_ratio: 0.50,
+            split_divider_hovered: false,
             frame_times_us: [0u32; FRAME_RING_LEN],
             frame_cursor: 0,
             frame_samples: 0,
-            last_math_activate: None,
             last_image_paste_at: None,
             last_cross_block_nav_at: None,
             vertical_goal_x: None,
             formula_modal: None,
             copied_code_block: None,
+            copied_table_block: None,
+            canvas_selection: None,
+            drag_select: None,
+            drag_select_flag: Rc::new(Cell::new(false)),
+            drag_select_gen: 0,
+            source_active_flag: Rc::new(Cell::new(false)),
+            suppress_click_activate_until: None,
+            visible_row_bounds: Rc::new(RefCell::new(Vec::with_capacity(64))),
+            current_preview_sel: None,
+            preview_text_cursor: 0,
             toast: None,
             pending_action: None,
+            allow_close_without_prompt: false,
             last_window_title: String::new(),
             welcome,
             focus_handle,
@@ -591,7 +696,49 @@ impl EditorView {
         slice[idx] as f64 / 1000.0
     }
 
-    fn sync_window_title(&mut self, window: &mut Window) {
+    /// 检测当前窗口是否存在未保存修改（涵盖已写入文档的脏修订与当前激活块内尚未按 Esc 提交的实时草稿）。
+    fn has_unsaved_changes(&self, cx: &App) -> bool {
+        if self.welcome {
+            return false;
+        }
+        if self.doc.is_dirty() {
+            return true;
+        }
+        if let Some(ix) = self.active_block {
+            if ix < self.doc.block_count() {
+                let live = self.input.read(cx).value();
+                let saved_body = self.doc.edit_text(ix);
+                if live.as_ref() != saved_body {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 操作系统窗口关闭拦截（点击标题栏 `×`、`Alt+F4`、macOS 红点等）：
+    /// - 无未保存改动（或已确认关闭）时返回 `true` 允许直接关闭；
+    /// - 存在未保存改动（含激活块内尚未提交草稿）时提交草稿、弹出居中确认框并返回 `false` 阻止关闭。
+    pub fn handle_window_should_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.allow_close_without_prompt {
+            return true;
+        }
+        if !self.has_unsaved_changes(cx) {
+            return true;
+        }
+        self.open_menu = None;
+        self.commit_active_block(Some(window), cx);
+        self.pending_action = Some(PendingAction::CloseWindow);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        false
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window, cx: &App) {
         let desired = if self.welcome {
             "Velo-MD — High-Throughput Markdown & Typst Studio".to_owned()
         } else {
@@ -601,7 +748,7 @@ impl EditorView {
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
                 .unwrap_or("未命名文稿.md");
-            if self.doc.is_dirty() {
+            if self.has_unsaved_changes(cx) {
                 format!("● {name} — Velo-MD")
             } else {
                 format!("{name} — Velo-MD")
@@ -622,12 +769,13 @@ impl EditorView {
         }
     }
 
-    /// 需要替换当前文档的操作统一走脏检查：未修改直接执行，已修改弹出顶部确认条。
+    /// 需要替换当前文档或关闭窗口/退出应用的操作统一走脏检查：未修改直接执行，已修改弹出居中确认弹窗。
     fn request_action(&mut self, action: PendingAction, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.commit_active_block(Some(window), cx);
         if !self.welcome && self.doc.is_dirty() {
             self.pending_action = Some(action);
+            self.focus_handle.focus(window, cx);
             cx.notify();
             return;
         }
@@ -652,7 +800,20 @@ impl EditorView {
                 self.replace_open = false;
                 self.open_menu = None;
                 self.clear_scrollbar_drag();
+                self.clear_canvas_selection();
                 cx.notify();
+            }
+            PendingAction::CloseWindow => {
+                self.allow_close_without_prompt = true;
+                if cx.windows().len() <= 1 {
+                    cx.quit();
+                } else {
+                    window.remove_window();
+                }
+            }
+            PendingAction::QuitApp => {
+                self.allow_close_without_prompt = true;
+                cx.quit();
             }
         }
     }
@@ -1593,8 +1754,11 @@ impl EditorView {
         self.formula_modal = None;
         self.image_modal = None;
         self.pending_action = None;
+        self.allow_close_without_prompt = false;
         self.open_menu = None;
         self.clear_scrollbar_drag();
+        self.clear_canvas_selection();
+        self.visible_row_bounds.borrow_mut().clear();
         self.parsed_cache.clear();
         self.formulas.clear();
         self.formula_errors.clear();
@@ -1769,9 +1933,16 @@ impl EditorView {
         }
         let anchor = self.active_block.or(self.selected_block);
         self.commit_active_block(Some(window), cx);
+        self.clear_canvas_selection();
+        self.clear_scrollbar_drag();
         self.vertical_goal_x = None;
         self.view_mode = mode;
         self.last_source_content_w = self.source_content_width(window);
+        self.last_preview_content_w = self.preview_content_width(window);
+        if mode == ViewMode::Split {
+            let (_, left_w, _, _, _) = self.split_pane_metrics(window);
+            self.last_split_left_w = left_w;
+        }
         self.rebuild_all_heights();
         if mode == ViewMode::Source && !self.welcome && self.doc.block_count() > 0 {
             let target = anchor
@@ -2136,26 +2307,53 @@ impl EditorView {
                 .1;
         }
         let lines = text.split('\n').count().max(1);
-        ((lines as f32) * 21.0 + 92.0)
-            .clamp(140.0, 620.0)
-            .max(base_h.min(620.0))
+        ((lines as f32) * 21.0 + 124.0)
+            .clamp(172.0, 650.0)
+            .max(base_h.min(650.0))
     }
 
-    /// 计算当前预览栏的实际内部排版宽度（逻辑像素），随窗口宽度、侧栏开关与分栏模式自适应。
-    fn preview_content_width(&self, window: &Window) -> f32 {
-        let win_w = window.viewport_size().width.as_f32();
-        let sidebar_w = if self.sidebar_open && !self.zen_mode {
-            SIDEBAR_WIDTH + 1.0
+    /// 计算双栏模式下 `(backdrop_left, left_pane_w, right_pane_w, divider_left_in_backdrop, avail_panes_w)`。
+    fn split_pane_metrics(&self, window: &Window) -> (f32, f32, f32, f32, f32) {
+        const ROW_PAD_X: f32 = 14.0;
+        const DIVIDER_W: f32 = 12.0;
+        let bounds = self.scroll_handle.base_handle().bounds();
+        let (backdrop_left, backdrop_w) = if bounds.size.width.as_f32() > 100.0 {
+            (bounds.origin.x.as_f32(), bounds.size.width.as_f32())
         } else {
-            0.0
+            let win_w = window.viewport_size().width.as_f32();
+            let sidebar_w = if self.sidebar_open && !self.zen_mode {
+                SIDEBAR_WIDTH + 1.0
+            } else {
+                0.0
+            };
+            (sidebar_w, (win_w - sidebar_w - 16.0).max(260.0))
         };
-        let canvas_w = (win_w - sidebar_w - 16.0).max(260.0);
+        let avail = (backdrop_w - ROW_PAD_X * 2.0 - DIVIDER_W).max(200.0);
+        let min_pane = 140.0f32.min(avail * 0.45);
+        let ratio = self.split_ratio.clamp(0.22, 0.78);
+        let left_pane_w = (avail * ratio)
+            .round()
+            .clamp(min_pane, (avail - min_pane).max(min_pane));
+        let right_pane_w = (avail - left_pane_w).max(min_pane);
+        let divider_left = ROW_PAD_X + left_pane_w;
+        (backdrop_left, left_pane_w, right_pane_w, divider_left, avail)
+    }
+
+    /// 计算当前预览栏的实际内部排版宽度（逻辑像素），随窗口宽度、侧栏开关与分栏拖拽比例自适应。
+    fn preview_content_width(&self, window: &Window) -> f32 {
         match self.view_mode {
             ViewMode::Split => {
-                let pane_outer = ((canvas_w - 53.0) * 0.5).max(180.0);
-                (pane_outer - 26.0).max(150.0)
+                let (_, _, right_pane_w, _, _) = self.split_pane_metrics(window);
+                (right_pane_w - 26.0).max(120.0)
             }
             ViewMode::Live | ViewMode::Source => {
+                let win_w = window.viewport_size().width.as_f32();
+                let sidebar_w = if self.sidebar_open && !self.zen_mode {
+                    SIDEBAR_WIDTH + 1.0
+                } else {
+                    0.0
+                };
+                let canvas_w = (win_w - sidebar_w - 16.0).max(260.0);
                 let col_outer = (canvas_w - 32.0).clamp(220.0, COLUMN_WIDTH);
                 (col_outer - 26.0).max(180.0)
             }
@@ -2352,7 +2550,8 @@ impl EditorView {
                         .max(1);
                     let cell_w = ((content_w - (col_count + 1) as f32) / col_count as f32 - 20.0)
                         .max(36.0);
-                    let mut tbl_h = 6.0f32;
+                    // 含表格顶部工具栏（28px）+ 1px 底部分割线 + 边框余量（6px）。
+                    let mut tbl_h = 35.0f32;
                     let hdr_lh = (tbl_lh - 0.5).max(16.0);
                     if !headers.is_empty() {
                         let mut row_h = (hdr_lh + 12.0).max(30.0);
@@ -2426,7 +2625,7 @@ impl EditorView {
         let (mut target_h, has_images) = self.compute_rich_block_height(block, content_w);
         if self.view_mode == ViewMode::Split {
             let raw = self.doc.edit_text(ix);
-            let src_w = (content_w - 46.0).max(80.0);
+            let src_w = (self.last_split_left_w - 66.0).max(80.0);
             let src_lines: usize = raw
                 .lines()
                 .map(|l| {
@@ -2582,9 +2781,7 @@ impl EditorView {
         let text = self.doc.edit_text(ix);
         let clamped_cursor =
             cursor_byte.map(|pos| formatting::clamp_char_boundary(&text, pos.min(text.len())));
-        // 若该块含公式，记录激活瞬间，用于识别用户对公式块的快速双击 -> 2x 灯箱。
-        self.last_math_activate =
-            first_latex_in_text(&text).map(|latex| (ix, latex, Instant::now()));
+        self.clear_canvas_selection();
 
         let active_h = if self.view_mode == ViewMode::Source {
             self.source_editor_and_row_height(ix, &text, self.last_source_content_w)
@@ -2593,9 +2790,9 @@ impl EditorView {
             let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
             let disp_h = self.display_height_for(ix, base_h);
             let lines = text.split('\n').count().max(1);
-            ((lines as f32) * 21.0 + 92.0)
-                .clamp(140.0, 620.0)
-                .max(disp_h.min(620.0))
+            ((lines as f32) * 21.0 + 124.0)
+                .clamp(172.0, 650.0)
+                .max(disp_h.min(650.0))
         };
 
         let placeholder = if self.view_mode == ViewMode::Source {
@@ -2930,15 +3127,52 @@ impl EditorView {
         true
     }
 
-    /// 在 `after` 之后插入新段落块并立即进入编辑态。
+    /// 在 `before` 之前（上方）插入新段落块并立即进入编辑态；`Some(0)` 或 `None` 表示插到文档最顶部。
+    fn insert_and_edit_before(
+        &mut self,
+        before: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_canvas_selection();
+        let target_ix = if self.active_block.is_some() {
+            self.commit_active_block_with_span(None, cx)
+                .map(|(ix, _)| ix)
+                .or(before)
+        } else {
+            before
+        };
+        let after_anchor = match target_ix {
+            Some(0) | None => None,
+            Some(ix) => Some(ix.saturating_sub(1)),
+        };
+        let new_ix = self.doc.insert_block_after(after_anchor, "");
+        self.splice_heights(new_ix, 0, 1);
+        self.parsed_cache.clear();
+        self.refresh_headings_after_edit(new_ix, 0, 1, false);
+        self.scroll_handle
+            .scroll_to_item(new_ix, ScrollStrategy::Center);
+        self.activate_block(new_ix, window, cx);
+    }
+
+    /// 在 `after` 之后（下方）插入新段落块并立即进入编辑态。
     fn insert_and_edit_after(
         &mut self,
         after: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_canvas_selection();
         let base_anchor = if self.active_block.is_some() {
-            self.commit_active_block(None, cx).or(after)
+            self.commit_active_block_with_span(None, cx)
+                .map(|(ix, count)| {
+                    if count == 0 {
+                        ix.saturating_sub(1)
+                    } else {
+                        ix + count - 1
+                    }
+                })
+                .or(after)
         } else {
             after
         };
@@ -2953,6 +3187,7 @@ impl EditorView {
 
     /// 删除当前激活块（支持 `Ctrl+Z` 完整撤销）。
     fn delete_active_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_canvas_selection();
         let Some(ix) = self.active_block.take() else {
             return;
         };
@@ -2997,6 +3232,7 @@ impl EditorView {
     /// 历史操作（撤销 / 重做）后刷新派生状态。
     fn refresh_after_history(&mut self, cx: &mut Context<Self>) {
         self.active_block = None;
+        self.clear_canvas_selection();
         self.parsed_cache.clear();
         self.refresh_headings();
         self.rebuild_all_heights();
@@ -3155,8 +3391,23 @@ impl EditorView {
                 self.close_search(window, cx);
                 return;
             }
+            if self.canvas_selection.is_some() {
+                self.clear_canvas_selection();
+                cx.notify();
+                return;
+            }
             if self.active_block.is_some() {
                 self.commit_active_block(Some(window), cx);
+                return;
+            }
+        }
+
+        // 未保存确认弹窗处于前景时，按 Enter 快速执行「保存并继续 / 保存并退出」。
+        if let Some(action) = self.pending_action.clone() {
+            if !cmd && !m.alt && !m.shift && key == "enter" {
+                if self.save(window, cx) {
+                    self.execute_action(action, window, cx);
+                }
                 return;
             }
         }
@@ -3218,7 +3469,7 @@ impl EditorView {
                         self.request_action(PendingAction::GoWelcome, window, cx);
                     }
                 }
-                ("q", false) => cx.quit(),
+                ("q", false) => self.request_action(PendingAction::QuitApp, window, cx),
                 ("z", false) => {
                     if !self.welcome && self.active_block.is_none() && self.doc.undo() {
                         self.refresh_after_history(cx);
@@ -3312,9 +3563,59 @@ impl EditorView {
                         cx.notify();
                     }
                 }
+                ("c", false) => {
+                    if !self.welcome
+                        && self.active_block.is_none()
+                        && !self.search_open
+                        && !self.settings_open
+                        && self.canvas_selection.is_some()
+                    {
+                        self.copy_canvas_selection(false, cx);
+                    }
+                }
+                ("c", true) => {
+                    if !self.welcome
+                        && self.active_block.is_none()
+                        && !self.search_open
+                        && !self.settings_open
+                        && self.canvas_selection.is_some()
+                    {
+                        self.copy_canvas_selection(true, cx);
+                    }
+                }
+                ("x", false) => {
+                    if !self.welcome
+                        && self.active_block.is_none()
+                        && !self.search_open
+                        && !self.settings_open
+                        && self.canvas_selection.is_some()
+                    {
+                        self.copy_canvas_selection(false, cx);
+                        self.delete_canvas_selection(window, cx);
+                    }
+                }
+                ("a", false) => {
+                    if !self.welcome
+                        && self.active_block.is_none()
+                        && !self.search_open
+                        && !self.settings_open
+                        && !self.help_open
+                        && !self.about_open
+                        && self.formula_modal.is_none()
+                        && self.image_modal.is_none()
+                    {
+                        self.select_all_blocks(window, cx);
+                    }
+                }
                 ("f", _) => self.open_search(false, window, cx),
                 ("h", false) => self.open_search(true, window, cx),
-                ("enter", _) => {
+                ("enter", true) => {
+                    if !self.welcome {
+                        let anchor = self.active_block.or(self.selected_block);
+                        self.insert_and_edit_before(anchor, window, cx);
+                    }
+                }
+                ("enter", false) => {
                     if !self.welcome {
                         let anchor = self.active_block.or(self.selected_block);
                         self.insert_and_edit_after(anchor, window, cx);
@@ -3409,6 +3710,11 @@ impl EditorView {
                 "enter" => {
                     let target = self.selected_block.unwrap_or(0).min(count - 1);
                     self.activate_block(target, window, cx);
+                }
+                "backspace" | "delete" => {
+                    if self.canvas_selection.is_some() {
+                        self.delete_canvas_selection(window, cx);
+                    }
                 }
                 _ => {}
             }
@@ -4685,7 +4991,7 @@ impl EditorView {
                                 .text_color(rgb(t.text_primary))
                                 .child(truncate(&doc_title, 26)),
                         )
-                        .child(if self.doc.is_dirty() {
+                        .child(if self.has_unsaved_changes(cx) {
                             div()
                                 .px(px(5.0))
                                 .py(px(1.0))
@@ -5153,7 +5459,9 @@ impl EditorView {
                         false,
                         false,
                         t,
-                        |_this, _, _window, cx| cx.quit(),
+                        |this, _, window, cx| {
+                            this.request_action(PendingAction::QuitApp, window, cx);
+                        },
                         cx,
                     ));
             }
@@ -5215,6 +5523,19 @@ impl EditorView {
                             cx.write_to_clipboard(ClipboardItem::new_string(full));
                             this.show_toast("✓ 已复制全文 Markdown 到剪贴板", false);
                             cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        210,
+                        "在上方插入新段落".to_owned(),
+                        "Ctrl+Shift+Enter",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            let anchor = this.active_block.or(this.selected_block);
+                            this.insert_and_edit_before(anchor, window, cx);
                         },
                         cx,
                     ))
@@ -5803,7 +6124,7 @@ impl EditorView {
         let t = self.theme();
         let fg = t.text_secondary;
         let muted = t.text_muted;
-        let dirty = self.doc.is_dirty();
+        let dirty = self.has_unsaved_changes(cx);
         let can_undo = self.doc.history.can_undo();
         let can_redo = self.doc.history.can_redo();
         let save_color = if dirty { t.accent_bar } else { fg };
@@ -6122,83 +6443,215 @@ impl EditorView {
             )
     }
 
-    // ---------------------------------------------------------------- 脏文档确认条与搜索替换条
+    // ---------------------------------------------------------------- 脏文档居中确认弹窗与搜索替换条
 
-    fn dirty_confirm_bar(&self, action: PendingAction, cx: &mut Context<Self>) -> impl IntoElement {
+    fn dirty_confirm_modal_overlay(
+        &self,
+        action: PendingAction,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme();
+        let is_closing = matches!(action, PendingAction::CloseWindow | PendingAction::QuitApp);
+        let doc_name = self
+            .doc
+            .path()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("未命名文稿.md");
+        let (title, message, save_label, discard_label) = if is_closing {
+            (
+                "关闭前是否保存修改？",
+                format!(
+                    "文稿「{doc_name}」包含未保存的更改。若选择不保存，本次修改将永久丢失。"
+                ),
+                "保存并退出",
+                "不保存直接退出",
+            )
+        } else {
+            (
+                "当前文稿存在未保存的修改",
+                format!("继续操作前，是否先将对「{doc_name}」的更改原子保存到磁盘？"),
+                "保存并继续",
+                "放弃修改",
+            )
+        };
         let action_save = action.clone();
         let action_discard = action;
+
         div()
-            .h(px(36.0))
-            .w_full()
-            .px(px(14.0))
+            .id("dirty-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(t.backdrop_rgba))
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .bg(rgb(t.amber_soft_bg))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.amber))
-                    .child("⚠ 当前文稿存在未保存的修改，是否先原子保存？"),
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
             )
-            .child(div().flex_1())
+            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.pending_action = None;
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id("dirty-save-continue")
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .bg(rgb(t.accent))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xFFFF_FFFF))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
-                        if this.save(window, cx) {
-                            this.execute_action(action_save.clone(), window, cx);
-                        }
-                    }))
-                    .child("保存并继续"),
-            )
-            .child(
-                div()
-                    .id("dirty-discard-continue")
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .bg(rgb(t.danger_bg))
-                    .text_size(px(11.0))
-                    .text_color(rgb(t.danger))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
-                        this.execute_action(action_discard.clone(), window, cx);
-                    }))
-                    .child("放弃修改"),
-            )
-            .child(
-                div()
-                    .id("dirty-cancel")
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
+                    .id("dirty-confirm-dialog")
+                    .w(px(440.0))
+                    .max_w(px(520.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
                     .bg(rgb(t.bg_elevated))
-                    .text_size(px(11.0))
-                    .text_color(rgb(t.text_secondary))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
-                        this.pending_action = None;
-                        cx.notify();
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
                     }))
-                    .child("取消"),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.amber_soft_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(t.amber))
+                                    .child("!"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_primary))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_muted))
+                                            .child("未保存修改保护 · 原子写入零损毁"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(19.5))
+                            .text_color(rgb(t.text_secondary))
+                            .child(message),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("dirty-cancel")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.bg_code_card))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_secondary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.pending_action = None;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("取消 (Esc)"),
+                            )
+                            .child(
+                                div()
+                                    .id("dirty-discard-continue")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.danger_bg))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.danger))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(
+                                        move |this, _ev: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.execute_action(
+                                                action_discard.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(discard_label),
+                            )
+                            .child(
+                                div()
+                                    .id("dirty-save-continue")
+                                    .h(px(30.0))
+                                    .px(px(14.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.accent))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFF_FFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(
+                                        move |this, _ev: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.save(window, cx) {
+                                                this.execute_action(
+                                                    action_save.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .child(save_label),
+                            ),
+                    ),
             )
     }
 
@@ -7228,9 +7681,6 @@ impl EditorView {
         if self.toolbar_open && !self.zen_mode {
             top += TOOLBAR_HEIGHT + 1.0;
         }
-        if self.pending_action.is_some() {
-            top += 36.0 + 1.0;
-        }
         if self.search_open {
             top += if self.replace_open { 75.0 } else { 41.0 };
         }
@@ -7362,6 +7812,926 @@ impl EditorView {
             self.scrollbar_drag,
             Some(d) if d.target == ScrollbarTarget::Sidebar
         )
+    }
+
+    fn is_split_divider_dragging(&self) -> bool {
+        matches!(
+            self.scrollbar_drag,
+            Some(d) if d.target == ScrollbarTarget::SplitDivider
+        )
+    }
+
+    fn is_drag_selecting(&self) -> bool {
+        self.drag_select.is_some_and(|d| d.promoted)
+    }
+
+    fn clear_drag_select(&mut self) {
+        self.drag_select = None;
+        self.drag_select_flag.set(false);
+        self.drag_select_gen = self.drag_select_gen.wrapping_add(1);
+    }
+
+    fn clear_canvas_selection(&mut self) {
+        self.canvas_selection = None;
+        self.clear_drag_select();
+    }
+
+    fn should_suppress_click_activate(&self) -> bool {
+        self.suppress_click_activate_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn start_drag_select(
+        &mut self,
+        anchor: CanvasSelectionPoint,
+        source_pane: bool,
+        mx: f32,
+        my: f32,
+        deferred_source_multi: bool,
+    ) {
+        self.drag_select_gen = self.drag_select_gen.wrapping_add(1);
+        let generation = self.drag_select_gen;
+        let now = Instant::now();
+        self.drag_select = Some(DragSelectState {
+            anchor,
+            source_pane,
+            start_x: mx,
+            start_y: my,
+            last_x: mx,
+            last_y: my,
+            promoted: false,
+            deferred_source_multi,
+            last_notify: now,
+            last_autoscroll: now,
+            trailing_scheduled: false,
+            generation,
+        });
+        self.drag_select_flag.set(true);
+    }
+
+    fn request_coalesced_select_notify(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag_select.as_mut() else {
+            return;
+        };
+        const SELECT_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(drag.last_notify);
+        if elapsed >= SELECT_FRAME_INTERVAL {
+            drag.last_notify = now;
+            drag.trailing_scheduled = false;
+            cx.notify();
+            return;
+        }
+        if drag.trailing_scheduled {
+            return;
+        }
+        drag.trailing_scheduled = true;
+        let generation = drag.generation;
+        let delay = SELECT_FRAME_INTERVAL - elapsed;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(delay).await;
+            this.update(cx, |this, cx| {
+                let Some(d) = this.drag_select.as_mut() else {
+                    return;
+                };
+                if d.generation != generation || !d.trailing_scheduled {
+                    return;
+                }
+                d.trailing_scheduled = false;
+                d.last_notify = Instant::now();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn block_selection_byte_range(
+        &self,
+        ix: usize,
+        source_pane: bool,
+        text: &str,
+    ) -> Option<Range<usize>> {
+        let sel = self.canvas_selection?;
+        if sel.source_pane != source_pane || sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        if ix < start.block_ix || ix > end.block_ix {
+            return None;
+        }
+        let len = text.len();
+        let s = if ix == start.block_ix {
+            formatting::clamp_char_boundary(text, start.offset.min(len))
+        } else {
+            0
+        };
+        let e = if ix == end.block_ix {
+            formatting::clamp_char_boundary(text, end.offset.min(len))
+        } else {
+            len
+        };
+        (s < e).then_some(s..e)
+    }
+
+    fn is_block_in_canvas_selection(&self, ix: usize, source_pane: bool) -> bool {
+        let Some(sel) = self.canvas_selection else {
+            return false;
+        };
+        if sel.source_pane != source_pane || sel.is_empty() {
+            return false;
+        }
+        let (start, end) = sel.ordered();
+        ix >= start.block_ix && ix <= end.block_ix
+    }
+
+    fn block_plain_text_for_selection(&mut self, ix: usize, source_pane: bool) -> String {
+        if ix >= self.doc.block_count() {
+            return String::new();
+        }
+        if source_pane {
+            return self.doc.edit_text(ix);
+        }
+        let is_code_chunk = self.doc.code_chunks.get(ix).copied().unwrap_or(false);
+        let is_hard_split = self.doc.hard_splits.get(ix).copied().unwrap_or(false)
+            && !is_code_chunk
+            && markdown::is_unbroken_hard_chunk(self.doc.block_text(ix).as_bytes());
+        if is_hard_split {
+            return truncate(&self.doc.row_text(ix), 190);
+        }
+        let block = self.rich_block_for(ix);
+        collect_rich_block_plain_text(&block)
+    }
+
+    fn map_pointer_to_block_offset(
+        &mut self,
+        ix: usize,
+        source_pane: bool,
+        mx: f32,
+        my: f32,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+    ) -> usize {
+        if ix >= self.doc.block_count() {
+            return 0;
+        }
+        if source_pane {
+            let text = self.doc.edit_text(ix);
+            if text.is_empty() {
+                return 0;
+            }
+            if my < box_y {
+                return 0;
+            }
+            if my > box_y + box_h {
+                return text.len();
+            }
+            let (font_px, line_h, pad_x, pad_top, avail_w) = if self.view_mode == ViewMode::Source {
+                let (fp, lh) = self.source_metrics();
+                (fp, lh, 12.0, 3.0, (box_w - 24.0).max(60.0))
+            } else {
+                (12.5, 19.0, 56.0, 10.0, (box_w - 66.0).max(60.0))
+            };
+            let local_x = (mx - box_x - pad_x).max(0.0);
+            let local_y = (my - box_y - pad_top).max(0.0);
+            let vlines = Self::source_visual_lines(&text, avail_w, font_px);
+            if local_y >= (vlines.len() as f32) * line_h {
+                return text.len();
+            }
+            let row_idx = ((local_y / line_h.max(1.0)).floor() as usize)
+                .min(vlines.len().saturating_sub(1));
+            return Self::byte_offset_at_visual_x(&text, vlines[row_idx].clone(), local_x, font_px);
+        }
+
+        let is_code_chunk = self.doc.code_chunks.get(ix).copied().unwrap_or(false);
+        let is_hard_split = self.doc.hard_splits.get(ix).copied().unwrap_or(false)
+            && !is_code_chunk
+            && markdown::is_unbroken_hard_chunk(self.doc.block_text(ix).as_bytes());
+        if is_hard_split {
+            let snippet = truncate(&self.doc.row_text(ix), 190);
+            if my < box_y {
+                return 0;
+            }
+            if my > box_y + box_h {
+                return snippet.len();
+            }
+            let frac = ((mx - box_x - 20.0) / (box_w - 40.0).max(20.0)).clamp(0.0, 1.0);
+            return formatting::clamp_char_boundary(
+                &snippet,
+                ((snippet.len() as f32) * frac) as usize,
+            );
+        }
+
+        let block = self.rich_block_for(ix);
+        let plain = collect_rich_block_plain_text(&block);
+        if plain.is_empty() {
+            return 0;
+        }
+        if my < box_y {
+            return 0;
+        }
+        if my > box_y + box_h {
+            return plain.len();
+        }
+
+        let tm = self.settings.typography_metrics();
+        let pad_v = (tm.paragraph_gap * 0.5 + 3.0).clamp(2.0, 20.0);
+
+        // 单一表格块：按行列网格精准映射指针到单元格内字节偏移，避免把横向多列误当纵向行。
+        if block.nodes.len() == 1 {
+            if let Some(RichNode::Table { headers, rows }) = block.nodes.first() {
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                    .max(1);
+                let total_rows = (rows.len() + usize::from(!headers.is_empty())).max(1);
+                let body_top = box_y + pad_v + 29.0;
+                let body_h = (box_h - pad_v * 2.0 - 29.0).max(24.0);
+                let row_idx = (((my - body_top) / body_h).clamp(0.0, 0.9999) * total_rows as f32)
+                    .floor() as usize;
+                let row_idx = row_idx.min(total_rows - 1);
+                let table_w = (box_w - 24.0).max(60.0);
+                let col_w = (table_w / col_count as f32).max(24.0);
+                let rel_x = (mx - box_x - 12.0).clamp(0.0, table_w);
+                let col_idx = ((rel_x / col_w).floor() as usize).min(col_count - 1);
+                let cell_local_x = (rel_x - col_idx as f32 * col_w - 10.0).max(0.0);
+                let (tbl_sz, _) = tm.table_metrics();
+
+                let mut line_start = 0usize;
+                for (ri, line) in plain.split('\n').enumerate() {
+                    if ri == row_idx {
+                        let mut cell_start = line_start;
+                        for (ci, cell_str) in line.split('\t').enumerate() {
+                            if ci == col_idx {
+                                let cell_end = cell_start + cell_str.len();
+                                return Self::byte_offset_at_visual_x(
+                                    &plain,
+                                    cell_start..cell_end,
+                                    cell_local_x,
+                                    tbl_sz,
+                                );
+                            }
+                            cell_start += cell_str.len() + 1;
+                        }
+                        return line_start + line.len();
+                    }
+                    line_start += line.len() + 1;
+                }
+                return plain.len();
+            }
+        }
+
+        let (font_px, line_h, pad_x, pad_top) = match block.nodes.first() {
+            Some(RichNode::Heading { level, .. }) if block.nodes.len() == 1 => {
+                let (sz, lh) = tm.heading_metrics(*level);
+                (sz, lh, 12.0, pad_v)
+            }
+            Some(RichNode::CodeBlock { .. }) if block.nodes.len() == 1 => {
+                (12.0, 18.5, 24.0, pad_v + 38.0)
+            }
+            Some(RichNode::Quote { .. }) if block.nodes.len() == 1 => {
+                let (sz, lh) = tm.quote_metrics();
+                (sz, lh, 35.0, pad_v + 8.0)
+            }
+            Some(RichNode::List { .. }) if block.nodes.len() == 1 => {
+                let (sz, lh) = tm.list_metrics();
+                (sz, lh, 34.0, pad_v)
+            }
+            _ => (tm.body_size(), tm.body_line_h(), 12.0, pad_v),
+        };
+
+        let avail_w = (box_w - pad_x - 12.0).max(60.0);
+        let local_x = (mx - box_x - pad_x).max(0.0);
+        let local_y = (my - box_y - pad_top).max(0.0);
+        let vlines = Self::source_visual_lines(&plain, avail_w, font_px);
+        if local_y >= (vlines.len() as f32) * line_h {
+            return plain.len();
+        }
+        let row_idx = ((local_y / line_h.max(1.0)).floor() as usize)
+            .min(vlines.len().saturating_sub(1));
+        Self::byte_offset_at_visual_x(&plain, vlines[row_idx].clone(), local_x, font_px)
+    }
+
+    fn resolve_pointer_to_selection_point(
+        &mut self,
+        source_pane: bool,
+        mx: f32,
+        my: f32,
+    ) -> Option<CanvasSelectionPoint> {
+        let boxes: Vec<RowHitBox> = self
+            .visible_row_bounds
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|b| b.source_pane == source_pane)
+            .collect();
+        if boxes.is_empty() {
+            return None;
+        }
+        // 1) 直接命中某行垂直区间
+        if let Some(hit) = boxes.iter().find(|b| my >= b.y && my <= b.y + b.h) {
+            let off = self.map_pointer_to_block_offset(
+                hit.ix,
+                source_pane,
+                mx,
+                my,
+                hit.x,
+                hit.y,
+                hit.w,
+                hit.h,
+            );
+            return Some(CanvasSelectionPoint {
+                block_ix: hit.ix,
+                offset: off,
+            });
+        }
+        // 2) 越出视口上边界 -> 锁定最上方可见块开头；越出下边界 -> 锁定最下方可见块末尾
+        let top = boxes
+            .iter()
+            .copied()
+            .min_by(|a, b| a.y.total_cmp(&b.y))?;
+        let bot = boxes
+            .iter()
+            .copied()
+            .max_by(|a, b| (a.y + a.h).total_cmp(&(b.y + b.h)))?;
+        if my < top.y {
+            return Some(CanvasSelectionPoint {
+                block_ix: top.ix,
+                offset: 0,
+            });
+        }
+        if my > bot.y + bot.h {
+            let end_len = self.block_plain_text_for_selection(bot.ix, source_pane).len();
+            return Some(CanvasSelectionPoint {
+                block_ix: bot.ix,
+                offset: end_len,
+            });
+        }
+        // 3) 落在相邻行极小缝隙内 -> 选距离最近的一行
+        let nearest = boxes.iter().copied().min_by(|a, b| {
+            let da = if my < a.y {
+                a.y - my
+            } else {
+                (my - (a.y + a.h)).max(0.0)
+            };
+            let db = if my < b.y {
+                b.y - my
+            } else {
+                (my - (b.y + b.h)).max(0.0)
+            };
+            da.total_cmp(&db)
+        })?;
+        let off = self.map_pointer_to_block_offset(
+            nearest.ix,
+            source_pane,
+            mx,
+            my,
+            nearest.x,
+            nearest.y,
+            nearest.w,
+            nearest.h,
+        );
+        Some(CanvasSelectionPoint {
+            block_ix: nearest.ix,
+            offset: off,
+        })
+    }
+
+    fn selected_plain_text(&mut self) -> Option<String> {
+        let sel = self.canvas_selection?;
+        if sel.is_empty() || self.doc.block_count() == 0 {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let last_valid = self.doc.block_count() - 1;
+        let s_ix = start.block_ix.min(last_valid);
+        let e_ix = end.block_ix.min(last_valid);
+        if s_ix > e_ix {
+            return None;
+        }
+        if s_ix == 0 && e_ix == last_valid && self.doc.block_count() > 512 {
+            return Some(self.doc.full_text());
+        }
+        let use_raw_fast = e_ix - s_ix > 512;
+        let mut parts = Vec::with_capacity((e_ix - s_ix + 1).min(1024));
+        for ix in s_ix..=e_ix {
+            let text = if use_raw_fast || sel.source_pane {
+                self.doc.edit_text(ix)
+            } else {
+                self.block_plain_text_for_selection(ix, false)
+            };
+            let s = if ix == s_ix {
+                formatting::clamp_char_boundary(&text, start.offset.min(text.len()))
+            } else {
+                0
+            };
+            let e = if ix == e_ix {
+                formatting::clamp_char_boundary(&text, end.offset.min(text.len()))
+            } else {
+                text.len()
+            };
+            if s <= e {
+                parts.push(text[s..e].to_owned());
+            }
+        }
+        Some(parts.join("\n\n"))
+    }
+
+    fn selected_markdown_text(&self) -> Option<String> {
+        let sel = self.canvas_selection?;
+        if sel.is_empty() || self.doc.block_count() == 0 {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let last_valid = self.doc.block_count() - 1;
+        let s_ix = start.block_ix.min(last_valid);
+        let e_ix = end.block_ix.min(last_valid);
+        if s_ix > e_ix {
+            return None;
+        }
+        if s_ix == 0 && e_ix == last_valid && self.doc.block_count() > 512 {
+            return Some(self.doc.full_text());
+        }
+        let mut parts = Vec::with_capacity((e_ix - s_ix + 1).min(1024));
+        for ix in s_ix..=e_ix {
+            let text = self.doc.edit_text(ix);
+            if sel.source_pane {
+                let s = if ix == s_ix {
+                    formatting::clamp_char_boundary(&text, start.offset.min(text.len()))
+                } else {
+                    0
+                };
+                let e = if ix == e_ix {
+                    formatting::clamp_char_boundary(&text, end.offset.min(text.len()))
+                } else {
+                    text.len()
+                };
+                if s <= e {
+                    parts.push(text[s..e].to_owned());
+                }
+            } else {
+                parts.push(text);
+            }
+        }
+        Some(parts.join("\n\n"))
+    }
+
+    fn copy_canvas_selection(&mut self, as_markdown: bool, cx: &mut Context<Self>) -> bool {
+        let payload = if as_markdown {
+            self.selected_markdown_text()
+        } else {
+            self.selected_plain_text()
+        };
+        let Some(text) = payload else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let chars = text.chars().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let label = if as_markdown { "Markdown 源码" } else { "选中文本" };
+        self.show_toast(
+            format!("✓ 已复制{}（{} 字）", label, format_commas(chars)),
+            false,
+        );
+        cx.notify();
+        true
+    }
+
+    fn delete_canvas_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.canvas_selection else {
+            return false;
+        };
+        if sel.is_empty() || self.doc.block_count() == 0 {
+            self.clear_canvas_selection();
+            cx.notify();
+            return false;
+        }
+        let (start, end) = sel.ordered();
+        let last_valid = self.doc.block_count() - 1;
+        let s_ix = start.block_ix.min(last_valid);
+        let e_ix = end.block_ix.min(last_valid);
+        if s_ix > e_ix {
+            self.clear_canvas_selection();
+            cx.notify();
+            return false;
+        }
+
+        if s_ix == e_ix {
+            let raw_full = self.doc.block_text(s_ix);
+            let body = raw_full.trim_end_matches(&['\n', '\r'][..]);
+            let sep = &raw_full[body.len()..];
+            if sel.source_pane {
+                let s = formatting::clamp_char_boundary(body, start.offset.min(body.len()));
+                let e = formatting::clamp_char_boundary(body, end.offset.min(body.len()));
+                if s == 0 && e >= body.len() {
+                    let before_count = self.doc.block_count();
+                    let maybe_h = text_may_contain_heading(&raw_full);
+                    if let Some(edit) = self.doc.delete_block(s_ix) {
+                        let del_ix = if before_count <= 1 { 0 } else { s_ix };
+                        self.splice_heights(del_ix, 1, edit.new_blocks);
+                        self.parsed_cache.clear();
+                        self.refresh_headings_after_edit(
+                            del_ix,
+                            1,
+                            edit.new_blocks,
+                            maybe_h || before_count <= 1,
+                        );
+                    }
+                } else if s < e {
+                    let mut updated = String::with_capacity(body.len() - (e - s) + sep.len());
+                    updated.push_str(&body[..s]);
+                    updated.push_str(&body[e..]);
+                    if sep.is_empty() {
+                        updated.push_str("\n\n");
+                    } else {
+                        updated.push_str(sep);
+                    }
+                    let maybe_h =
+                        text_may_contain_heading(&raw_full) || text_may_contain_heading(&updated);
+                    if let Some(edit) = self.doc.replace_block(s_ix, &updated) {
+                        self.splice_heights(s_ix, 1, edit.new_blocks);
+                        self.parsed_cache.clear();
+                        self.refresh_headings_after_edit(s_ix, 1, edit.new_blocks, maybe_h);
+                    }
+                }
+            } else {
+                let plain = self.block_plain_text_for_selection(s_ix, false);
+                let s = formatting::clamp_char_boundary(&plain, start.offset.min(plain.len()));
+                let e = formatting::clamp_char_boundary(&plain, end.offset.min(plain.len()));
+                if s == 0 && e >= plain.len() {
+                    let before_count = self.doc.block_count();
+                    let maybe_h = text_may_contain_heading(&raw_full);
+                    if let Some(edit) = self.doc.delete_block(s_ix) {
+                        let del_ix = if before_count <= 1 { 0 } else { s_ix };
+                        self.splice_heights(del_ix, 1, edit.new_blocks);
+                        self.parsed_cache.clear();
+                        self.refresh_headings_after_edit(
+                            del_ix,
+                            1,
+                            edit.new_blocks,
+                            maybe_h || before_count <= 1,
+                        );
+                    }
+                } else if s < e {
+                    let needle = &plain[s..e];
+                    if let Some(pos) = body.find(needle) {
+                        let mut updated =
+                            String::with_capacity(body.len() - needle.len() + sep.len());
+                        updated.push_str(&body[..pos]);
+                        updated.push_str(&body[pos + needle.len()..]);
+                        if sep.is_empty() {
+                            updated.push_str("\n\n");
+                        } else {
+                            updated.push_str(sep);
+                        }
+                        let maybe_h = text_may_contain_heading(&raw_full)
+                            || text_may_contain_heading(&updated);
+                        if let Some(edit) = self.doc.replace_block(s_ix, &updated) {
+                            self.splice_heights(s_ix, 1, edit.new_blocks);
+                            self.parsed_cache.clear();
+                            self.refresh_headings_after_edit(s_ix, 1, edit.new_blocks, maybe_h);
+                        }
+                    } else {
+                        self.show_toast("请单击进入编辑态修改含格式化标记的局部文字", false);
+                        self.clear_canvas_selection();
+                        cx.notify();
+                        return false;
+                    }
+                }
+            }
+        } else {
+            let count = e_ix - s_ix + 1;
+            let before_count = self.doc.block_count();
+            if let Some(edit) = self.doc.delete_block_range(s_ix, e_ix) {
+                let del_ix = if count >= before_count { 0 } else { s_ix };
+                let old_span = if count >= before_count {
+                    before_count
+                } else {
+                    count
+                };
+                self.splice_heights(del_ix, old_span, edit.new_blocks);
+                self.parsed_cache.clear();
+                self.refresh_headings_after_edit(del_ix, old_span, edit.new_blocks, true);
+            }
+        }
+
+        self.clear_canvas_selection();
+        self.selected_block = Some(s_ix.min(self.doc.block_count().saturating_sub(1)));
+        self.show_toast("已删除选中内容（按 Ctrl/Cmd+Z 可撤销）", false);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn select_all_blocks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.doc.block_count();
+        if count == 0 {
+            return;
+        }
+        let source_pane = self.view_mode == ViewMode::Source;
+        let last_ix = count - 1;
+        let last_len = self.block_plain_text_for_selection(last_ix, source_pane).len();
+        self.clear_drag_select();
+        self.canvas_selection = Some(CanvasSelection {
+            anchor: CanvasSelectionPoint {
+                block_ix: 0,
+                offset: 0,
+            },
+            focus: CanvasSelectionPoint {
+                block_ix: last_ix,
+                offset: last_len,
+            },
+            source_pane,
+        });
+        self.selected_block = Some(0);
+        self.show_toast(
+            format!(
+                "已全选全部 {} 个区块（Ctrl+C 复制 / Esc 取消）",
+                format_commas(count)
+            ),
+            false,
+        );
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn selection_summary_label(&self) -> Option<String> {
+        let sel = self.canvas_selection?;
+        if sel.is_empty() || self.doc.block_count() == 0 {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let last_valid = self.doc.block_count() - 1;
+        let s_ix = start.block_ix.min(last_valid);
+        let e_ix = end.block_ix.min(last_valid);
+        let blocks = e_ix.saturating_sub(s_ix) + 1;
+        if blocks == 1 {
+            let text = if sel.source_pane {
+                self.doc.edit_text(s_ix)
+            } else if let Some(cached) = self.parsed_cache.peek(&(s_ix, self.doc.revision)) {
+                collect_rich_block_plain_text(cached)
+            } else {
+                let parsed = markdown::parse_rich_block(&self.doc.block_text(s_ix));
+                collect_rich_block_plain_text(&parsed)
+            };
+            let s = formatting::clamp_char_boundary(&text, start.offset.min(text.len()));
+            let e = formatting::clamp_char_boundary(&text, end.offset.min(text.len()));
+            let chars = text[s..e.max(s)].chars().count();
+            Some(format!("已选中 {} 字", format_commas(chars)))
+        } else {
+            Some(format!("已跨选 {} 个区块", format_commas(blocks)))
+        }
+    }
+
+    /// 拖拽选中文本或跨块选区后的悬浮快捷操作条（复制纯文本 / 复制 Markdown / 删除 / 取消）。
+    fn selection_floating_bar(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.is_drag_selecting() {
+            return None;
+        }
+        let summary = self.selection_summary_label()?;
+        Some(
+            div()
+                .id("canvas-selection-bar")
+                .absolute()
+                .top(px(10.0))
+                .right(px(18.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(t.accent))
+                .bg(rgb(t.bg_elevated))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.accent_bar))
+                        .child(summary),
+                )
+                .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(t.border_subtle)))
+                .child(
+                    div()
+                        .id("sel-copy-plain")
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t.accent_soft_bg))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.accent_bar))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.copy_canvas_selection(false, cx);
+                        }))
+                        .child("复制 (Ctrl+C)"),
+                )
+                .child(
+                    div()
+                        .id("sel-copy-md")
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t.bg_code_card))
+                        .border_1()
+                        .border_color(rgb(t.border_hairline))
+                        .text_size(px(10.0))
+                        .text_color(rgb(t.text_secondary))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.copy_canvas_selection(true, cx);
+                        }))
+                        .child("复制 Markdown"),
+                )
+                .child(
+                    div()
+                        .id("sel-delete")
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t.danger_bg))
+                        .text_size(px(10.0))
+                        .text_color(rgb(t.danger))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.delete_canvas_selection(window, cx);
+                        }))
+                        .child("删除"),
+                )
+                .child(
+                    div()
+                        .id("sel-cancel")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .text_size(px(10.5))
+                        .text_color(rgb(t.text_muted))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.clear_canvas_selection();
+                            cx.notify();
+                        }))
+                        .child("✕"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 双栏模式可拖拽中间分栏线（贯穿整个画布高度，支持悬停高亮、实时比例气泡、双击重置 50:50）。
+    fn split_pane_resizer(
+        &self,
+        divider_left: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dragging = self.is_split_divider_dragging();
+        let active = dragging || self.split_divider_hovered;
+        let line_w = if active { 2.0 } else { 1.0 };
+        let line_color = if dragging {
+            t.accent
+        } else if self.split_divider_hovered {
+            t.accent_bar
+        } else {
+            t.border_hairline
+        };
+        let grip_color = if dragging {
+            t.accent
+        } else if self.split_divider_hovered {
+            t.accent_bar
+        } else {
+            t.border_subtle
+        };
+        let left_pct = (self.split_ratio * 100.0).round() as u32;
+        let right_pct = 100u32.saturating_sub(left_pct);
+
+        let mut rail = div()
+            .id("split-pane-resizer")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(divider_left))
+            .w(px(12.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_col_resize()
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.split_divider_hovered != *hovered {
+                    this.split_divider_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if ev.click_count() >= 2 {
+                    this.split_ratio = 0.50;
+                    let (_, left_w, right_w, _, _) = this.split_pane_metrics(window);
+                    this.last_split_left_w = left_w;
+                    this.last_preview_content_w = (right_w - 26.0).max(120.0);
+                    this.rebuild_all_heights();
+                    this.show_toast("✓ 双栏宽度已重置为 50% : 50%", false);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    let mx = ev.position.x.as_f32();
+                    let my = ev.position.y.as_f32();
+                    this.scrollbar_drag_gen = this.scrollbar_drag_gen.wrapping_add(1);
+                    let generation = this.scrollbar_drag_gen;
+                    this.set_scrollbar_drag(ScrollbarDragState {
+                        target: ScrollbarTarget::SplitDivider,
+                        grab_ratio: 0.0,
+                        last_x: mx,
+                        last_y: my,
+                        last_notify: Instant::now(),
+                        trailing_scheduled: false,
+                        generation,
+                    });
+                    cx.notify();
+                }),
+            )
+            // 连续垂直分隔线
+            .child(div().w(px(line_w)).h_full().bg(rgb(line_color)))
+            // 居中圆角抓握条
+            .child(
+                div()
+                    .absolute()
+                    .w(px(if active { 4.5 } else { 3.0 }))
+                    .h(px(if active { 44.0 } else { 32.0 }))
+                    .rounded(px(3.0))
+                    .bg(rgb(grip_color)),
+            );
+
+        if dragging {
+            rail = rail.child(
+                div()
+                    .absolute()
+                    .top(px(14.0))
+                    .px(px(8.0))
+                    .py(px(2.5))
+                    .rounded(px(10.0))
+                    .bg(rgb(t.accent))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFF_FFFF))
+                    .whitespace_nowrap()
+                    .child(format!("{left_pct}% : {right_pct}%")),
+            );
+        }
+
+        rail
     }
 
     /// 左侧边栏可交互拖拽滚动条：支持悬停加宽、轨道点击直达、滚轮转发与 Capture 级跨区拖拽。
@@ -7509,13 +8879,18 @@ impl EditorView {
         .detach();
     }
 
-    /// 窗口 Capture 级拖拽监听：不受 `hitbox.is_hovered(window)` 限制，指针移出窗口右边框或跨过子编辑区
-    /// 依然 100% 持续跟手；同时过滤 GPUI 重绘合成的 0 位移 `!ev.dragging()` 事件，彻底消灭中途卡死。
+    /// 窗口 Capture 级拖拽监听：统一承接滚动条、双栏分栏线与全模式跨块划词选区拖拽，
+    /// 不受 `hitbox.is_hovered(window)` 限制，指针移出边界依然 100% 持续跟手；
+    /// 同时过滤 GPUI 重绘合成的 0 位移 `!ev.dragging()` 假事件，彻底消灭中途卡死。
     fn scrollbar_drag_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity_down = cx.entity();
         let entity_move = cx.entity();
         let entity_up = cx.entity();
+        let src_active_down = self.source_active_flag.clone();
         let flag_move = self.scrollbar_dragging_flag.clone();
         let flag_up = self.scrollbar_dragging_flag.clone();
+        let sel_move = self.drag_select_flag.clone();
+        let sel_up = self.drag_select_flag.clone();
 
         div()
             .absolute()
@@ -7526,32 +8901,262 @@ impl EditorView {
             .child(gpui_kit::canvas(
                 |_, _, _| (),
                 move |_, (), window, _cx| {
+                    // 纯源码激活编辑态的零开销按压探针：允许 Textarea 原生处理单块内划词，
+                    // 同时武装延迟跨块升级，一旦拖拽越出当前块边界立即接管为流畅跨块选区。
+                    window.on_mouse_event({
+                        let entity = entity_down.clone();
+                        let src_active = src_active_down.clone();
+                        move |ev: &MouseDownEvent, phase, _window, cx| {
+                            if !phase.capture()
+                                || ev.button != MouseButton::Left
+                                || !src_active.get()
+                            {
+                                return;
+                            }
+                            entity.update(cx, |this, _cx| {
+                                if this.view_mode != ViewMode::Source
+                                    || this.open_menu.is_some()
+                                    || this.settings_open
+                                    || this.help_open
+                                    || this.about_open
+                                    || this.formula_modal.is_some()
+                                    || this.image_modal.is_some()
+                                    || this.scrollbar_drag.is_some()
+                                {
+                                    return;
+                                }
+                                let Some(active_ix) = this.active_block else {
+                                    return;
+                                };
+                                let mx = ev.position.x.as_f32();
+                                let my = ev.position.y.as_f32();
+                                let hit = this
+                                    .visible_row_bounds
+                                    .borrow()
+                                    .iter()
+                                    .copied()
+                                    .find(|b| {
+                                        b.source_pane
+                                            && b.ix == active_ix
+                                            && mx >= b.x
+                                            && mx <= b.x + b.w
+                                            && my >= b.y
+                                            && my <= b.y + b.h
+                                    });
+                                if let Some(b) = hit {
+                                    let off = this.map_pointer_to_block_offset(
+                                        active_ix, true, mx, my, b.x, b.y, b.w, b.h,
+                                    );
+                                    this.start_drag_select(
+                                        CanvasSelectionPoint {
+                                            block_ix: active_ix,
+                                            offset: off,
+                                        },
+                                        true,
+                                        mx,
+                                        my,
+                                        true,
+                                    );
+                                }
+                            });
+                        }
+                    });
+
                     window.on_mouse_event({
                         let entity = entity_move.clone();
                         let dragging_flag = flag_move.clone();
+                        let select_flag = sel_move.clone();
                         move |ev: &MouseMoveEvent, phase, window, cx| {
-                            if !phase.capture() || !dragging_flag.get() {
+                            if !phase.capture() || (!dragging_flag.get() && !select_flag.get()) {
                                 return;
                             }
                             let should_stop = entity.update(cx, |this, cx| {
-                                let Some(mut drag) = this.scrollbar_drag else {
-                                    this.scrollbar_dragging_flag.set(false);
-                                    return false;
-                                };
-                                if drag.target == ScrollbarTarget::Sidebar
-                                    && (!this.sidebar_open || this.zen_mode)
-                                {
-                                    this.clear_scrollbar_drag();
-                                    cx.notify();
+                                // A) 滚动条与双栏分栏线拖拽（优先）
+                                if let Some(mut drag) = this.scrollbar_drag {
+                                    if drag.target == ScrollbarTarget::Sidebar
+                                        && (!this.sidebar_open || this.zen_mode)
+                                    {
+                                        this.clear_scrollbar_drag();
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    if drag.target == ScrollbarTarget::SplitDivider
+                                        && this.view_mode != ViewMode::Split
+                                    {
+                                        this.clear_scrollbar_drag();
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    let mx = ev.position.x.as_f32();
+                                    let my = ev.position.y.as_f32();
+                                    let moved = (mx - drag.last_x).abs() + (my - drag.last_y).abs();
+
+                                    if ev.dragging() {
+                                        drag.last_x = mx;
+                                        drag.last_y = my;
+                                        match drag.target {
+                                            ScrollbarTarget::Canvas => {
+                                                let (canvas_top, track_h) =
+                                                    this.canvas_viewport_metrics(window);
+                                                let (_, thumb_h, scrollable) =
+                                                    this.scrollbar_thumb_metrics(track_h);
+                                                if scrollable {
+                                                    let grab = drag.grab_ratio * thumb_h;
+                                                    let local_y = my - canvas_top;
+                                                    let rail_h = (track_h - 8.0).max(28.0);
+                                                    let travel = (rail_h - thumb_h).max(1.0);
+                                                    let ratio = (local_y - 4.0 - grab) / travel;
+                                                    this.scroll_canvas_to_ratio(ratio);
+                                                }
+                                            }
+                                            ScrollbarTarget::Sidebar => {
+                                                let (sb_top, track_h) =
+                                                    this.sidebar_viewport_metrics(window);
+                                                let (_, thumb_h, scrollable) =
+                                                    this.sidebar_scrollbar_thumb_metrics(track_h);
+                                                if scrollable {
+                                                    let grab = drag.grab_ratio * thumb_h;
+                                                    let local_y = my - sb_top;
+                                                    let rail_h = (track_h - 8.0).max(24.0);
+                                                    let travel = (rail_h - thumb_h).max(1.0);
+                                                    let ratio = (local_y - 4.0 - grab) / travel;
+                                                    this.scroll_sidebar_to_ratio(ratio);
+                                                }
+                                            }
+                                            ScrollbarTarget::SplitDivider => {
+                                                let (backdrop_left, _, _, _, avail) =
+                                                    this.split_pane_metrics(window);
+                                                let desired_left = mx - backdrop_left - 14.0 - 6.0;
+                                                this.split_ratio =
+                                                    (desired_left / avail.max(1.0)).clamp(0.22, 0.78);
+                                            }
+                                        }
+                                        this.scrollbar_drag = Some(drag);
+                                        this.request_coalesced_drag_notify(cx);
+                                        return true;
+                                    }
+
+                                    if moved >= 10.0 && ev.pressed_button.is_none() {
+                                        this.clear_scrollbar_drag();
+                                        cx.notify();
+                                    }
                                     return false;
                                 }
+
+                                // B) 全模式鼠标划词与跨块拖拽选区
+                                let Some(mut sdrag) = this.drag_select else {
+                                    this.drag_select_flag.set(false);
+                                    return false;
+                                };
                                 let mx = ev.position.x.as_f32();
                                 let my = ev.position.y.as_f32();
-                                let moved = (mx - drag.last_x).abs() + (my - drag.last_y).abs();
+                                let moved_since_last =
+                                    (mx - sdrag.last_x).abs() + (my - sdrag.last_y).abs();
 
-                                if ev.dragging() {
-                                    drag.last_x = mx;
-                                    drag.last_y = my;
+                                if !ev.dragging() {
+                                    if moved_since_last >= 10.0 && ev.pressed_button.is_none() {
+                                        this.clear_drag_select();
+                                        cx.notify();
+                                    }
+                                    return false;
+                                }
+
+                                sdrag.last_x = mx;
+                                sdrag.last_y = my;
+
+                                // 纯源码模式下，只要鼠标还停在起始激活块内部，就不打断 Textarea 原生单块划词；
+                                // 一旦越出该块纵坐标或进入其它块，立刻升级为全画布跨块选区。
+                                if sdrag.deferred_source_multi && !sdrag.promoted {
+                                    let anchor_box = this
+                                        .visible_row_bounds
+                                        .borrow()
+                                        .iter()
+                                        .copied()
+                                        .find(|b| b.source_pane && b.ix == sdrag.anchor.block_ix);
+                                    let crossed = if let Some(ab) = anchor_box {
+                                        my < ab.y - 2.0 || my > ab.y + ab.h + 2.0
+                                    } else {
+                                        (my - sdrag.start_y).abs() >= 18.0
+                                    };
+                                    if !crossed {
+                                        this.drag_select = Some(sdrag);
+                                        return false;
+                                    }
+                                    sdrag.promoted = true;
+                                    sdrag.deferred_source_multi = false;
+                                    if this.active_block.is_some() {
+                                        this.commit_active_block(Some(window), cx);
+                                    }
+                                }
+
+                                // 流式视图 / 分栏模式：拖动位移 >= 5px 即刻升级为可见选区（支持单块划词与跨块连选）
+                                if !sdrag.promoted {
+                                    let dist = ((mx - sdrag.start_x).powi(2)
+                                        + (my - sdrag.start_y).powi(2))
+                                    .sqrt();
+                                    if dist < 5.0 {
+                                        this.drag_select = Some(sdrag);
+                                        return false;
+                                    }
+                                    sdrag.promoted = true;
+                                    if this.active_block.is_some() {
+                                        this.commit_active_block(Some(window), cx);
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                }
+
+                                // 拖拽靠近画布上下边缘时平滑自动滚动，方便一次拉选跨屏多块内容。
+                                let (canvas_top, canvas_h) = this.canvas_viewport_metrics(window);
+                                let edge = 36.0f32;
+                                if sdrag.last_autoscroll.elapsed() >= Duration::from_millis(24) {
+                                    if my < canvas_top + edge {
+                                        let step = ((canvas_top + edge - my) * 0.65).clamp(12.0, 48.0);
+                                        this.scroll_canvas_by_pixels(step);
+                                        sdrag.last_autoscroll = Instant::now();
+                                    } else if my > canvas_top + canvas_h - edge {
+                                        let step =
+                                            ((my - (canvas_top + canvas_h - edge)) * 0.65)
+                                                .clamp(12.0, 48.0);
+                                        this.scroll_canvas_by_pixels(-step);
+                                        sdrag.last_autoscroll = Instant::now();
+                                    }
+                                }
+
+                                if let Some(focus) =
+                                    this.resolve_pointer_to_selection_point(sdrag.source_pane, mx, my)
+                                {
+                                    this.canvas_selection = Some(CanvasSelection {
+                                        anchor: sdrag.anchor,
+                                        focus,
+                                        source_pane: sdrag.source_pane,
+                                    });
+                                    this.selected_block = Some(focus.block_ix);
+                                }
+
+                                this.drag_select = Some(sdrag);
+                                this.request_coalesced_select_notify(cx);
+                                true
+                            });
+                            if should_stop {
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+
+                    window.on_mouse_event({
+                        let entity = entity_up.clone();
+                        let dragging_flag = flag_up.clone();
+                        let select_flag = sel_up.clone();
+                        move |ev: &MouseUpEvent, phase, window, cx| {
+                            if !phase.capture()
+                                || ev.button != MouseButton::Left
+                                || (!dragging_flag.get() && !select_flag.get())
+                            {
+                                return;
+                            }
+                            let should_stop = entity.update(cx, |this, cx| {
+                                if let Some(drag) = this.scrollbar_drag {
+                                    this.clear_scrollbar_drag();
                                     match drag.target {
                                         ScrollbarTarget::Canvas => {
                                             let (canvas_top, track_h) =
@@ -7560,7 +9165,7 @@ impl EditorView {
                                                 this.scrollbar_thumb_metrics(track_h);
                                             if scrollable {
                                                 let grab = drag.grab_ratio * thumb_h;
-                                                let local_y = my - canvas_top;
+                                                let local_y = ev.position.y.as_f32() - canvas_top;
                                                 let rail_h = (track_h - 8.0).max(28.0);
                                                 let travel = (rail_h - thumb_h).max(1.0);
                                                 let ratio = (local_y - 4.0 - grab) / travel;
@@ -7574,81 +9179,61 @@ impl EditorView {
                                                 this.sidebar_scrollbar_thumb_metrics(track_h);
                                             if scrollable {
                                                 let grab = drag.grab_ratio * thumb_h;
-                                                let local_y = my - sb_top;
+                                                let local_y = ev.position.y.as_f32() - sb_top;
                                                 let rail_h = (track_h - 8.0).max(24.0);
                                                 let travel = (rail_h - thumb_h).max(1.0);
                                                 let ratio = (local_y - 4.0 - grab) / travel;
                                                 this.scroll_sidebar_to_ratio(ratio);
                                             }
                                         }
+                                        ScrollbarTarget::SplitDivider => {
+                                            let (backdrop_left, _, _, _, avail) =
+                                                this.split_pane_metrics(window);
+                                            let desired_left =
+                                                ev.position.x.as_f32() - backdrop_left - 14.0 - 6.0;
+                                            this.split_ratio =
+                                                (desired_left / avail.max(1.0)).clamp(0.22, 0.78);
+                                            let (_, left_w, right_w, _, _) =
+                                                this.split_pane_metrics(window);
+                                            this.last_split_left_w = left_w;
+                                            this.last_preview_content_w =
+                                                (right_w - 26.0).max(120.0);
+                                            this.rebuild_all_heights();
+                                        }
                                     }
-                                    this.scrollbar_drag = Some(drag);
-                                    this.request_coalesced_drag_notify(cx);
+                                    cx.notify();
                                     return true;
                                 }
 
-                                // 仅当用户在切窗等极端场景下外部松键后真正大幅移动未按下的指针（>=10px），
-                                // 才清理陈旧拖拽态；对 GPUI 重绘触发的 0 位移合成 MouseMoveEvent 一律免疫。
-                                if moved >= 10.0 && ev.pressed_button.is_none() {
-                                    this.clear_scrollbar_drag();
-                                    cx.notify();
+                                if let Some(sdrag) = this.drag_select {
+                                    this.clear_drag_select();
+                                    if sdrag.promoted {
+                                        let mx = ev.position.x.as_f32();
+                                        let my = ev.position.y.as_f32();
+                                        if let Some(focus) = this.resolve_pointer_to_selection_point(
+                                            sdrag.source_pane,
+                                            mx,
+                                            my,
+                                        ) {
+                                            let next_sel = CanvasSelection {
+                                                anchor: sdrag.anchor,
+                                                focus,
+                                                source_pane: sdrag.source_pane,
+                                            };
+                                            if next_sel.is_empty() {
+                                                this.canvas_selection = None;
+                                            } else {
+                                                this.canvas_selection = Some(next_sel);
+                                            }
+                                        }
+                                        this.suppress_click_activate_until =
+                                            Some(Instant::now() + Duration::from_millis(320));
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                        return true;
+                                    }
                                 }
                                 false
-                            });
-                            if should_stop {
-                                cx.stop_propagation();
-                            }
-                        }
-                    });
-
-                    window.on_mouse_event({
-                        let entity = entity_up.clone();
-                        let dragging_flag = flag_up.clone();
-                        move |ev: &MouseUpEvent, phase, window, cx| {
-                            if !phase.capture()
-                                || ev.button != MouseButton::Left
-                                || !dragging_flag.get()
-                            {
-                                return;
-                            }
-                            let should_stop = entity.update(cx, |this, cx| {
-                                let Some(drag) = this.scrollbar_drag else {
-                                    this.scrollbar_dragging_flag.set(false);
-                                    return false;
-                                };
-                                this.clear_scrollbar_drag();
-                                match drag.target {
-                                    ScrollbarTarget::Canvas => {
-                                        let (canvas_top, track_h) =
-                                            this.canvas_viewport_metrics(window);
-                                        let (_, thumb_h, scrollable) =
-                                            this.scrollbar_thumb_metrics(track_h);
-                                        if scrollable {
-                                            let grab = drag.grab_ratio * thumb_h;
-                                            let local_y = ev.position.y.as_f32() - canvas_top;
-                                            let rail_h = (track_h - 8.0).max(28.0);
-                                            let travel = (rail_h - thumb_h).max(1.0);
-                                            let ratio = (local_y - 4.0 - grab) / travel;
-                                            this.scroll_canvas_to_ratio(ratio);
-                                        }
-                                    }
-                                    ScrollbarTarget::Sidebar => {
-                                        let (sb_top, track_h) =
-                                            this.sidebar_viewport_metrics(window);
-                                        let (_, thumb_h, scrollable) =
-                                            this.sidebar_scrollbar_thumb_metrics(track_h);
-                                        if scrollable {
-                                            let grab = drag.grab_ratio * thumb_h;
-                                            let local_y = ev.position.y.as_f32() - sb_top;
-                                            let rail_h = (track_h - 8.0).max(24.0);
-                                            let travel = (rail_h - thumb_h).max(1.0);
-                                            let ratio = (local_y - 4.0 - grab) / travel;
-                                            this.scroll_sidebar_to_ratio(ratio);
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                                true
                             });
                             if should_stop {
                                 cx.stop_propagation();
@@ -7758,64 +9343,73 @@ impl EditorView {
         let entity = cx.entity();
         let item_sizes = self.item_sizes.clone();
         let (_, track_h) = self.canvas_viewport_metrics(window);
+        let (_, _, _, divider_left, _) = self.split_pane_metrics(window);
+        let selection_bar = self.selection_floating_bar(t, cx);
 
-        div()
+        let mut backdrop = div()
+            .id("canvas-backdrop")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .flex_row()
-            .bg(rgb(t.bg_canvas))
+            .overflow_hidden()
+            .on_scroll(cx.listener(|_this, _ev, _window, cx| {
+                // 滚轮滚动时通知视图重绘，保证右侧滚动条滑块 120Hz 实时跟随。
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                if this.should_suppress_click_activate() {
+                    return;
+                }
+                if this.canvas_selection.is_some() {
+                    this.clear_canvas_selection();
+                    cx.notify();
+                    return;
+                }
+                if this.view_mode == ViewMode::Source {
+                    if this.active_block.is_some() {
+                        let handle = this.input.read(cx).focus_handle(cx);
+                        handle.focus(window, cx);
+                    } else if this.doc.block_count() > 0 {
+                        let last = this.doc.block_count() - 1;
+                        let end = this.doc.edit_text(last).len();
+                        this.activate_block_with_cursor(last, Some(end), window, cx);
+                    }
+                    return;
+                }
+                // 点击 780px 栏宽之外的画布留白区 -> 立即提交当前激活块。
+                if this.active_block.is_some() {
+                    this.commit_active_block(Some(window), cx);
+                }
+            }))
             .child(
-                div()
-                    .id("canvas-backdrop")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .on_scroll(cx.listener(|_this, _ev, _window, cx| {
-                        // 滚轮滚动时通知视图重绘，保证右侧滚动条滑块 120Hz 实时跟随。
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                        if this.view_mode == ViewMode::Source {
-                            if this.active_block.is_some() {
-                                let handle = this.input.read(cx).focus_handle(cx);
-                                handle.focus(window, cx);
-                            } else if this.doc.block_count() > 0 {
-                                let last = this.doc.block_count() - 1;
-                                let end = this.doc.edit_text(last).len();
-                                this.activate_block_with_cursor(last, Some(end), window, cx);
-                            }
-                            return;
-                        }
-                        // 点击 780px 栏宽之外的画布留白区 -> 立即提交当前激活块。
-                        if this.active_block.is_some() {
-                            this.commit_active_block(Some(window), cx);
-                        }
-                    }))
-                    .child(
-                        v_virtual_list(
-                            entity,
-                            "velo-md-blocks",
-                            item_sizes,
-                            move |this: &mut Self,
-                                  range: Range<usize>,
-                                  window: &mut Window,
-                                  cx: &mut Context<Self>| {
+                v_virtual_list(
+                    entity,
+                    "velo-md-blocks",
+                    item_sizes,
+                    move |this: &mut Self,
+                          range: Range<usize>,
+                          window: &mut Window,
+                          cx: &mut Context<Self>| {
                         let t = this.theme();
                         let scale_factor = window.scale_factor().clamp(1.0, 4.0);
                         this.last_scale_factor = scale_factor;
+                        let (_, split_left_w, split_right_w, _, _) = this.split_pane_metrics(window);
+                        this.last_split_left_w = split_left_w;
                         let content_w = this.preview_content_width(window);
                         this.last_preview_content_w = content_w;
                         let source_w = this.source_content_width(window);
                         this.last_source_content_w = source_w;
                         this.visible_window.0.store(range.start, Ordering::Relaxed);
                         this.visible_window.1.store(range.end, Ordering::Relaxed);
+                        this.visible_row_bounds.borrow_mut().clear();
 
                         let current_match_block = this.matches.get(this.match_cursor).copied();
                         let view_mode = this.view_mode;
                         let prefetch_after = range.end;
+                        let row_bounds_store = this.visible_row_bounds.clone();
+                        let live_col_w = content_w + 26.0;
+                        let source_col_w = source_w + 24.0;
 
                         let rows = range
                             .map(|ix| {
@@ -7825,6 +9419,7 @@ impl EditorView {
                                     .get(ix)
                                     .map(|s| s.height)
                                     .unwrap_or(px(38.0));
+                                let row_h_f32 = row_height.as_f32();
 
                                 match view_mode {
                                     ViewMode::Live => {
@@ -7840,6 +9435,7 @@ impl EditorView {
                                                 cx,
                                             )
                                         };
+                                        let probe_store = row_bounds_store.clone();
                                         div()
                                             .h(row_height)
                                             .w_full()
@@ -7848,9 +9444,17 @@ impl EditorView {
                                             .px(px(16.0))
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .w(px(COLUMN_WIDTH))
                                                     .max_w_full()
                                                     .h_full()
+                                                    .child(row_bounds_probe(
+                                                        probe_store,
+                                                        ix,
+                                                        false,
+                                                        live_col_w,
+                                                        row_h_f32,
+                                                    ))
                                                     .child(inner),
                                             )
                                             .into_any_element()
@@ -7867,6 +9471,7 @@ impl EditorView {
                                                 cx,
                                             )
                                         };
+                                        let probe_store = row_bounds_store.clone();
                                         div()
                                             .h(row_height)
                                             .w_full()
@@ -7875,9 +9480,17 @@ impl EditorView {
                                             .px(px(16.0))
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .w(px(SOURCE_COLUMN_WIDTH))
                                                     .max_w_full()
                                                     .h_full()
+                                                    .child(row_bounds_probe(
+                                                        probe_store,
+                                                        ix,
+                                                        true,
+                                                        source_col_w,
+                                                        row_h_f32,
+                                                    ))
                                                     .child(inner),
                                             )
                                             .into_any_element()
@@ -7912,31 +9525,45 @@ impl EditorView {
                                                 cx,
                                             )
                                         };
+                                        let probe_left = row_bounds_store.clone();
+                                        let probe_right = row_bounds_store.clone();
                                         div()
                                             .h(row_height)
                                             .w_full()
                                             .px(px(14.0))
                                             .flex()
                                             .flex_row()
-                                            .gap(px(12.0))
                                             .child(
                                                 div()
-                                                    .flex_1()
-                                                    .min_w_0()
+                                                    .relative()
+                                                    .w(px(split_left_w))
+                                                    .flex_shrink_0()
                                                     .h_full()
+                                                    .overflow_hidden()
+                                                    .child(row_bounds_probe(
+                                                        probe_left,
+                                                        ix,
+                                                        true,
+                                                        split_left_w,
+                                                        row_h_f32,
+                                                    ))
                                                     .child(left_el),
                                             )
+                                            .child(div().w(px(12.0)).flex_shrink_0().h_full())
                                             .child(
                                                 div()
-                                                    .w(px(1.0))
-                                                    .h_full()
-                                                    .bg(rgb(t.border_hairline)),
-                                            )
-                                            .child(
-                                                div()
+                                                    .relative()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .h_full()
+                                                    .overflow_hidden()
+                                                    .child(row_bounds_probe(
+                                                        probe_right,
+                                                        ix,
+                                                        false,
+                                                        split_right_w,
+                                                        row_h_f32,
+                                                    ))
                                                     .child(right_el),
                                             )
                                             .into_any_element()
@@ -7944,20 +9571,37 @@ impl EditorView {
                                 }
                             })
                             .collect::<Vec<_>>();
-                        // 拖拽主画布滚动条高速掠过时暂停 Lookahead-3 预加载，松手立即预加载目标视口后续 3 张图。
-                        if !this.is_canvas_scrollbar_dragging() {
+                        // 拖拽主画布滚动条或分栏线高速掠过时暂停 Lookahead-3 预加载，松手立即恢复。
+                        if !this.is_canvas_scrollbar_dragging() && !this.is_split_divider_dragging()
+                        {
                             this.schedule_lookahead_images(prefetch_after, scale_factor, cx);
                         }
                         rows
                     },
                 )
-                                .track_scroll(&self.scroll_handle),
-                    ),
-            )
+                .track_scroll(&self.scroll_handle),
+            );
+
+        if self.view_mode == ViewMode::Split {
+            backdrop = backdrop.child(self.split_pane_resizer(divider_left, t, cx));
+        }
+        if let Some(bar) = selection_bar {
+            backdrop = backdrop.child(bar);
+        }
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(t.bg_canvas))
+            .child(backdrop)
             .child(self.canvas_scrollbar(track_h, t, cx))
     }
 
-    /// 纯源码模式非激活态原样显示块：无边框、无卡片、无 `#序号`、不截断，点击任意字符原地直编且 0px 跳动。
+    /// 纯源码模式非激活态原样显示块：无边框、无卡片、无 `#序号`、不截断，点击任意字符原地直编且 0px 跳动，
+    /// 并支持向下/向上拖出块边界时无缝升级为跨块文本选区。
     fn render_source_plain_block(
         &mut self,
         ix: usize,
@@ -7976,10 +9620,18 @@ impl EditorView {
         let trailing_gap = self.source_trailing_gap(ix);
         let is_current_match = current_match_block == Some(ix);
         let is_search_hit = self.search_open && self.match_set.contains(&ix);
+        let sel_range = self.block_selection_byte_range(ix, true, &body);
 
         let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
         let bounds_probe = bounds_cell.clone();
         let bounds_click = bounds_cell.clone();
+
+        let text_el: AnyElement = if let Some(sel) = sel_range {
+            let hl = merge_text_selection_highlight(&body, Vec::new(), sel, t);
+            StyledText::new(body).with_highlights(hl).into_any_element()
+        } else {
+            body.into_any_element()
+        };
 
         let mut text_div = div()
             .w_full()
@@ -7987,7 +9639,7 @@ impl EditorView {
             .text_size(px(font_px))
             .line_height(px(line_h))
             .text_color(rgb(t.text_primary))
-            .child(body);
+            .child(text_el);
         if !self.settings.font_family.trim().is_empty() {
             text_div = text_div.font_family(SharedString::from(
                 self.settings.font_family.trim().to_owned(),
@@ -8013,12 +9665,14 @@ impl EditorView {
                     cx.stop_propagation();
                     this.open_menu = None;
                     this.vertical_goal_x = None;
+                    let mx = ev.position.x.as_f32();
+                    let my = ev.position.y.as_f32();
                     let text = this.doc.edit_text(ix);
                     let click_offset = if let Some(b) = bounds_click.get() {
                         let (fp, lh) = this.source_metrics();
                         let sw = this.source_content_width(window);
-                        let local_x = (ev.position.x.as_f32() - b.origin.x.as_f32() - 12.0).max(0.0);
-                        let local_y = (ev.position.y.as_f32() - b.origin.y.as_f32() - 3.0).max(0.0);
+                        let local_x = (mx - b.origin.x.as_f32() - 12.0).max(0.0);
+                        let local_y = (my - b.origin.y.as_f32() - 3.0).max(0.0);
                         let vlines = Self::source_visual_lines(&text, sw, fp);
                         let row_idx = ((local_y / lh.max(1.0)).floor() as usize)
                             .min(vlines.len().saturating_sub(1));
@@ -8026,7 +9680,41 @@ impl EditorView {
                     } else {
                         text.len()
                     };
+                    let pt = CanvasSelectionPoint {
+                        block_ix: ix,
+                        offset: click_offset,
+                    };
+                    if ev.modifiers.shift {
+                        let anchor = this
+                            .canvas_selection
+                            .map(|s| s.anchor)
+                            .or_else(|| {
+                                this.active_block.or(this.selected_block).map(|bix| {
+                                    CanvasSelectionPoint {
+                                        block_ix: bix,
+                                        offset: 0,
+                                    }
+                                })
+                            })
+                            .unwrap_or(pt);
+                        if this.active_block.is_some() {
+                            this.commit_active_block(Some(window), cx);
+                        }
+                        this.canvas_selection = Some(CanvasSelection {
+                            anchor,
+                            focus: pt,
+                            source_pane: true,
+                        });
+                        this.selected_block = Some(ix);
+                        this.suppress_click_activate_until =
+                            Some(Instant::now() + Duration::from_millis(320));
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    this.clear_canvas_selection();
                     this.activate_block_with_cursor(ix, Some(click_offset), window, cx);
+                    this.start_drag_select(pt, true, mx, my, true);
                 }),
             )
             .child(
@@ -8150,18 +9838,23 @@ impl EditorView {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
-                let cmd = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                let m = ev.keystroke.modifiers;
+                let cmd = m.control || m.platform;
                 if key == "enter" && cmd {
                     cx.stop_propagation();
-                    let committed = this.commit_active_block(None, cx);
-                    this.insert_and_edit_after(committed, window, cx);
+                    let anchor = this.active_block.or(this.selected_block);
+                    if m.shift {
+                        this.insert_and_edit_before(anchor, window, cx);
+                    } else {
+                        this.insert_and_edit_after(anchor, window, cx);
+                    }
                 }
             }))
             .child(ta)
             .into_any_element()
     }
 
-    /// 渲染纯源码块卡片（供「分栏对照模式」左侧窗格使用）。
+    /// 渲染纯源码块卡片（供「分栏对照模式」左侧窗格使用，支持拖拽划词与跨块连选）。
     fn render_source_block(
         &self,
         ix: usize,
@@ -8172,9 +9865,10 @@ impl EditorView {
         let is_current_match = current_match_block == Some(ix);
         let is_search_hit = self.search_open && self.match_set.contains(&ix);
         let is_selected = self.selected_block == Some(ix);
+        let is_in_sel = self.is_block_in_canvas_selection(ix, true);
         let is_hard = self.doc.hard_splits.get(ix).copied().unwrap_or(false);
 
-        let border_color = if is_current_match {
+        let border_color = if is_current_match || is_in_sel {
             t.accent
         } else if is_search_hit {
             t.amber
@@ -8194,14 +9888,79 @@ impl EditorView {
                 truncate(&body, 4096)
             }
         };
+        let raw_el: AnyElement = if let Some(sel) = self.block_selection_byte_range(ix, true, &raw) {
+            let hl = merge_text_selection_highlight(&raw, Vec::new(), sel, t);
+            StyledText::new(raw).with_highlights(hl).into_any_element()
+        } else {
+            raw.into_any_element()
+        };
 
         div()
             .id(("src-row", ix))
             .w_full()
             .h_full()
             .py(px(3.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    let mx = ev.position.x.as_f32();
+                    let my = ev.position.y.as_f32();
+                    let hit = this
+                        .visible_row_bounds
+                        .borrow()
+                        .iter()
+                        .copied()
+                        .find(|b| b.source_pane && b.ix == ix);
+                    let off = if let Some(b) = hit {
+                        this.map_pointer_to_block_offset(ix, true, mx, my, b.x, b.y, b.w, b.h)
+                    } else {
+                        0
+                    };
+                    let pt = CanvasSelectionPoint {
+                        block_ix: ix,
+                        offset: off,
+                    };
+                    if ev.modifiers.shift {
+                        let anchor = this
+                            .canvas_selection
+                            .map(|s| s.anchor)
+                            .or_else(|| {
+                                this.selected_block.map(|bix| CanvasSelectionPoint {
+                                    block_ix: bix,
+                                    offset: 0,
+                                })
+                            })
+                            .unwrap_or(pt);
+                        if this.active_block.is_some() {
+                            this.commit_active_block(Some(window), cx);
+                        }
+                        this.canvas_selection = Some(CanvasSelection {
+                            anchor,
+                            focus: pt,
+                            source_pane: true,
+                        });
+                        this.selected_block = Some(ix);
+                        this.suppress_click_activate_until =
+                            Some(Instant::now() + Duration::from_millis(320));
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if this.canvas_selection.is_some() {
+                        this.canvas_selection = None;
+                        cx.notify();
+                    }
+                    this.start_drag_select(pt, true, mx, my, false);
+                }),
+            )
             .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if this.should_suppress_click_activate() {
+                    return;
+                }
+                this.clear_canvas_selection();
                 this.activate_block(ix, window, cx);
             }))
             .child(
@@ -8215,7 +9974,7 @@ impl EditorView {
                     .border_color(rgb(border_color))
                     .bg(rgb(t.bg_code_card))
                     .hover(move |s| s.bg(rgb(t.bg_hover)))
-                    .cursor_pointer()
+                    .cursor_text()
                     .overflow_hidden()
                     .flex()
                     .flex_row()
@@ -8239,7 +9998,7 @@ impl EditorView {
                             } else {
                                 t.text_primary
                             }))
-                            .child(raw),
+                            .child(raw_el),
                     ),
             )
             .into_any_element()
@@ -8257,6 +10016,8 @@ impl EditorView {
         let tm = self.settings.typography_metrics();
         let node_gap = tm.paragraph_gap.clamp(2.0, 32.0);
         let block = markdown::parse_rich_block(draft);
+        self.current_preview_sel = None;
+        self.preview_text_cursor = 0;
         let mut container = div()
             .w_full()
             .h_full()
@@ -8305,28 +10066,32 @@ impl EditorView {
         container.into_any_element()
     }
 
-    /// 渲染激活态源码编辑卡片：自适应高度 + Indigo 指示条 + 快捷动作按钮。
+    /// 渲染激活态源码编辑卡片：四角分区布局（左上：上方插块/删除/完成；右上：格式与大小信息；左下：下方插块）。
     fn render_active_block(
         &self,
         ix: usize,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (start, end) = self
-            .doc
-            .blocks
-            .get(ix)
-            .map(|b| (b.start, b.end))
-            .unwrap_or((0, 0));
-        let byte_len = end.saturating_sub(start);
-        let base_h = self.base_heights.get(ix).copied().unwrap_or(140.0);
+        let live_val = self.input.read(cx).value();
+        let live_str = live_val.as_ref();
+        let live_bytes = live_str.len();
+        let live_chars = live_str.chars().count();
+        let live_lines = live_str.split('\n').count().max(1);
+        let format_label = detect_block_format_label(live_str);
+
+        let base_h = self.base_heights.get(ix).copied().unwrap_or(172.0);
         let disp_h = self.display_height_for(ix, base_h);
         let cur_item_h = self
             .item_sizes
             .get(ix)
             .map(|s| s.height.as_f32())
             .unwrap_or(0.0);
-        let textarea_h = (self.active_height_for(ix, disp_h).max(cur_item_h) - 56.0).max(76.0);
+        let computed_h = ((live_lines as f32) * 21.0 + 124.0)
+            .clamp(172.0, 650.0)
+            .max(disp_h.min(650.0))
+            .max(cur_item_h);
+        let textarea_h = (computed_h - 94.0).max(76.0);
 
         div()
             .id(("active-card", ix))
@@ -8381,30 +10146,25 @@ impl EditorView {
                     }
                 }
             }))
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                // 编辑态单击/双击留给内部 Textarea 原生选中词/行，绝不抢占放大公式灯箱。
                 cx.stop_propagation();
-                // 识别对公式块的快速双击：刚单击进入编辑态 < 340ms 内再次点击 -> 切到 2x 灯箱。
-                if let Some((math_ix, latex, at)) = this.last_math_activate.clone() {
-                    if math_ix == ix
-                        && (ev.click_count() >= 2 || at.elapsed() < Duration::from_millis(340))
-                    {
-                        this.last_math_activate = None;
-                        let sf = window.scale_factor().clamp(1.0, 4.0);
-                        this.commit_active_block(Some(window), cx);
-                        this.open_formula_modal(ix, latex, sf, cx);
-                    }
-                }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
-                let cmd = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                let m = ev.keystroke.modifiers;
+                let cmd = m.control || m.platform;
                 if key == "escape" {
                     cx.stop_propagation();
                     this.commit_active_block(Some(window), cx);
                 } else if key == "enter" && cmd {
                     cx.stop_propagation();
-                    let committed = this.commit_active_block(None, cx);
-                    this.insert_and_edit_after(committed, window, cx);
+                    let anchor = this.active_block.or(this.selected_block);
+                    if m.shift {
+                        this.insert_and_edit_before(anchor, window, cx);
+                    } else {
+                        this.insert_and_edit_after(anchor, window, cx);
+                    }
                 }
             }))
             .child(
@@ -8433,52 +10193,26 @@ impl EditorView {
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            // 卡片顶栏：块坐标 + 操作按钮
+                            // 卡片顶栏：左上角（+ 上方插块 / 删除 / 完成）+ 右上角（格式信息 + 区块大小信息）
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(t.accent))
-                                                    .text_size(px(9.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xFFFF_FFFF))
-                                                    .child(format!("RAW · #{}", format_commas(ix))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(rgb(t.text_muted))
-                                                    .child(format!(
-                                                        "bytes {}..{} ({}B)",
-                                                        format_commas(start),
-                                                        format_commas(end),
-                                                        format_commas(byte_len)
-                                                    )),
-                                            ),
-                                    )
+                                    // 左上角：操作按钮组
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .flex_shrink_0()
                                             .child(
                                                 div()
-                                                    .id(("active-insert", ix))
+                                                    .id(("active-insert-above", ix))
                                                     .px(px(7.0))
                                                     .py(px(2.0))
                                                     .rounded(px(4.0))
@@ -8489,17 +10223,25 @@ impl EditorView {
                                                     .text_color(rgb(t.text_secondary))
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |_this, _ev: &MouseDownEvent, _window, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        ),
+                                                    )
                                                     .on_click(cx.listener(
-                                                        |this, _ev: &ClickEvent, window, cx| {
+                                                        move |this, _ev: &ClickEvent, window, cx| {
                                                             cx.stop_propagation();
-                                                            let committed =
-                                                                this.commit_active_block(None, cx);
-                                                            this.insert_and_edit_after(
-                                                                committed, window, cx,
+                                                            this.insert_and_edit_before(
+                                                                Some(ix),
+                                                                window,
+                                                                cx,
                                                             );
                                                         },
                                                     ))
-                                                    .child("+ 下方插块"),
+                                                    .child("+ 上方插块"),
                                             )
                                             .child(
                                                 div()
@@ -8511,6 +10253,14 @@ impl EditorView {
                                                     .text_size(px(10.0))
                                                     .text_color(rgb(t.danger))
                                                     .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |_this, _ev: &MouseDownEvent, _window, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        ),
+                                                    )
                                                     .on_click(cx.listener(
                                                         |this, _ev: &ClickEvent, window, cx| {
                                                             cx.stop_propagation();
@@ -8530,6 +10280,14 @@ impl EditorView {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(t.accent_bar))
                                                     .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |_this, _ev: &MouseDownEvent, _window, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        ),
+                                                    )
                                                     .on_click(cx.listener(
                                                         |this, _ev: &ClickEvent, window, cx| {
                                                             cx.stop_propagation();
@@ -8541,16 +10299,101 @@ impl EditorView {
                                                     ))
                                                     .child("完成 (Esc)"),
                                             ),
+                                    )
+                                    // 右上角：实时格式标签 + 区块大小信息
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.accent))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFFFF_FFFF))
+                                                    .flex_shrink_0()
+                                                    .child(format_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_muted))
+                                                    .whitespace_nowrap()
+                                                    .child(format!(
+                                                        "#{} · {} · {} 字 · {} 行",
+                                                        format_commas(ix + 1),
+                                                        format_compact_bytes(live_bytes),
+                                                        format_commas(live_chars),
+                                                        live_lines
+                                                    )),
+                                            ),
                                     ),
                             )
-                            // 原生多行输入区（承接 Windows/macOS IME）
-                            .child(Textarea::new(&self.input).h(px(textarea_h))),
+                            // 原生多行输入区（承接 Windows/macOS IME 与原生双击划词）
+                            .child(Textarea::new(&self.input).h(px(textarea_h)))
+                            // 卡片底栏：左下角（+ 下方插块）+ 右下角轻提示
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id(("active-insert-below", ix))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.bg_elevated))
+                                            .border_1()
+                                            .border_color(rgb(t.border_hairline))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_secondary))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    |_this, _ev: &MouseDownEvent, _window, cx| {
+                                                        cx.stop_propagation();
+                                                    },
+                                                ),
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _ev: &ClickEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.insert_and_edit_after(
+                                                        Some(ix),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child("+ 下方插块"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(t.text_muted))
+                                            .whitespace_nowrap()
+                                            .child("Ctrl+Shift+Enter 上插 · Ctrl+Enter 下插"),
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()
     }
 
-    /// 渲染预览态富文本块：走视口 AST 缓存，零 Input 开销。
+    /// 渲染预览态富文本块：走视口 AST 缓存，零 Input 开销，支持流式鼠标拖拽单块划词与跨块连选。
     fn render_preview_block(
         &mut self,
         ix: usize,
@@ -8567,9 +10410,12 @@ impl EditorView {
         let is_current_match = current_match_block == Some(ix);
         let is_search_hit = self.search_open && self.match_set.contains(&ix);
         let is_selected = self.selected_block == Some(ix);
+        let is_in_sel = self.is_block_in_canvas_selection(ix, false);
 
         let border_color = if is_current_match {
             t.accent
+        } else if is_in_sel {
+            t.accent_bar
         } else if is_search_hit {
             t.amber
         } else if is_selected {
@@ -8595,9 +10441,68 @@ impl EditorView {
             .border_1()
             .border_color(rgb(border_color))
             .hover(move |s| s.bg(rgb(t.bg_hover)))
-            .cursor_pointer()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    let mx = ev.position.x.as_f32();
+                    let my = ev.position.y.as_f32();
+                    let hit = this
+                        .visible_row_bounds
+                        .borrow()
+                        .iter()
+                        .copied()
+                        .find(|b| !b.source_pane && b.ix == ix);
+                    let off = if let Some(b) = hit {
+                        this.map_pointer_to_block_offset(ix, false, mx, my, b.x, b.y, b.w, b.h)
+                    } else {
+                        0
+                    };
+                    let pt = CanvasSelectionPoint {
+                        block_ix: ix,
+                        offset: off,
+                    };
+                    if ev.modifiers.shift {
+                        let anchor = this
+                            .canvas_selection
+                            .map(|s| s.anchor)
+                            .or_else(|| {
+                                this.selected_block.map(|bix| CanvasSelectionPoint {
+                                    block_ix: bix,
+                                    offset: 0,
+                                })
+                            })
+                            .unwrap_or(pt);
+                        if this.active_block.is_some() {
+                            this.commit_active_block(Some(window), cx);
+                        }
+                        this.canvas_selection = Some(CanvasSelection {
+                            anchor,
+                            focus: pt,
+                            source_pane: false,
+                        });
+                        this.selected_block = Some(ix);
+                        this.suppress_click_activate_until =
+                            Some(Instant::now() + Duration::from_millis(320));
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if this.canvas_selection.is_some() {
+                        this.canvas_selection = None;
+                        cx.notify();
+                    }
+                    this.start_drag_select(pt, false, mx, my, false);
+                }),
+            )
             .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if this.should_suppress_click_activate() {
+                    return;
+                }
+                this.clear_canvas_selection();
                 this.activate_block(ix, window, cx);
             }));
         if !self.settings.font_family.trim().is_empty() {
@@ -8610,6 +10515,15 @@ impl EditorView {
         if is_hard_split {
             let snippet = truncate(&self.doc.row_text(ix), 190);
             let byte_len = self.doc.blocks.get(ix).map(|b| b.len()).unwrap_or(0);
+            let snippet_el: AnyElement =
+                if let Some(sel) = self.block_selection_byte_range(ix, false, &snippet) {
+                    let hl = merge_text_selection_highlight(&snippet, Vec::new(), sel, t);
+                    StyledText::new(snippet)
+                        .with_highlights(hl)
+                        .into_any_element()
+                } else {
+                    snippet.into_any_element()
+                };
             return container
                 .child(
                     div()
@@ -8640,7 +10554,7 @@ impl EditorView {
                         .text_size(px(11.5))
                         .line_height(px(17.5))
                         .text_color(rgb(t.text_secondary))
-                        .child(snippet),
+                        .child(snippet_el),
                 )
                 .into_any_element();
         }
@@ -8659,6 +10573,7 @@ impl EditorView {
         }
 
         if !self.is_canvas_scrollbar_dragging()
+            && !self.is_split_divider_dragging()
             && self.maybe_sync_rich_block_height(ix, &block, content_w)
         {
             cx.notify();
@@ -8667,7 +10582,18 @@ impl EditorView {
         let is_single_math =
             block.nodes.len() == 1 && matches!(block.nodes.first(), Some(RichNode::DisplayMath { .. }));
 
+        self.current_preview_sel = if is_in_sel {
+            let plain = collect_rich_block_plain_text(&block);
+            self.block_selection_byte_range(ix, false, &plain)
+        } else {
+            None
+        };
+        self.preview_text_cursor = 0;
+
         for (node_idx, node) in block.nodes.iter().enumerate() {
+            if node_idx > 0 {
+                self.preview_text_cursor += 1;
+            }
             let el = self.render_rich_node(
                 ix,
                 node_idx,
@@ -8679,6 +10605,9 @@ impl EditorView {
             );
             container = container.child(el);
         }
+
+        self.current_preview_sel = None;
+        self.preview_text_cursor = 0;
 
         container.into_any_element()
     }
@@ -8743,6 +10672,9 @@ impl EditorView {
                 let (q_size, q_lh) = tm.quote_metrics();
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
                 for (li, line) in lines.iter().enumerate() {
+                    if li > 0 {
+                        self.preview_text_cursor += 1;
+                    }
                     body = body.child(self.render_inline_items(
                         ix,
                         (node_idx << 4) ^ li,
@@ -8778,6 +10710,9 @@ impl EditorView {
                 let (list_sz, list_lh) = tm.list_metrics();
                 let mut col = div().w_full().flex().flex_col().gap(px(5.0));
                 for (li, item) in items.iter().enumerate() {
+                    if li > 0 {
+                        self.preview_text_cursor += 1;
+                    }
                     let indent = f32::from(item.depth) * 18.0;
                     let marker_el: AnyElement = match item.marker {
                         ListMarker::Bullet(depth) => div()
@@ -8809,6 +10744,12 @@ impl EditorView {
                                 .text_color(rgb(if checked { t.emerald } else { t.text_muted }))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(t.bg_elevated)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                     cx.stop_propagation();
                                     this.toggle_task(ix, ordinal, cx);
@@ -8856,6 +10797,25 @@ impl EditorView {
                     .is_some_and(|(b, at)| b == ix && at.elapsed() < Duration::from_secs(2));
                 let copy_payload = code.clone();
                 let copy_uid = (ix << 4) ^ node_idx;
+
+                let seg_start = self.preview_text_cursor;
+                let seg_end = seg_start + code.len();
+                self.preview_text_cursor = seg_end;
+                let code_el: AnyElement = if let Some(ref sel) = self.current_preview_sel {
+                    let ov_s = sel.start.max(seg_start);
+                    let ov_e = sel.end.min(seg_end);
+                    if ov_s < ov_e {
+                        let local = (ov_s - seg_start)..(ov_e - seg_start);
+                        let hl = merge_text_selection_highlight(code, Vec::new(), local, t);
+                        StyledText::new(code.clone())
+                            .with_highlights(hl)
+                            .into_any_element()
+                    } else {
+                        code.clone().into_any_element()
+                    }
+                } else {
+                    code.clone().into_any_element()
+                };
 
                 div()
                     .w_full()
@@ -8917,6 +10877,12 @@ impl EditorView {
                                     }))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -8940,11 +10906,18 @@ impl EditorView {
                             .text_size(px(12.0))
                             .line_height(px(18.5))
                             .text_color(rgb(t.text_primary))
-                            .child(code.clone()),
+                            .child(code_el),
                     )
                     .into_any_element()
             }
             RichNode::DisplayMath { latex } => {
+                let seg_start = self.preview_text_cursor;
+                let seg_end = seg_start + latex.len() + 4;
+                self.preview_text_cursor = seg_end;
+                let math_selected = self
+                    .current_preview_sel
+                    .as_ref()
+                    .is_some_and(|sel| sel.start < seg_end && sel.end > seg_start);
                 let is_dark = self.dark;
                 self.ensure_formula(
                     ix,
@@ -8965,6 +10938,7 @@ impl EditorView {
                     scale_factor,
                     entry.as_ref(),
                     err.as_ref(),
+                    math_selected,
                     t,
                     cx,
                 )
@@ -8973,16 +10947,19 @@ impl EditorView {
                 alt,
                 src,
                 width_hint,
-            } => self.render_image_card(
-                ix,
-                node_idx,
-                alt,
-                src,
-                *width_hint,
-                scale_factor,
-                t,
-                cx,
-            ),
+            } => {
+                self.preview_text_cursor += alt.len() + src.len() + 5;
+                self.render_image_card(
+                    ix,
+                    node_idx,
+                    alt,
+                    src,
+                    *width_hint,
+                    scale_factor,
+                    t,
+                    cx,
+                )
+            }
             RichNode::Table { headers, rows } => {
                 let (tbl_sz, tbl_lh) = tm.table_metrics();
                 let hdr_lh = (tbl_lh - 0.5).max(16.0);
@@ -8990,6 +10967,18 @@ impl EditorView {
                     .len()
                     .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
                     .max(1);
+                let total_rows = rows.len() + usize::from(!headers.is_empty());
+                let is_copied = self
+                    .copied_table_block
+                    .is_some_and(|(b, at)| b == ix && at.elapsed() < Duration::from_secs(2));
+                let raw_source = if self.active_block == Some(ix) {
+                    self.input.read(cx).value().to_string()
+                } else {
+                    self.doc.edit_text(ix)
+                };
+                let copy_payload = table_markdown_for_copy(&raw_source, headers, rows);
+                let copy_uid = (ix << 4) ^ node_idx;
+
                 let mut tbl = div()
                     .w_full()
                     .rounded(px(7.0))
@@ -8997,8 +10986,82 @@ impl EditorView {
                     .border_color(rgb(t.border_hairline))
                     .overflow_hidden()
                     .flex()
-                    .flex_col();
+                    .flex_col()
+                    // 表格非编辑态顶部工具栏：左元信息 + 右上角「复制表格」按钮
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .bg(rgb(t.bg_code_header))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.accent_bar))
+                                            .child("表格"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_muted))
+                                            .child(format!("{total_rows} 行 × {col_count} 列")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("copy-table", copy_uid))
+                                    .h(px(20.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(if is_copied {
+                                        t.emerald_soft_bg
+                                    } else {
+                                        t.bg_elevated
+                                    }))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if is_copied {
+                                        t.emerald
+                                    } else {
+                                        t.text_secondary
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_payload.clone(),
+                                            ));
+                                            this.copied_table_block = Some((ix, Instant::now()));
+                                            this.show_toast("✓ 已复制表格 Markdown 到剪贴板", false);
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(if is_copied { "✓ 已复制" } else { "复制表格" }),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
 
+                let mut wrote_row = false;
                 if !headers.is_empty() {
                     let mut hrow = div()
                         .w_full()
@@ -9007,6 +11070,7 @@ impl EditorView {
                         .bg(rgb(t.bg_table_header));
                     for ci in 0..col_count {
                         if ci > 0 {
+                            self.preview_text_cursor += 1;
                             hrow = hrow.child(div().w(px(1.0)).bg(rgb(t.border_hairline)));
                         }
                         let cell_el: AnyElement = if let Some(cell) = headers.get(ci) {
@@ -9035,9 +11099,13 @@ impl EditorView {
                         );
                     }
                     tbl = tbl.child(hrow);
+                    wrote_row = true;
                 }
 
                 for (ri, row) in rows.iter().enumerate() {
+                    if wrote_row {
+                        self.preview_text_cursor += 1;
+                    }
                     if !headers.is_empty() || ri > 0 {
                         tbl = tbl.child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
                     }
@@ -9049,6 +11117,7 @@ impl EditorView {
                     let mut rdiv = div().w_full().flex().flex_row().bg(rgb(row_bg));
                     for ci in 0..col_count {
                         if ci > 0 {
+                            self.preview_text_cursor += 1;
                             rdiv = rdiv.child(div().w(px(1.0)).bg(rgb(t.border_hairline)));
                         }
                         let cell_el: AnyElement = if let Some(cell) = row.get(ci) {
@@ -9077,14 +11146,18 @@ impl EditorView {
                         );
                     }
                     tbl = tbl.child(rdiv);
+                    wrote_row = true;
                 }
                 tbl.into_any_element()
             }
-            RichNode::Rule => div()
-                .w_full()
-                .py(px(8.0))
-                .child(div().h(px(1.0)).w_full().bg(rgb(t.border_subtle)))
-                .into_any_element(),
+            RichNode::Rule => {
+                self.preview_text_cursor += 3;
+                div()
+                    .w_full()
+                    .py(px(8.0))
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_subtle)))
+                    .into_any_element()
+            }
         }
     }
 
@@ -9124,6 +11197,17 @@ impl EditorView {
                     }
                 }
             }
+            let seg_start = self.preview_text_cursor;
+            let seg_end = seg_start + full_text.len();
+            self.preview_text_cursor = seg_end;
+            if let Some(ref sel) = self.current_preview_sel {
+                let ov_s = sel.start.max(seg_start);
+                let ov_e = sel.end.min(seg_end);
+                if ov_s < ov_e {
+                    let local_sel = (ov_s - seg_start)..(ov_e - seg_start);
+                    highlights = merge_text_selection_highlight(&full_text, highlights, local_sel, t);
+                }
+            }
             let styled = if highlights.is_empty() {
                 StyledText::new(full_text)
             } else {
@@ -9153,17 +11237,39 @@ impl EditorView {
                 InlineItem::Text { text, style } => {
                     let chunk_chars = if base_size <= 13.0 { 8 } else { 18 };
                     for chunk in split_wrap_chunks(text, chunk_chars) {
+                        let c_start = self.preview_text_cursor;
+                        let c_end = c_start + chunk.len();
+                        self.preview_text_cursor = c_end;
+                        let local_sel = self.current_preview_sel.as_ref().and_then(|sel| {
+                            let ov_s = sel.start.max(c_start);
+                            let ov_e = sel.end.min(c_end);
+                            (ov_s < ov_e).then_some((ov_s - c_start)..(ov_e - c_start))
+                        });
                         flow = flow.child(render_inline_text_span(
                             chunk,
                             *style,
                             base_size,
                             base_weight,
                             base_color,
+                            local_sel,
                             t,
                         ));
                     }
                 }
                 InlineItem::Math { latex, display } => {
+                    let token_len = if *display {
+                        latex.len() + 4
+                    } else {
+                        latex.len() + 2
+                    };
+                    let m_start = self.preview_text_cursor;
+                    let m_end = m_start + token_len;
+                    self.preview_text_cursor = m_end;
+                    let math_sel = self
+                        .current_preview_sel
+                        .as_ref()
+                        .is_some_and(|sel| sel.start < m_end && sel.end > m_start);
+
                     let is_dark = self.dark;
                     self.ensure_formula(
                         ix,
@@ -9181,7 +11287,7 @@ impl EditorView {
                     let uid = (ix << 10) ^ (sub_seed << 4) ^ item_i;
 
                     let math_el: AnyElement = if let Some(entry) = entry {
-                        div()
+                        let mut chip = div()
                             .id(("inline-math", uid))
                             .px(px(3.0))
                             .py(px(1.0))
@@ -9201,8 +11307,11 @@ impl EditorView {
                                 img(entry.image)
                                     .w(px(entry.logical_w))
                                     .h(px(entry.logical_h)),
-                            )
-                            .into_any_element()
+                            );
+                        if math_sel {
+                            chip = chip.bg(rgb(selection_highlight_bg(t)));
+                        }
+                        chip.into_any_element()
                     } else if let Some(message) = err {
                         div()
                             .px(px(5.0))
@@ -9218,7 +11327,11 @@ impl EditorView {
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
-                            .bg(rgb(t.bg_math_card))
+                            .bg(rgb(if math_sel {
+                                selection_highlight_bg(t)
+                            } else {
+                                t.bg_math_card
+                            }))
                             .text_size(px(12.0))
                             .text_color(rgb(t.accent_bar))
                             .child(format!("${latex}$"))
@@ -9231,6 +11344,7 @@ impl EditorView {
                     src,
                     width_hint,
                 } => {
+                    self.preview_text_cursor += alt.len() + src.len() + 5;
                     let img_card = self.render_image_card(
                         ix,
                         (sub_seed << 4) ^ item_i,
@@ -9257,6 +11371,7 @@ impl EditorView {
         scale_factor: f32,
         entry: Option<&FormulaEntry>,
         error: Option<&String>,
+        selected: bool,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -9311,8 +11426,12 @@ impl EditorView {
             .py(px(10.0))
             .rounded(px(9.0))
             .border_1()
-            .border_color(rgb(t.border_hairline))
-            .bg(rgb(t.bg_math_card))
+            .border_color(rgb(if selected { t.accent } else { t.border_hairline }))
+            .bg(rgb(if selected {
+                t.accent_soft_bg
+            } else {
+                t.bg_math_card
+            }))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -9354,6 +11473,12 @@ impl EditorView {
                                     .text_color(rgb(t.text_secondary))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -9377,6 +11502,12 @@ impl EditorView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.accent_bar))
                                     .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -9497,6 +11628,12 @@ impl EditorView {
                                         .text_color(rgb(t.text_secondary))
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                            }),
+                                        )
                                         .on_click(cx.listener(
                                             move |this, _ev: &ClickEvent, _window, cx| {
                                                 cx.stop_propagation();
@@ -9524,6 +11661,12 @@ impl EditorView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t.accent_bar))
                                         .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                            }),
+                                        )
                                         .on_click(cx.listener(
                                             move |this, _ev: &ClickEvent, window, cx| {
                                                 cx.stop_propagation();
@@ -9730,6 +11873,12 @@ impl EditorView {
                                     .text_color(rgb(t.text_secondary))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -9753,6 +11902,12 @@ impl EditorView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.accent_bar))
                                     .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -10553,13 +12708,14 @@ impl EditorView {
         };
 
         if can_self_replace {
-            if self.doc.is_dirty() {
+            if self.has_unsaved_changes(cx) {
                 self.show_toast("⚠ 当前文稿有未保存修改，请先按 Ctrl+S 保存后再重启更新", true);
                 cx.notify();
                 return;
             }
             match updater::apply_windows_self_update_and_spawn(&saved_path, &sha256_hex) {
                 Ok(()) => {
+                    self.allow_close_without_prompt = true;
                     cx.quit();
                 }
                 Err(err) => {
@@ -15227,8 +17383,9 @@ impl EditorView {
 
     // ---------------------------------------------------------------- 状态栏
 
-    fn statusbar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
+        let is_dirty = self.has_unsaved_changes(cx);
         let (mode, mode_fg, mode_bg) = match self.active_block {
             Some(ix) => (
                 format!("EDITING · #{}", format_commas(ix)),
@@ -15333,12 +17490,12 @@ impl EditorView {
                 div()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if self.doc.is_dirty() {
+                    .text_color(rgb(if is_dirty {
                         t.amber
                     } else {
                         t.emerald
                     }))
-                    .child(if self.doc.is_dirty() { "未保存" } else { "已保存" }),
+                    .child(if is_dirty { "未保存" } else { "已保存" }),
             )
     }
 }
@@ -15346,7 +17503,9 @@ impl EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_t0 = Instant::now();
-        self.sync_window_title(window);
+        self.sync_window_title(window, cx);
+        self.source_active_flag
+            .set(self.view_mode == ViewMode::Source && self.active_block.is_some());
 
         let t = self.theme();
         let show_sidebar = self.sidebar_open && !self.zen_mode;
@@ -15406,9 +17565,9 @@ impl Render for EditorView {
                     let live_lines = self.input.read(cx).value().split('\n').count().max(1);
                     let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
                     let disp_h = self.display_height_for(ix, base_h);
-                    let card_h = ((live_lines as f32) * 21.0 + 96.0)
-                        .clamp(140.0, 620.0)
-                        .max(disp_h.min(620.0));
+                    let card_h = ((live_lines as f32) * 21.0 + 124.0)
+                        .clamp(172.0, 650.0)
+                        .max(disp_h.min(650.0));
                     (card_h, 2.0)
                 };
                 if (desired_h - cur_h).abs() > threshold {
@@ -15484,12 +17643,6 @@ impl Render for EditorView {
                 .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
         }
 
-        if let Some(action) = self.pending_action.clone() {
-            tree = tree
-                .child(self.dirty_confirm_bar(action, cx))
-                .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
-        }
-
         if self.search_open {
             tree = tree
                 .child(self.search_bar(cx))
@@ -15515,6 +17668,11 @@ impl Render for EditorView {
             tree = tree.child(self.help_modal_overlay(cx));
         } else if self.about_open {
             tree = tree.child(self.about_modal_overlay(cx));
+        }
+
+        // 未保存修改确认弹窗永远置于最高层级，即使正在打开设置/关于弹窗也能立即提醒。
+        if let Some(action) = self.pending_action.clone() {
+            tree = tree.child(self.dirty_confirm_modal_overlay(action, cx));
         }
 
         if !self.welcome {
@@ -15627,13 +17785,14 @@ fn span_highlight(style: SpanStyle, base_weight: FontWeight, t: Theme) -> Option
     }
 }
 
-/// 用于含行内公式混排时的轻量文本 span。
+/// 用于含行内公式混排时的轻量文本 span（支持字符级选区高亮）。
 fn render_inline_text_span(
     text: &str,
     style: SpanStyle,
     base_size: f32,
     base_weight: FontWeight,
     base_color: u32,
+    local_sel: Option<Range<usize>>,
     t: Theme,
 ) -> AnyElement {
     let (size, weight, color, chip) = match style {
@@ -15673,7 +17832,17 @@ fn render_inline_text_span(
             .px(px(4.0))
             .py(px(0.5));
     }
-    el.child(text.to_owned()).into_any_element()
+    if let Some(sel) = local_sel {
+        let hl = merge_text_selection_highlight(text, Vec::new(), sel, t);
+        if hl.is_empty() {
+            el.child(text.to_owned()).into_any_element()
+        } else {
+            el.child(StyledText::new(text.to_owned()).with_highlights(hl))
+                .into_any_element()
+        }
+    } else {
+        el.child(text.to_owned()).into_any_element()
+    }
 }
 
 /// 将含行内公式段落的长文本按字符边界切分为适合 `flex_wrap` 的短片段，避免不折行溢出。
@@ -16506,5 +18675,427 @@ fn sync_single_line_input(
         true
     } else {
         false
+    }
+}
+
+/// 0×0 零干扰坐标探针：每帧将行窗格在窗口坐标系中的真实左上角 `(x, y)` 写入共享表，
+/// 供全模式鼠标拖拽选区精准反查指针命中的块与字符偏移。
+fn row_bounds_probe(
+    store: Rc<RefCell<Vec<RowHitBox>>>,
+    ix: usize,
+    source_pane: bool,
+    row_w: f32,
+    row_h: f32,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(0.0))
+        .h(px(0.0))
+        .child(gpui_kit::canvas(
+            |_, _, _| (),
+            move |bounds, (), _, _| {
+                let entry = RowHitBox {
+                    ix,
+                    source_pane,
+                    x: bounds.origin.x.as_f32(),
+                    y: bounds.origin.y.as_f32(),
+                    w: row_w,
+                    h: row_h,
+                };
+                let mut list = store.borrow_mut();
+                if let Some(slot) = list
+                    .iter_mut()
+                    .find(|r| r.ix == ix && r.source_pane == source_pane)
+                {
+                    *slot = entry;
+                } else {
+                    list.push(entry);
+                }
+            },
+        ))
+}
+
+/// 实时识别激活编辑块的 Markdown 格式标签，供编辑卡片右上角展示。
+fn detect_block_format_label(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "空白段落";
+    }
+    let parsed = markdown::parse_rich_block(trimmed);
+    match parsed.nodes.first() {
+        Some(RichNode::Heading { level, .. }) => match *level {
+            1 => "H1 标题",
+            2 => "H2 标题",
+            3 => "H3 标题",
+            4 => "H4 标题",
+            5 => "H5 标题",
+            _ => "H6 标题",
+        },
+        Some(RichNode::Table { .. }) => "表格",
+        Some(RichNode::CodeBlock { .. }) => "代码块",
+        Some(RichNode::DisplayMath { .. }) => "公式块",
+        Some(RichNode::Quote { .. }) => "引用块",
+        Some(RichNode::Image { .. }) => "图片",
+        Some(RichNode::Rule) => "分割线",
+        Some(RichNode::List { items }) => {
+            if items
+                .iter()
+                .any(|it| matches!(it.marker, ListMarker::Task { .. }))
+            {
+                "任务列表"
+            } else if items
+                .first()
+                .is_some_and(|it| matches!(it.marker, ListMarker::Ordered(_)))
+            {
+                "有序列表"
+            } else {
+                "无序列表"
+            }
+        }
+        Some(RichNode::Paragraph { content }) => {
+            if content.iter().any(|c| matches!(c, InlineItem::Math { .. })) {
+                "含公式段落"
+            } else if content.iter().any(|c| matches!(c, InlineItem::Image { .. })) {
+                "图文段落"
+            } else {
+                "正文段落"
+            }
+        }
+        None => "正文段落",
+    }
+}
+
+fn format_compact_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+/// 将行内元素序列化为纯文本流，与 `render_inline_items` 消费的 `preview_text_cursor` 逐字节一致。
+fn append_inline_items_stream(out: &mut String, items: &[InlineItem]) {
+    for item in items {
+        match item {
+            InlineItem::Text { text, .. } => out.push_str(text),
+            InlineItem::Math { latex, display } => {
+                if *display {
+                    out.push_str("$$");
+                    out.push_str(latex);
+                    out.push_str("$$");
+                } else {
+                    out.push('$');
+                    out.push_str(latex);
+                    out.push('$');
+                }
+            }
+            InlineItem::Image { alt, src, .. } => {
+                out.push_str("![");
+                out.push_str(alt);
+                out.push_str("](");
+                out.push_str(src);
+                out.push(')');
+            }
+        }
+    }
+}
+
+/// 将已解析的 `RichBlock` 序列化为渲染态纯文本流（节点间 `\n`、表格列间 `\t`），
+/// 确保 `render_preview_block` 的选区高亮游标与剪贴板复制内容 100% 逐字节对齐。
+fn collect_rich_block_plain_text(block: &RichBlock) -> String {
+    let mut out = String::new();
+    for (ni, node) in block.nodes.iter().enumerate() {
+        if ni > 0 {
+            out.push('\n');
+        }
+        match node {
+            RichNode::Heading { content, .. } | RichNode::Paragraph { content } => {
+                append_inline_items_stream(&mut out, content);
+            }
+            RichNode::Quote { lines } => {
+                for (li, line) in lines.iter().enumerate() {
+                    if li > 0 {
+                        out.push('\n');
+                    }
+                    append_inline_items_stream(&mut out, line);
+                }
+            }
+            RichNode::List { items } => {
+                for (li, item) in items.iter().enumerate() {
+                    if li > 0 {
+                        out.push('\n');
+                    }
+                    append_inline_items_stream(&mut out, &item.content);
+                }
+            }
+            RichNode::CodeBlock { code, .. } => {
+                out.push_str(code);
+            }
+            RichNode::DisplayMath { latex } => {
+                out.push_str("$$");
+                out.push_str(latex);
+                out.push_str("$$");
+            }
+            RichNode::Image { alt, src, .. } => {
+                out.push_str("![");
+                out.push_str(alt);
+                out.push_str("](");
+                out.push_str(src);
+                out.push(')');
+            }
+            RichNode::Table { headers, rows } => {
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                    .max(1);
+                let mut wrote_row = false;
+                if !headers.is_empty() {
+                    for ci in 0..col_count {
+                        if ci > 0 {
+                            out.push('\t');
+                        }
+                        if let Some(cell) = headers.get(ci) {
+                            append_inline_items_stream(&mut out, cell);
+                        }
+                    }
+                    wrote_row = true;
+                }
+                for row in rows {
+                    if wrote_row {
+                        out.push('\n');
+                    }
+                    for ci in 0..col_count {
+                        if ci > 0 {
+                            out.push('\t');
+                        }
+                        if let Some(cell) = row.get(ci) {
+                            append_inline_items_stream(&mut out, cell);
+                        }
+                    }
+                    wrote_row = true;
+                }
+            }
+            RichNode::Rule => {
+                out.push_str("---");
+            }
+        }
+    }
+    out
+}
+
+fn escape_gfm_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn reconstruct_gfm_table_markdown(
+    headers: &[Vec<InlineItem>],
+    rows: &[Vec<Vec<InlineItem>>],
+) -> String {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let format_row = |cells: &[Vec<InlineItem>]| -> String {
+        let mut line = String::from("|");
+        for ci in 0..col_count {
+            let mut raw_cell = String::new();
+            if let Some(items) = cells.get(ci) {
+                append_inline_items_stream(&mut raw_cell, items);
+            }
+            line.push(' ');
+            line.push_str(&escape_gfm_cell(raw_cell.trim()));
+            line.push_str(" |");
+        }
+        line
+    };
+
+    if !headers.is_empty() {
+        lines.push(format_row(headers));
+        let mut sep = String::from("|");
+        for _ in 0..col_count {
+            sep.push_str(" --- |");
+        }
+        lines.push(sep);
+    }
+    for row in rows {
+        lines.push(format_row(row));
+    }
+    lines.join("\n")
+}
+
+/// 优先保留纯表格块的原始 Markdown（含对齐符号与行内标记），混合块则回退为规范 GFM 表格重建。
+fn table_markdown_for_copy(
+    raw_block: &str,
+    headers: &[Vec<InlineItem>],
+    rows: &[Vec<Vec<InlineItem>>],
+) -> String {
+    let trimmed = raw_block.trim();
+    if !trimmed.is_empty() {
+        let non_empty: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !non_empty.is_empty() && non_empty.iter().all(|l| l.contains('|')) {
+            return trimmed.to_owned();
+        }
+    }
+    reconstruct_gfm_table_markdown(headers, rows)
+}
+
+fn selection_highlight_bg(t: Theme) -> u32 {
+    if t.bg_canvas < 0x404040 {
+        0x2F3B6E
+    } else {
+        0xC7D2FE
+    }
+}
+
+/// 将选区区间 `sel` 合并进已有的 `HighlightStyle` 列表，输出严格递增、互不重叠、
+/// 且端点全部落在合法 UTF-8 字符边界的高亮区间，供 `StyledText::with_highlights` 安全渲染。
+fn merge_text_selection_highlight(
+    text: &str,
+    existing: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Range<usize>,
+    t: Theme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let len = text.len();
+    let s = formatting::clamp_char_boundary(text, sel.start.min(len));
+    let e = formatting::clamp_char_boundary(text, sel.end.min(len));
+    if s >= e {
+        return existing;
+    }
+    let sel_bg_hex = selection_highlight_bg(t);
+    let base_sel_style = HighlightStyle {
+        background_color: Some(rgb(sel_bg_hex).into()),
+        ..Default::default()
+    };
+
+    let mut points = Vec::with_capacity(existing.len() * 2 + 2);
+    points.push(s);
+    points.push(e);
+    for (r, _) in &existing {
+        let rs = formatting::clamp_char_boundary(text, r.start.min(len));
+        let re = formatting::clamp_char_boundary(text, r.end.min(len));
+        if rs < re {
+            points.push(rs);
+            points.push(re);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(points.len());
+    for pair in points.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if a >= b {
+            continue;
+        }
+        let in_sel = a >= s && b <= e;
+        let orig = existing
+            .iter()
+            .find(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, st)| st.clone());
+        match (orig, in_sel) {
+            (Some(mut st), true) => {
+                st.background_color = Some(rgb(sel_bg_hex).into());
+                out.push((a..b, st));
+            }
+            (Some(st), false) => {
+                out.push((a..b, st));
+            }
+            (None, true) => {
+                out.push((a..b, base_sel_style.clone()));
+            }
+            (None, false) => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod editor_interaction_tests {
+    use super::*;
+
+    #[test]
+    fn merge_text_selection_highlight_keeps_sorted_non_overlapping_utf8_spans() {
+        let text = "你好 **世界** 与 `Rust` 编辑器";
+        let t = Theme::dark();
+        let bold_start = text.find("世界").unwrap();
+        let bold_end = bold_start + "世界".len();
+        let code_start = text.find("Rust").unwrap();
+        let code_end = code_start + "Rust".len();
+        let existing = vec![
+            (
+                bold_start..bold_end,
+                span_highlight(SpanStyle::Bold, FontWeight::NORMAL, t).unwrap(),
+            ),
+            (
+                code_start..code_end,
+                span_highlight(SpanStyle::Code, FontWeight::NORMAL, t).unwrap(),
+            ),
+        ];
+        // 故意传入非 UTF-8 字符边界字节偏移，验证自动钳位且输出严格递增不重叠。
+        let merged = merge_text_selection_highlight(text, existing, 1..(code_start + 2), t);
+        assert!(!merged.is_empty());
+        let mut prev_end = 0usize;
+        for (r, _) in &merged {
+            assert!(r.start < r.end);
+            assert!(r.start >= prev_end);
+            assert!(text.is_char_boundary(r.start));
+            assert!(text.is_char_boundary(r.end));
+            prev_end = r.end;
+        }
+    }
+
+    #[test]
+    fn detect_block_format_label_identifies_all_common_markdown_blocks() {
+        assert_eq!(detect_block_format_label(""), "空白段落");
+        assert_eq!(detect_block_format_label("# 一级标题"), "H1 标题");
+        assert_eq!(detect_block_format_label("### 三级标题"), "H3 标题");
+        assert_eq!(detect_block_format_label("> 引用文本"), "引用块");
+        assert_eq!(detect_block_format_label("- [x] 完成任务"), "任务列表");
+        assert_eq!(detect_block_format_label("1. 第一项\n2. 第二项"), "有序列表");
+        assert_eq!(detect_block_format_label("- 普通列表"), "无序列表");
+        assert_eq!(detect_block_format_label("```rust\nfn main() {}\n```"), "代码块");
+        assert_eq!(detect_block_format_label("$$\nE = mc^2\n$$"), "公式块");
+        assert_eq!(
+            detect_block_format_label("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |"),
+            "表格"
+        );
+        assert_eq!(detect_block_format_label("---"), "分割线");
+        assert_eq!(detect_block_format_label("普通中文段落"), "正文段落");
+    }
+
+    #[test]
+    fn table_markdown_copy_preserves_raw_table_and_reconstructs_mixed_blocks() {
+        let raw_table = "| 平台 | 架构 |\n| :--- | :---: |\n| Windows | x86_64 |\n| macOS | Universal2 |";
+        let parsed = markdown::parse_rich_block(raw_table);
+        let Some(RichNode::Table { headers, rows }) = parsed.nodes.first() else {
+            panic!("expected table node");
+        };
+        assert_eq!(table_markdown_for_copy(raw_table, headers, rows), raw_table);
+
+        let rebuilt = reconstruct_gfm_table_markdown(headers, rows);
+        assert!(rebuilt.contains("| 平台 | 架构 |"));
+        assert!(rebuilt.contains("| --- | --- |"));
+        assert!(rebuilt.contains("| macOS | Universal2 |"));
+
+        // 混合块（标题 + 表格）回退为纯表格重建，不混入非表格行
+        let mixed = format!("### 表格标题\n{raw_table}");
+        let copied = table_markdown_for_copy(&mixed, headers, rows);
+        assert!(!copied.contains("### 表格标题"));
+        assert!(copied.contains("| Windows | x86_64 |"));
+    }
+
+    #[test]
+    fn collect_rich_block_plain_text_joins_table_cells_and_nodes_deterministically() {
+        let block = markdown::parse_rich_block("| A | B |\n| --- | --- |\n| 1 | 2 |");
+        let plain = collect_rich_block_plain_text(&block);
+        assert_eq!(plain, "A\tB\n1\t2");
     }
 }
