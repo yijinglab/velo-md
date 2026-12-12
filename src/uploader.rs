@@ -227,7 +227,7 @@ fn upload_to_github(cfg: &GithubBedConfig, ext: &str, bytes: &[u8]) -> Result<St
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", "application/vnd.github+json")
         .set("X-GitHub-Api-Version", "2022-11-28")
-        .set("User-Agent", "Velo-MD/1.1.0")
+        .set("User-Agent", concat!("Velo-MD/", env!("CARGO_PKG_VERSION")))
         .set("Content-Type", "application/json")
         .send_string(&payload)
         .map_err(|e| format_ureq_error("GitHub API", e))?;
@@ -890,7 +890,7 @@ fn upload_to_custom_web(
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
     if !has_ua {
-        req = req.set("User-Agent", "Velo-MD/1.1.0");
+        req = req.set("User-Agent", concat!("Velo-MD/", env!("CARGO_PKG_VERSION")));
     }
 
     let resp = match prepare_custom_body(

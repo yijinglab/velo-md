@@ -17098,7 +17098,7 @@ impl EditorView {
                                                         div()
                                                             .text_size(px(10.0))
                                                             .text_color(rgb(t.text_muted))
-                                                            .child("Velo-MD Studio · v1.1.0"),
+                                                            .child(concat!("Velo-MD Studio · v", env!("CARGO_PKG_VERSION"))),
                                                     ),
                                             ),
                                     )

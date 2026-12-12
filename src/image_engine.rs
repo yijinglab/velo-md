@@ -709,7 +709,10 @@ fn ensure_remote_cached_file(url: &str) -> Result<PathBuf, String> {
         .get(&req_url)
         .set(
             "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Velo-MD/1.1.0",
+            concat!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Velo-MD/",
+                env!("CARGO_PKG_VERSION")
+            ),
         )
         .set("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
         .call()
