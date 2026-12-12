@@ -19019,7 +19019,14 @@ fn merge_text_selection_highlight(
 
 #[cfg(test)]
 mod editor_interaction_tests {
-    use super::*;
+    use gpui_kit::FontWeight;
+
+    use super::{
+        collect_rich_block_plain_text, detect_block_format_label, merge_text_selection_highlight,
+        reconstruct_gfm_table_markdown, span_highlight, table_markdown_for_copy,
+    };
+    use crate::markdown::{self, RichNode, SpanStyle};
+    use crate::theme::Theme;
 
     #[test]
     fn merge_text_selection_highlight_keeps_sorted_non_overlapping_utf8_spans() {
