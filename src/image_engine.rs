@@ -823,20 +823,24 @@ fn decode_file_to_rgba(path: &Path) -> Result<(RgbaImage, &'static str, u64), St
     if path.as_os_str().is_empty() {
         return Err("图片路径为空".to_owned());
     }
-    let file = File::open(path)
+    let mut file = File::open(path)
         .map_err(|err| format!("未找到或无法打开本地图片 ({err})"))?;
     let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     if file_bytes == 0 {
         return Err("图片文件为空（0 字节）".to_owned());
     }
 
-    // 优先零拷贝 mmap 映射读取，避免大 PNG 二次内核拷贝。
-    if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-        let (rgba, fmt, _) = decode_bytes_to_rgba(&mmap)?;
-        return Ok((rgba, fmt, file_bytes));
+    // 大图（> 4 MiB）才走零拷贝 mmap，中小截图直接复用已打开句柄顺序读取，避免 Windows 首次 Section 扫描卡顿。
+    if file_bytes > 4 * 1024 * 1024 {
+        if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+            let (rgba, fmt, _) = decode_bytes_to_rgba(&mmap)?;
+            return Ok((rgba, fmt, file_bytes));
+        }
     }
 
-    let raw = std::fs::read(path).map_err(|err| format!("读取图片字节失败: {err}"))?;
+    let mut raw = Vec::with_capacity(usize::try_from(file_bytes).unwrap_or(0));
+    file.read_to_end(&mut raw)
+        .map_err(|err| format!("读取图片字节失败: {err}"))?;
     let (rgba, fmt, _) = decode_bytes_to_rgba(&raw)?;
     Ok((rgba, fmt, file_bytes))
 }

@@ -44,6 +44,7 @@ const MENUBAR_HEIGHT: f32 = 38.0;
 const TOOLBAR_HEIGHT: f32 = 36.0;
 const STATUSBAR_HEIGHT: f32 = 27.0;
 const SIDEBAR_WIDTH: f32 = 256.0;
+const SIDEBAR_TREE_RENDER_CAP: usize = 1200;
 const COLUMN_WIDTH: f32 = 780.0;
 const SOURCE_COLUMN_WIDTH: f32 = 820.0;
 const MAX_OUTLINE_HEADINGS: usize = 2048;
@@ -896,7 +897,13 @@ impl EditorView {
                         .to_owned();
                     let ms = doc.stats.total_ms;
                     let blocks = doc.block_count();
-                    file_io::push_recent_file(&mut self.recent_files, &path);
+                    file_io::push_recent_file_in_memory(&mut self.recent_files, &path);
+                    let recent_snapshot = self.recent_files.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            file_io::persist_recent_files(&recent_snapshot);
+                        })
+                        .detach();
                     self.suggested_save_name = None;
                     self.replace_document(doc, window, cx);
                     self.show_toast(
@@ -960,12 +967,14 @@ impl EditorView {
             ),
             false,
         );
+        self.schedule_sidebar_layout_sync(cx);
         cx.notify();
     }
 
     fn refresh_folder_tree(&mut self, cx: &mut Context<Self>) {
         if let Some(root) = self.workspace_folder.clone() {
             self.folder_entries = file_io::scan_workspace_folder(&root, &self.expanded_dirs, 2000);
+            self.schedule_sidebar_layout_sync(cx);
             cx.notify();
         }
     }
@@ -7589,6 +7598,7 @@ impl EditorView {
                         this.clear_scrollbar_drag();
                     }
                     this.sidebar_scroll.set_offset(Point::new(px(0.0), px(0.0)));
+                    this.schedule_sidebar_layout_sync(cx);
                     cx.notify();
                 } else if index == 1 {
                     cx.notify();
@@ -7611,6 +7621,7 @@ impl EditorView {
             .id(("jump-card", id_num))
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .overflow_hidden()
             .p(px(8.0))
             .rounded(px(7.0))
@@ -7661,12 +7672,12 @@ impl EditorView {
             )
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let tab = self.sidebar_tab;
         let block_count = self.doc.block_count();
 
-        let mut list = div()
+        let list = div()
             .id("sidebar-scroll")
             .w_full()
             .flex_1()
@@ -7679,10 +7690,19 @@ impl EditorView {
             }))
             .flex()
             .flex_col()
-            .gap(px(3.0))
             .pl(px(10.0))
             .pr(px(13.0))
             .pb(px(10.0));
+
+        // 独立 `flex_shrink_0()` 内容列：确保 Taffy/Flexbox 绝不压缩带 `overflow_hidden` 的文件树行高，
+        // 展开任意深度目录均可自然撑出滚动溢出并由侧栏滚动条接管。
+        let mut content = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
 
         if tab == 0 {
             let folder_title = self
@@ -7693,10 +7713,11 @@ impl EditorView {
                 .map(|s| truncate(s, 12))
                 .unwrap_or_else(|| "未打开文件夹".to_owned());
 
-            list = list.child(
+            content = content.child(
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .px(px(4.0))
                     .py(px(3.0))
                     .flex()
@@ -7709,6 +7730,7 @@ impl EditorView {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text_muted))
@@ -7763,10 +7785,11 @@ impl EditorView {
             );
 
             if self.workspace_folder.is_none() {
-                list = list.child(
+                content = content.child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .overflow_hidden()
                         .p(px(10.0))
                         .rounded(px(7.0))
@@ -7790,6 +7813,7 @@ impl EditorView {
                                 .id("sidebar-pick-folder-cta")
                                 .w_full()
                                 .min_w_0()
+                                .flex_shrink_0()
                                 .overflow_hidden()
                                 .h(px(28.0))
                                 .px(px(8.0))
@@ -7809,10 +7833,11 @@ impl EditorView {
                         ),
                 );
             } else if self.folder_entries.is_empty() {
-                list = list.child(
+                content = content.child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .overflow_hidden()
                         .px(px(8.0))
                         .py(px(10.0))
@@ -7824,13 +7849,15 @@ impl EditorView {
                 );
             } else {
                 let current_path = self.doc.path().map(PathBuf::from);
-                for (ei, entry) in self.folder_entries.iter().enumerate().take(400) {
+                let shown_count = self.folder_entries.len().min(SIDEBAR_TREE_RENDER_CAP);
+                for (ei, entry) in self.folder_entries.iter().enumerate().take(shown_count) {
                     let indent = 6.0 + (entry.depth as f32) * 12.0;
                     let path_clone = entry.path.clone();
                     let is_dir = entry.is_dir;
                     let is_expanded = is_dir && self.expanded_dirs.contains(&entry.path);
                     let is_current = !is_dir && current_path.as_ref() == Some(&entry.path);
-                    let label = truncate(&entry.name, 22);
+                    let max_name_chars = 30usize.saturating_sub(entry.depth * 2).max(14);
+                    let label = truncate(&entry.name, max_name_chars);
 
                     let icon_el: AnyElement = if is_dir {
                         Icon::new(if is_expanded {
@@ -7852,11 +7879,12 @@ impl EditorView {
                             .into_any_element()
                     };
 
-                    list = list.child(
+                    content = content.child(
                         div()
                             .id(("tree-entry", ei))
                             .w_full()
                             .min_w_0()
+                            .flex_shrink_0()
                             .overflow_hidden()
                             .h(px(25.0))
                             .pl(px(indent))
@@ -7916,16 +7944,43 @@ impl EditorView {
                                 div().w(px(10.0)).flex_shrink_0().into_any_element()
                             })
                             .child(div().flex_shrink_0().flex().items_center().child(icon_el))
-                            .child(div().flex_1().min_w_0().overflow_hidden().child(label)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            ),
+                    );
+                }
+                if self.folder_entries.len() > shown_count {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .text_color(rgb(t.text_muted))
+                            .child(format!(
+                                "… 已显示前 {} / {} 项",
+                                format_commas(shown_count),
+                                format_commas(self.folder_entries.len())
+                            )),
                     );
                 }
             }
 
             if !self.recent_files.is_empty() {
-                list = list.child(
+                content = content.child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .overflow_hidden()
                         .mt(px(10.0))
                         .px(px(4.0))
@@ -7942,11 +7997,12 @@ impl EditorView {
                         .unwrap_or("文档")
                         .to_owned();
                     let target = rpath.clone();
-                    list = list.child(
+                    content = content.child(
                         div()
                             .id(("recent-sb", ri))
                             .w_full()
                             .min_w_0()
+                            .flex_shrink_0()
                             .overflow_hidden()
                             .h(px(24.0))
                             .px(px(6.0))
@@ -7978,7 +8034,8 @@ impl EditorView {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(truncate(&rname, 20)),
+                                    .whitespace_nowrap()
+                                    .child(truncate(&rname, 24)),
                             ),
                     );
                 }
@@ -8023,10 +8080,11 @@ impl EditorView {
             let active_toc_n =
                 focus_ix.and_then(|fix| display_headings.iter().rposition(|h| h.block <= fix));
 
-            list = list.child(
+            content = content.child(
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .px(px(6.0))
                     .py(px(4.0))
@@ -8062,10 +8120,11 @@ impl EditorView {
                     ),
             );
             if display_headings.is_empty() {
-                list = list.child(
+                content = content.child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .overflow_hidden()
                         .px(px(8.0))
                         .py(px(10.0))
@@ -8077,7 +8136,13 @@ impl EditorView {
                         .child("当前文档暂无 # 或 Setext 标题，可在「指标」页签中按比例快速定位。"),
                 );
             } else {
-                let mut toc_col = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
+                let mut toc_col = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
                 for (n, heading) in display_headings.iter().enumerate().take(1024) {
                     let indent = 6.0 + f32::from(heading.level.saturating_sub(1).min(4)) * 9.0;
                     let block = heading.block;
@@ -8106,6 +8171,7 @@ impl EditorView {
                             .id(("toc", n))
                             .w_full()
                             .min_w_0()
+                            .flex_shrink_0()
                             .py(px(5.5))
                             .pl(px(indent))
                             .pr(px(8.0))
@@ -8157,18 +8223,19 @@ impl EditorView {
                             ),
                     );
                 }
-                list = list.child(toc_col);
+                content = content.child(toc_col);
             }
         } else {
             let stats = self.doc.stats;
             let hard = self.doc.hard_splits.iter().filter(|h| **h).count();
             let last = block_count.saturating_sub(1);
 
-            list = list
+            content = content
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .overflow_hidden()
                         .px(px(2.0))
                         .py(px(3.0))
@@ -8215,7 +8282,7 @@ impl EditorView {
                 ));
 
             if let Some(first_hard) = self.doc.first_hard_split_block() {
-                list = list.child(self.jump_card(
+                content = content.child(self.jump_card(
                     4,
                     "⚡ 4096B 硬切区".to_owned(),
                     "直达首个超长无换行切块",
@@ -8226,10 +8293,11 @@ impl EditorView {
                 ));
             }
 
-            list = list.child(
+            content = content.child(
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .mt(px(8.0))
                     .px(px(2.0))
@@ -8250,7 +8318,7 @@ impl EditorView {
                 ("段落块数", format_commas(block_count)),
                 ("4096B 硬切", format_commas(hard)),
                 ("大纲标题", format_commas(self.headings.len())),
-                ("mmap / 索引", format!("{:.1} / {:.1} ms", stats.mmap_ms, stats.index_ms)),
+                ("读取 / 索引", format!("{:.1} / {:.1} ms", stats.mmap_ms, stats.index_ms)),
                 ("Rope 构建", format!("{:.1} ms", stats.rope_ms)),
                 ("总加载耗时", format!("{:.1} ms", stats.total_ms)),
                 (
@@ -8258,10 +8326,11 @@ impl EditorView {
                     format!("{} / 1024", typst_engine::cached_count()),
                 ),
             ] {
-                list = list.child(
+                content = content.child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .overflow_hidden()
                         .h(px(22.0))
                         .px(px(4.0))
@@ -8283,8 +8352,11 @@ impl EditorView {
             }
         }
 
-        // 统一使用单一稳定相对定位容器 + 悬浮细滚动条，避免 sb_max_y 跨阈值时切父容器触发首帧裁切或宽度塌陷。
-        let sb_max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
+        let list = list.child(content);
+
+        // 统一使用单一稳定相对定位容器 + 悬浮细滚动条，结合首帧估算兜底确保展开目录当帧即刻显现滚动条。
+        let (_, view_h) = self.sidebar_viewport_metrics(window);
+        let (_, _, show_sb_scrollbar) = self.sidebar_scrollbar_thumb_metrics(view_h);
         let mut sb_body = div()
             .relative()
             .flex_1()
@@ -8296,9 +8368,7 @@ impl EditorView {
             .overflow_hidden()
             .child(list);
 
-        if sb_max_y > 1.0 {
-            let measured_h = self.sidebar_scroll.bounds().size.height.as_f32();
-            let view_h = if measured_h > 40.0 { measured_h } else { 460.0 };
+        if show_sb_scrollbar {
             sb_body = sb_body.child(self.sidebar_scrollbar(view_h, t, cx));
         }
 
@@ -8312,6 +8382,7 @@ impl EditorView {
             .bg(rgb(t.bg_sidebar))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .gap(px(3.0))
@@ -8326,10 +8397,11 @@ impl EditorView {
                     .child(self.tab_button("指标", 2, t, cx)),
             )
             .child(sb_body)
-            .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+            .child(div().flex_shrink_0().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
             // 底部架构规格卡片
             .child(
                 div()
+                    .flex_shrink_0()
                     .p(px(10.0))
                     .bg(rgb(t.bg_frame))
                     .flex()
@@ -8445,17 +8517,57 @@ impl EditorView {
         (sb_top, sb_h)
     }
 
+    fn estimated_sidebar_content_height(&self) -> f32 {
+        estimate_sidebar_tab_content_height(
+            self.sidebar_tab,
+            self.workspace_folder.is_some(),
+            self.folder_entries.len(),
+            self.recent_files.len(),
+            self.headings.len(),
+            self.doc.first_hard_split_block().is_some(),
+        )
+    }
+
+    fn clamp_sidebar_scroll_offset(&self) {
+        let max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
+        let cur = self.sidebar_scroll.offset().y.as_f32();
+        let clamped = cur.clamp(-max_y, 0.0);
+        if (clamped - cur).abs() > 0.5 {
+            self.sidebar_scroll
+                .set_offset(Point::new(px(0.0), px(clamped)));
+        }
+    }
+
+    /// 目录展开/折叠或切页签后在下一帧排版完成后校准侧栏滚动偏移与滑块尺寸。
+    fn schedule_sidebar_layout_sync(&self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_millis(16));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, cx| {
+                this.clamp_sidebar_scroll_offset();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 计算左侧边栏滚动条滑块的 `(thumb_top, thumb_height, scrollable)`。
     fn sidebar_scrollbar_thumb_metrics(&self, track_h: f32) -> (f32, f32, bool) {
         let max_y = self.sidebar_scroll.max_offset().y.as_f32().max(0.0);
         let pad = 4.0f32;
         let rail_h = (track_h - pad * 2.0).max(24.0);
-        if max_y <= 1.0 {
+        let effective_max = if max_y > 0.5 {
+            max_y
+        } else {
+            (self.estimated_sidebar_content_height() - track_h).max(0.0)
+        };
+        if effective_max <= 1.0 {
             return (pad, rail_h, false);
         }
-        let cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, max_y);
-        let thumb_h = ((track_h / (track_h + max_y)) * rail_h).clamp(24.0, rail_h);
-        let ratio = (cur_y / max_y).clamp(0.0, 1.0);
+        let cur_y = (-self.sidebar_scroll.offset().y.as_f32()).clamp(0.0, effective_max);
+        let thumb_h = ((track_h / (track_h + effective_max)) * rail_h).clamp(24.0, rail_h);
+        let ratio = (cur_y / effective_max).clamp(0.0, 1.0);
         let travel = (rail_h - thumb_h).max(0.0);
         (pad + ratio * travel, thumb_h, true)
     }
@@ -13367,8 +13479,7 @@ impl EditorView {
         let mode = self.settings.update_channel;
         let mirror_pref = self.settings.update_mirror;
 
-        if manual || matches!(self.update_state, UpdateUiState::Idle | UpdateUiState::Error { .. })
-        {
+        if manual {
             self.update_state = UpdateUiState::Checking;
             cx.notify();
         }
@@ -13376,8 +13487,27 @@ impl EditorView {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             if !manual {
-                // 启动静默检测延迟 1.2s，确保首屏渲染 0ms 零争抢。
-                executor.timer(Duration::from_millis(1200)).await;
+                // 启动静默检测延迟 5s，避免用户在刚启动打开首个文件/文件夹时争抢 Windows DLL 加载锁与后台线程池。
+                executor.timer(Duration::from_millis(5000)).await;
+                let still_valid = this
+                    .update(cx, |this, _cx| {
+                        if this.update_check_gen != check_gen
+                            || matches!(this.update_state, UpdateUiState::Downloading { .. })
+                        {
+                            return false;
+                        }
+                        if matches!(
+                            this.update_state,
+                            UpdateUiState::Idle | UpdateUiState::Error { .. }
+                        ) {
+                            this.update_state = UpdateUiState::Checking;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_valid {
+                    return;
+                }
             }
             let res = executor
                 .spawn(async move { updater::check_for_updates(mode, mirror_pref) })
@@ -18710,7 +18840,7 @@ impl Render for EditorView {
                 .flex()
                 .flex_row()
                 .overflow_hidden()
-                .child(self.sidebar(cx))
+                .child(self.sidebar(window, cx))
                 .child(div().w(px(1.0)).h_full().bg(rgb(t.border_hairline)))
                 .child(self.canvas(window, cx))
         } else {
@@ -20487,6 +20617,46 @@ fn compute_auto_close_on_enter(
     Some((next_text, next_cursor))
 }
 
+/// 估算左侧边栏当前页签内容总高度（用于展开目录首帧在 GPUI 排版产出 `max_offset` 前即刻显示滚动条）。
+fn estimate_sidebar_tab_content_height(
+    tab: u8,
+    has_workspace: bool,
+    folder_entry_count: usize,
+    recent_count: usize,
+    heading_count: usize,
+    has_hard_split: bool,
+) -> f32 {
+    match tab {
+        0 => {
+            let mut h = 30.0f32;
+            if !has_workspace {
+                h += 112.0;
+            } else if folder_entry_count == 0 {
+                h += 44.0;
+            } else {
+                let shown = folder_entry_count.min(SIDEBAR_TREE_RENDER_CAP);
+                h += (shown as f32) * 28.0;
+                if folder_entry_count > shown {
+                    h += 26.0;
+                }
+            }
+            if recent_count > 0 {
+                h += 36.0 + (recent_count.min(6) as f32) * 27.0;
+            }
+            h + 12.0
+        }
+        1 => {
+            let body = if heading_count == 0 {
+                56.0
+            } else {
+                (heading_count.min(1024) as f32) * 32.0
+            };
+            32.0 + body + 12.0
+        }
+        _ => 390.0 + if has_hard_split { 52.0 } else { 0.0 },
+    }
+}
+
 #[cfg(test)]
 mod editor_interaction_tests {
     use gpui_kit::FontWeight;
@@ -20494,8 +20664,8 @@ mod editor_interaction_tests {
     use super::{
         classify_draft_edit, collect_rich_block_plain_text, compute_auto_close_on_enter,
         detect_block_format_label, detect_opening_code_fence_at_cursor,
-        merge_text_selection_highlight, reconstruct_gfm_table_markdown, span_highlight,
-        table_markdown_for_copy, AtomicEditKind,
+        estimate_sidebar_tab_content_height, merge_text_selection_highlight,
+        reconstruct_gfm_table_markdown, span_highlight, table_markdown_for_copy, AtomicEditKind,
     };
     use crate::markdown::{self, RichNode, SpanStyle};
     use crate::theme::Theme;
@@ -20652,5 +20822,19 @@ mod editor_interaction_tests {
             classify_draft_edit("hello", "world"),
             (AtomicEditKind::Discrete, 5)
         );
+    }
+
+    #[test]
+    fn sidebar_content_height_estimation_triggers_scrollbar_when_folders_expand() {
+        let collapsed = estimate_sidebar_tab_content_height(0, true, 6, 4, 0, false);
+        let expanded = estimate_sidebar_tab_content_height(0, true, 55, 6, 0, false);
+        assert!(collapsed < 400.0);
+        assert!(
+            expanded > 1500.0,
+            "展开 55 项目录后估算高度 {expanded} 必须明显超出侧栏视口以立即显现滚动条"
+        );
+        let capped = estimate_sidebar_tab_content_height(0, true, 1800, 0, 0, false);
+        let exact_cap = estimate_sidebar_tab_content_height(0, true, 1200, 0, 0, false);
+        assert!(capped > exact_cap);
     }
 }

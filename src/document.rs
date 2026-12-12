@@ -8,7 +8,7 @@
 //! 不变式：`blocks` 首尾相接、无空洞、无重叠，且 `end` 永远落在 UTF-8 字符边界上。
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,6 +17,13 @@ use ropey::Rope;
 
 /// 单块字节硬上限。任何超过该值的块都必须被强制切分。
 pub const MAX_BLOCK_BYTES: usize = 4096;
+
+/// `mmap` + 多线程并行加载阈值（4 MiB）。
+///
+/// 小于等于该值的常见 `.md` 文档直接走单线程 `Read::read_to_end`：
+/// - 彻底规避 Windows 首次 `CreateFileMappingW` / `MapViewOfFile` 触发 `WdFilter.sys` 节对象同步扫描（数百~上千 ms）；
+/// - 彻底规避为几 KB 文件创建 OS 线程（`CreateThread`）在文件对话框 Shell COM / 网络 DLL 初始化期争抢 `LdrpLoaderLock`。
+const MMAP_PARALLEL_THRESHOLD: u64 = 4 * 1024 * 1024;
 
 /// 加载后为块表预留的槽位数。
 ///
@@ -515,6 +522,67 @@ impl Document {
             doc.path = Some(path_buf);
             doc.stats.file_bytes = 0;
             return Ok(doc);
+        }
+
+        // 中小文件（<= 4 MiB）直接顺序读取 + 单线程构建，彻底避免 Windows 首次 mmap / CreateThread 数百至上千 ms 抖动。
+        if len <= MMAP_PARALLEL_THRESHOLD {
+            let t_io = Instant::now();
+            let cap = usize::try_from(len).unwrap_or(0);
+            let mut buf = Vec::with_capacity(cap);
+            let mut reader = file;
+            reader.read_to_end(&mut buf)?;
+            let io_ms = ms(t_io);
+            if buf.is_empty() {
+                let mut doc = Self::from_bytes(b"\n\n");
+                doc.path = Some(path_buf);
+                doc.stats.file_bytes = 0;
+                return Ok(doc);
+            }
+
+            let t_index = Instant::now();
+            let valid = if buf.len() < (1 << 20) {
+                std::str::from_utf8(&buf).is_ok()
+            } else {
+                validate_utf8_parallel(&buf)
+            };
+            let lossy = if valid {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            };
+            let text_bytes: &[u8] = match &lossy {
+                None => &buf,
+                Some(s) => s.as_bytes(),
+            };
+            let info = index_blocks(text_bytes);
+            let (blocks, hard_splits, code_chunks) = split_block_infos(info);
+            let index_ms = ms(t_index);
+
+            let t_rope = Instant::now();
+            let rope = match &lossy {
+                // SAFETY: `valid == true` 时 `buf` 已通过完整 UTF-8 校验。
+                None => unsafe { Rope::from_str(std::str::from_utf8_unchecked(&buf)) },
+                Some(s) => Rope::from_str(s),
+            };
+            let rope_ms = ms(t_rope);
+
+            return Ok(Self {
+                rope,
+                blocks,
+                hard_splits,
+                code_chunks,
+                path: Some(path_buf),
+                revision: 0,
+                saved_revision: 0,
+                history: EditHistory::default(),
+                stats: LoadStats {
+                    file_bytes: buf.len() as u64,
+                    mmap_ms: io_ms,
+                    index_ms,
+                    rope_ms,
+                    total_ms: ms(t0),
+                },
+            });
         }
 
         let t_mmap = Instant::now();
@@ -1407,7 +1475,12 @@ fn ms(since: Instant) -> f64 {
 /// 单趟将 `Vec<BlockInfo>` 拆分为连续热路径 `Vec<BlockRange>`、硬切标记与围栏代码块标记，
 /// 同时一次性预留 `EDIT_HEADROOM`，避免二次扩容搬移 8 MiB 块表。
 fn split_block_infos(info: Vec<BlockInfo>) -> (Vec<BlockRange>, Vec<bool>, Vec<bool>) {
-    let cap = info.len() + EDIT_HEADROOM;
+    let headroom = if info.len() >= 1024 {
+        EDIT_HEADROOM
+    } else {
+        (info.len() + 32).min(256)
+    };
+    let cap = info.len() + headroom;
     let mut blocks = Vec::with_capacity(cap);
     let mut hard_splits = Vec::with_capacity(cap);
     let mut code_chunks = Vec::with_capacity(cap);
@@ -2219,6 +2292,27 @@ mod tests {
         let doc = Document::open(&path).expect("打开空文件");
         assert_eq!(doc.block_count(), 1, "空文件必须有一个可编辑空块");
         assert!(!doc.is_dirty(), "刚打开的空文件不应是脏的");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn small_file_open_uses_direct_read_and_preserves_blocks() {
+        let dir = std::env::temp_dir().join("velo-md-small-open-test");
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("small.md");
+        let content = "# 快速打开测试\n\n第一段中文正文。\n\n```rust\nfn main() {}\n```\n\n$$\nE = mc^2\n$$\n\n";
+        std::fs::write(&path, content.as_bytes()).expect("写入小文件");
+
+        let doc = Document::open(&path).expect("打开小文件");
+        assert_eq!(doc.block_count(), 4);
+        assert_eq!(doc.edit_text(0), "# 快速打开测试");
+        assert_eq!(doc.edit_text(1), "第一段中文正文。");
+        assert_eq!(doc.edit_text(2), "```rust\nfn main() {}\n```");
+        assert_eq!(doc.edit_text(3), "$$\nE = mc^2\n$$");
+        assert_eq!(doc.stats.file_bytes, content.len() as u64);
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.rope.to_string(), content);
+
         let _ = std::fs::remove_file(&path);
     }
 

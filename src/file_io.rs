@@ -480,7 +480,7 @@ pub fn load_recent_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with(r"\\") {
             continue;
         }
         let p = PathBuf::from(trimmed);
@@ -494,13 +494,21 @@ pub fn load_recent_files() -> Vec<PathBuf> {
     out
 }
 
-pub fn push_recent_file(recent: &mut Vec<PathBuf>, path: &Path) {
+pub fn push_recent_file_in_memory(recent: &mut Vec<PathBuf>, path: &Path) {
     let owned = path.to_path_buf();
     recent.retain(|p| p != &owned);
     recent.insert(0, owned);
     if recent.len() > MAX_RECENT_FILES {
         recent.truncate(MAX_RECENT_FILES);
     }
+}
+
+pub fn persist_recent_files(recent: &[PathBuf]) {
+    save_recent_files(recent);
+}
+
+pub fn push_recent_file(recent: &mut Vec<PathBuf>, path: &Path) {
+    push_recent_file_in_memory(recent, path);
     save_recent_files(recent);
 }
 
@@ -519,7 +527,9 @@ fn save_recent_files(recent: &[PathBuf]) {
     }
     let path = recent_store_path();
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if !parent.is_dir() {
+            let _ = fs::create_dir_all(parent);
+        }
     }
     let _ = fs::write(path, text);
 }
