@@ -494,7 +494,7 @@ mod tests {
     fn fuzzy_score_ranks_exact_and_prefix_above_subsequence() {
         let exact = fuzzy_score("保存", "保存").unwrap();
         let prefix = fuzzy_score("导出", "导出 HTML 文档").unwrap();
-        let subseq = fuzzy_score("dh", "导出 HTML 文档").unwrap();
+        let subseq = fuzzy_score("hl", "导出 HTML 文档").unwrap();
         assert!(exact > prefix);
         assert!(prefix > subseq);
         assert!(fuzzy_score("xyz", "导出 HTML").is_none());
