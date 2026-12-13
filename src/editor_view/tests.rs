@@ -184,30 +184,48 @@ fn canvas_selection_orders_forward_and_backward_points_and_detects_empty() {
 
     let empty = CanvasSelection {
         source_pane: false,
-        anchor: CanvasSelectionPoint { block: 3, byte: 5 },
-        head: CanvasSelectionPoint { block: 3, byte: 5 },
+        anchor: CanvasSelectionPoint {
+            block_ix: 3,
+            offset: 5,
+        },
+        focus: CanvasSelectionPoint {
+            block_ix: 3,
+            offset: 5,
+        },
     };
     assert!(empty.is_empty());
 
     let backward = CanvasSelection {
         source_pane: true,
-        anchor: CanvasSelectionPoint { block: 7, byte: 2 },
-        head: CanvasSelectionPoint { block: 2, byte: 10 },
+        anchor: CanvasSelectionPoint {
+            block_ix: 7,
+            offset: 2,
+        },
+        focus: CanvasSelectionPoint {
+            block_ix: 2,
+            offset: 10,
+        },
     };
     assert!(!backward.is_empty());
     let (s, e) = backward.ordered();
-    assert_eq!(s.block, 2);
-    assert_eq!(s.byte, 10);
-    assert_eq!(e.block, 7);
-    assert_eq!(e.byte, 2);
+    assert_eq!(s.block_ix, 2);
+    assert_eq!(s.offset, 10);
+    assert_eq!(e.block_ix, 7);
+    assert_eq!(e.offset, 2);
 
     let same_block_back = CanvasSelection {
         source_pane: false,
-        anchor: CanvasSelectionPoint { block: 4, byte: 12 },
-        head: CanvasSelectionPoint { block: 4, byte: 3 },
+        anchor: CanvasSelectionPoint {
+            block_ix: 4,
+            offset: 12,
+        },
+        focus: CanvasSelectionPoint {
+            block_ix: 4,
+            offset: 3,
+        },
     };
     let (s2, e2) = same_block_back.ordered();
-    assert_eq!((s2.byte, e2.byte), (3, 12));
+    assert_eq!((s2.offset, e2.offset), (3, 12));
 }
 
 #[test]
