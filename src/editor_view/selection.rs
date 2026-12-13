@@ -51,6 +51,12 @@ impl EditorView {
         if self.toolbar_open && !self.zen_mode {
             top += TOOLBAR_HEIGHT + 1.0;
         }
+        if !self.zen_mode && !self.tabs.is_empty() {
+            top += TABBAR_HEIGHT + 1.0;
+        }
+        if self.external_change_detected {
+            top += 35.0;
+        }
         if self.search_open {
             top += if self.replace_open { 75.0 } else { 41.0 };
         }

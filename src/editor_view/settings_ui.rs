@@ -1810,12 +1810,148 @@ impl EditorView {
                 let cfg_path = settings::config_file_path().to_string_lossy().into_owned();
                 let has_custom = !self.settings.custom_temp_dir.trim().is_empty();
                 let (cache_files, cache_bytes) = self.settings_cache_stats;
+                let autosave_on = self.settings.auto_save_enabled;
+                let autosave_ms = self.settings.auto_save_delay_ms;
+
+                let mut delay_row = div().flex().flex_row().items_center().gap(px(6.0));
+                for &ms in &[800u32, 1500, 3000, 5000] {
+                    let active_delay = autosave_ms == ms;
+                    delay_row = delay_row.child(
+                        div()
+                            .id(("autosave-delay", ms as usize))
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(if active_delay {
+                                t.accent
+                            } else {
+                                t.border_hairline
+                            }))
+                            .bg(rgb(if active_delay {
+                                t.accent_soft_bg
+                            } else {
+                                t.bg_code_card
+                            }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(if active_delay {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active_delay {
+                                t.accent_bar
+                            } else {
+                                t.text_secondary
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                this.settings.auto_save_delay_ms = ms;
+                                this.save_settings_with_toast(false, cx);
+                                cx.notify();
+                            }))
+                            .child(format!("{:.1}s", ms as f32 / 1000.0)),
+                    );
+                }
 
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    // 卡片 0：防抖自动保存与外部变更保护
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_elevated))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text_primary))
+                                                    .child("防抖自动保存与外部修改保护"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_muted))
+                                                    .child("已保存文档（≤ 8 MiB）停止编辑后自动原子落盘；检测到外部修改时立即暂停防覆盖"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-autosave-toggle")
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(if autosave_on {
+                                                t.emerald_soft_bg
+                                            } else {
+                                                t.bg_code_card
+                                            }))
+                                            .border_1()
+                                            .border_color(rgb(if autosave_on {
+                                                t.emerald
+                                            } else {
+                                                t.border_subtle
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if autosave_on {
+                                                t.emerald
+                                            } else {
+                                                t.text_secondary
+                                            }))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                |this, _ev: &ClickEvent, _window, cx| {
+                                                    this.settings.auto_save_enabled =
+                                                        !this.settings.auto_save_enabled;
+                                                    this.save_settings_with_toast(false, cx);
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(if autosave_on { "已开启" } else { "已关闭" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.text_secondary))
+                                            .child("防抖等待时间"),
+                                    )
+                                    .child(delay_row),
+                            ),
+                    )
                     // 卡片 1：自定义临时目录
                     .child(
                         div()

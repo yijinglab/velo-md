@@ -404,6 +404,10 @@ pub struct AppSettings {
     pub update_mirror: ChinaMirrorId,
     /// 用户点击「忽略此版本」后记录的版本号（如 `1.2.0`），启动自动提示跳过该版。
     pub skipped_update_version: String,
+    /// 防抖自动保存（仅对已落盘且 `<= 8 MiB`、无外部冲突的文档生效）。
+    pub auto_save_enabled: bool,
+    /// 自动保存防抖延迟（毫秒，范围 500..=30000，默认 1500）。
+    pub auto_save_delay_ms: u32,
 }
 
 impl Default for AppSettings {
@@ -425,6 +429,8 @@ impl Default for AppSettings {
             update_channel: UpdateChannelMode::Auto,
             update_mirror: ChinaMirrorId::AutoFastest,
             skipped_update_version: String::new(),
+            auto_save_enabled: true,
+            auto_save_delay_ms: 1500,
         }
     }
 }
@@ -499,6 +505,7 @@ impl AppSettings {
             .trim()
             .trim_start_matches(['v', 'V'])
             .to_owned();
+        self.auto_save_delay_ms = self.auto_save_delay_ms.clamp(500, 30_000);
     }
 
     /// 重置排版参数为出厂默认值（保留临时目录与图床凭证）。
@@ -742,8 +749,20 @@ impl AppSettings {
             "  ",
             "skipped_update_version",
             &self.skipped_update_version,
-            false,
+            true,
         );
+        out.push_str(&format!(
+            "  \"auto_save_enabled\": {},\n",
+            if self.auto_save_enabled {
+                "true"
+            } else {
+                "false"
+            }
+        ));
+        out.push_str(&format!(
+            "  \"auto_save_delay_ms\": {}\n",
+            self.auto_save_delay_ms
+        ));
         out.push_str("}\n");
         out
     }
@@ -878,6 +897,12 @@ impl AppSettings {
         }
         if let Some(s) = obj_str(&root, "skipped_update_version") {
             settings.skipped_update_version = s.to_owned();
+        }
+        if let Some(b) = obj_bool(&root, "auto_save_enabled") {
+            settings.auto_save_enabled = b;
+        }
+        if let Some(n) = obj_num(&root, "auto_save_delay_ms") {
+            settings.auto_save_delay_ms = n.clamp(500.0, 30_000.0).round() as u32;
         }
 
         settings.sanitize();
@@ -1272,6 +1297,8 @@ mod tests {
         orig.update_channel = UpdateChannelMode::ChinaMirror;
         orig.update_mirror = ChinaMirrorId::GhFast;
         orig.skipped_update_version = "1.2.0".to_owned();
+        orig.auto_save_enabled = false;
+        orig.auto_save_delay_ms = 3000;
 
         let json = orig.to_json_string();
         let parsed = AppSettings::from_json_str(&json);
@@ -1300,6 +1327,8 @@ mod tests {
         assert_eq!(parsed.update_channel, UpdateChannelMode::Auto);
         assert_eq!(parsed.update_mirror, ChinaMirrorId::AutoFastest);
         assert!(parsed.skipped_update_version.is_empty());
+        assert!(parsed.auto_save_enabled);
+        assert_eq!(parsed.auto_save_delay_ms, 1500);
     }
 
     #[test]

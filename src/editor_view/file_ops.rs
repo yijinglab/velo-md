@@ -63,6 +63,10 @@ impl EditorView {
         let replace_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("替换为…")
         });
+        let palette_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入命令、标题、文件名，或按 Tab 切换跨文件全文搜索…")
+        });
         let settings_inputs = build_settings_inputs(&app_settings, window, cx);
         let initial_bed_tab = match app_settings.image_bed_provider {
             ImageBedProvider::TencentCos => 1,
@@ -181,10 +185,31 @@ impl EditorView {
             update_banner_visible: false,
             update_banner_dismissed: false,
             update_check_gen: 0,
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
+            doc_disk_stamp: None,
+            external_change_detected: false,
+            autosave_gen: 0,
+            autosave_last_rev: 0,
+            last_autosave_at: None,
+            palette_open: false,
+            palette_mode: PaletteMode::All,
+            palette_input,
+            palette_last_query: String::new(),
+            palette_items: Vec::new(),
+            palette_selected: 0,
+            palette_last_key_at: None,
+            ws_search_gen: 0,
+            ws_search_loading: false,
+            ws_search_result: crate::workspace_search::WorkspaceSearchResult::default(),
         };
+        view.refresh_disk_stamp_from_active();
+        view.sync_active_tab_meta(cx);
         view.refresh_headings();
         view.rebuild_all_heights();
         view.focus_handle.focus(window, cx);
+        view.start_background_file_watcher(cx);
         if view.settings.auto_check_updates {
             view.trigger_update_check(false, cx);
         }
@@ -290,11 +315,23 @@ impl EditorView {
         if self.allow_close_without_prompt {
             return true;
         }
-        if !self.has_unsaved_changes(cx) {
+        if !self.any_tab_unsaved(cx) {
             return true;
         }
         self.open_menu = None;
         self.commit_active_block(Some(window), cx);
+        // 若当前激活页干净但其他标签页有未保存改动，先切到第一个脏标签页提示用户。
+        if !self.has_unsaved_changes(cx) {
+            if let Some(dirty_idx) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(i, t)| *i != self.active_tab && t.dirty_cached)
+                .map(|(i, _)| i)
+            {
+                self.switch_to_tab(dirty_idx, window, cx);
+            }
+        }
         self.pending_action = Some(PendingAction::CloseWindow);
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -336,7 +373,28 @@ impl EditorView {
     pub(super) fn request_action(&mut self, action: PendingAction, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.commit_active_block(Some(window), cx);
-        if !self.welcome && self.doc.is_dirty() {
+        // 多标签页模式下，打开/导入/新建不会覆盖当前未保存文档，直接在新标签页打开即可。
+        let needs_dirty_guard = matches!(
+            action,
+            PendingAction::GoWelcome
+                | PendingAction::CloseTab(_)
+                | PendingAction::CloseWindow
+                | PendingAction::QuitApp
+        );
+        if needs_dirty_guard && !self.welcome && self.any_tab_unsaved(cx) {
+            if matches!(action, PendingAction::CloseWindow | PendingAction::QuitApp)
+                && !self.has_unsaved_changes(cx)
+            {
+                if let Some(dirty_idx) = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, t)| *i != self.active_tab && t.dirty_cached)
+                    .map(|(i, _)| i)
+                {
+                    self.switch_to_tab(dirty_idx, window, cx);
+                }
+            }
             self.pending_action = Some(action);
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -351,8 +409,13 @@ impl EditorView {
             PendingAction::Open => self.open_dialog_now(window, cx),
             PendingAction::OpenPath(path) => self.open_path_now(path, window, cx),
             PendingAction::Import => self.import_dialog_now(window, cx),
-            PendingAction::New => self.new_document_now(window, cx),
+            PendingAction::New => self.new_tab(window, cx),
+            PendingAction::CloseTab(idx) => self.close_tab_now(idx, window, cx),
             PendingAction::GoWelcome => {
+                self.tabs.clear();
+                self.active_tab = 0;
+                self.doc_disk_stamp = None;
+                self.external_change_detected = false;
                 self.welcome = true;
                 self.active_block = None;
                 self.formula_modal = None;
@@ -1332,8 +1395,8 @@ impl EditorView {
         }
     }
 
-    /// 用新文档替换当前文档，并重置所有派生状态。
-    pub(super) fn replace_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+    /// 用新文档替换当前激活标签页的文档（供标签切换与内部初始化使用，保留 `self.tabs`）。
+    pub(super) fn replace_document_keep_tabs(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
         self.doc = doc;
         self.active_block = None;
         self.selected_block = if self.doc.block_count() > 0 { Some(0) } else { None };
@@ -1370,6 +1433,12 @@ impl EditorView {
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    /// 在多标签页工作区中打开新文档（复用空白标签页或新建标签页）。
+    pub(super) fn replace_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+        let suggested = self.suggested_save_name.clone();
+        self.open_doc_in_tab(doc, suggested, window, cx);
     }
 
     /// 新建空白文稿并立即激活第 0 块，让用户开箱就能直接打字。
@@ -1434,6 +1503,9 @@ impl EditorView {
         }
         match self.doc.save() {
             Ok(()) => {
+                self.refresh_disk_stamp_from_active();
+                self.last_autosave_at = None;
+                self.sync_active_tab_meta(cx);
                 let name = self
                     .doc
                     .path()
@@ -1494,8 +1566,11 @@ impl EditorView {
         };
         match self.doc.save_as(&path) {
             Ok(()) => {
+                self.refresh_disk_stamp_from_active();
+                self.last_autosave_at = None;
                 file_io::push_recent_file(&mut self.recent_files, &path);
                 self.suggested_save_name = None;
+                self.sync_active_tab_meta(cx);
                 self.refresh_folder_tree(cx);
                 let name = path
                     .file_name()

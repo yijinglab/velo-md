@@ -19,14 +19,18 @@ mod helpers;
 mod layout;
 mod media;
 mod modals;
+mod palette;
 mod selection;
 mod settings_ui;
 mod sidebar;
+mod tabs;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use helpers::load_window_rgba_icon;
 use helpers::*;
+use palette::*;
+use tabs::*;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -124,6 +128,7 @@ enum PendingAction {
     Import,
     New,
     GoWelcome,
+    CloseTab(usize),
     CloseWindow,
     QuitApp,
 }
@@ -549,6 +554,28 @@ pub struct EditorView {
     update_banner_visible: bool,
     update_banner_dismissed: bool,
     update_check_gen: u64,
+    /// 多标签页工作区（当前激活文档存放在 `self.doc`，休眠标签页存放在 `TabEntry.doc`）。
+    tabs: Vec<TabEntry>,
+    active_tab: usize,
+    next_tab_id: u64,
+    /// 当前激活文档的磁盘指纹（用于后台检测外部修改并保护自动保存不覆盖外部改动）。
+    doc_disk_stamp: Option<crate::workspace_search::DiskStamp>,
+    external_change_detected: bool,
+    /// 防抖自动保存代际与上次观察修订号。
+    autosave_gen: u64,
+    autosave_last_rev: usize,
+    last_autosave_at: Option<Instant>,
+    /// 统一命令面板（Ctrl/Cmd+K）与工作区跨文件全文搜索（Ctrl/Cmd+Shift+F）。
+    palette_open: bool,
+    palette_mode: PaletteMode,
+    palette_input: Entity<TextareaState>,
+    palette_last_query: String,
+    palette_items: Vec<PaletteItem>,
+    palette_selected: usize,
+    palette_last_key_at: Option<Instant>,
+    ws_search_gen: u64,
+    ws_search_loading: bool,
+    ws_search_result: crate::workspace_search::WorkspaceSearchResult,
 }
 
 
@@ -662,12 +689,31 @@ impl EditorView {
                 div()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if is_dirty {
+                    .text_color(rgb(if self.external_change_detected {
+                        t.amber
+                    } else if is_dirty {
                         t.amber
                     } else {
                         t.emerald
                     }))
-                    .child(if is_dirty { "未保存" } else { "已保存" }),
+                    .child(if self.external_change_detected {
+                        "外部已修改"
+                    } else if is_dirty {
+                        if self.settings.auto_save_enabled && self.doc.path().is_some() {
+                            "未保存 · 自动保存中"
+                        } else {
+                            "未保存"
+                        }
+                    } else if self
+                        .last_autosave_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(6))
+                    {
+                        "✓ 已自动保存"
+                    } else if self.settings.auto_save_enabled {
+                        "已保存 · 自动保存开"
+                    } else {
+                        "已保存"
+                    }),
             )
     }
 
@@ -930,6 +976,9 @@ impl Render for EditorView {
         let render_t0 = Instant::now();
         self.sync_active_draft_history(cx);
         self.sync_fence_completion_popup(cx);
+        self.sync_active_tab_meta(cx);
+        self.tick_autosave_if_needed(cx);
+        self.sync_palette_input_in_render(window, cx);
         self.sync_window_title(window, cx);
         self.source_active_flag
             .set(self.view_mode == ViewMode::Source && self.active_block.is_some());
@@ -1023,7 +1072,9 @@ impl Render for EditorView {
             if let Some(menu) = self.open_menu {
                 view = view.child(self.menu_dropdown_overlay(menu, cx));
             }
-            if self.settings_open {
+            if self.palette_open {
+                view = view.child(self.palette_modal_overlay(cx));
+            } else if self.settings_open {
                 view = view.child(self.settings_modal_overlay(cx));
             } else if self.help_open {
                 view = view.child(self.help_modal_overlay(cx));
@@ -1064,6 +1115,18 @@ impl Render for EditorView {
                 .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
         }
 
+        if !self.zen_mode && !self.tabs.is_empty() {
+            tree = tree
+                .child(self.tab_bar(cx))
+                .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
+        }
+
+        if let Some(ext_banner) = self.external_change_banner(cx) {
+            tree = tree
+                .child(ext_banner)
+                .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
+        }
+
         if let Some(banner) = self.update_prompt_banner(cx) {
             tree = tree
                 .child(banner)
@@ -1085,7 +1148,9 @@ impl Render for EditorView {
             tree = tree.child(self.menu_dropdown_overlay(menu, cx));
         }
 
-        if self.settings_open {
+        if self.palette_open {
+            tree = tree.child(self.palette_modal_overlay(cx));
+        } else if self.settings_open {
             tree = tree.child(self.settings_modal_overlay(cx));
         } else if let Some(modal) = self.formula_modal.as_ref() {
             tree = tree.child(self.formula_modal_overlay(modal, cx));

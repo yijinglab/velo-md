@@ -1262,6 +1262,10 @@ impl EditorView {
 
         // 1) 浮层与下拉菜单优先响应 Esc。
         if key == "escape" {
+            if self.palette_open {
+                self.close_palette(window, cx);
+                return;
+            }
             if self.open_menu.is_some() {
                 self.open_menu = None;
                 self.focus_handle.focus(window, cx);
@@ -1303,6 +1307,37 @@ impl EditorView {
             if self.active_block.is_some() {
                 self.commit_active_block(Some(window), cx);
                 return;
+            }
+        }
+
+        // 命令面板前景导航快捷键
+        if self.palette_open {
+            match key {
+                "up" => {
+                    if !self.dedup_palette_key() {
+                        self.move_palette_selection(-1, cx);
+                    }
+                    return;
+                }
+                "down" => {
+                    if !self.dedup_palette_key() {
+                        self.move_palette_selection(1, cx);
+                    }
+                    return;
+                }
+                "enter" => {
+                    if !self.dedup_palette_key() {
+                        self.confirm_palette_selection(window, cx);
+                    }
+                    return;
+                }
+                "tab" => {
+                    if !self.dedup_palette_key() {
+                        self.toggle_palette_mode(window, cx);
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -1368,9 +1403,13 @@ impl EditorView {
                 ("n", false) => self.request_action(PendingAction::New, window, cx),
                 ("n", true) => self.new_window(cx),
                 ("p", false) => self.print_document(window, cx),
+                ("p", true) => self.open_palette(PaletteMode::All, window, cx),
+                ("t", false) => self.new_tab(window, cx),
+                ("tab", false) => self.cycle_tab(1, window, cx),
+                ("tab", true) => self.cycle_tab(-1, window, cx),
                 ("w", false) => {
                     if !self.welcome {
-                        self.request_action(PendingAction::GoWelcome, window, cx);
+                        self.request_close_tab(self.active_tab, window, cx);
                     }
                 }
                 ("q", false) => self.request_action(PendingAction::QuitApp, window, cx),
@@ -1414,7 +1453,8 @@ impl EditorView {
                 }
                 ("i", false) => self.apply_inline_action(InlineFormat::Italic, window, cx),
                 ("i", true) => self.insert_image_dialog(window, cx),
-                ("k", false) => self.apply_inline_action(InlineFormat::Link, window, cx),
+                ("k", false) if m.alt => self.apply_inline_action(InlineFormat::Link, window, cx),
+                ("k", false) => self.open_palette(PaletteMode::All, window, cx),
                 ("k", true) => self.apply_block_action(BlockFormat::CodeBlock, window, cx),
                 ("`", false) => self.apply_inline_action(InlineFormat::Code, window, cx),
                 ("m", false) => self.apply_inline_action(InlineFormat::Math, window, cx),
@@ -1509,7 +1549,8 @@ impl EditorView {
                         self.select_all_blocks(window, cx);
                     }
                 }
-                ("f", _) => self.open_search(false, window, cx),
+                ("f", true) => self.open_palette(PaletteMode::SearchWorkspace, window, cx),
+                ("f", false) => self.open_search(false, window, cx),
                 ("h", false) => self.open_search(true, window, cx),
                 ("enter", true) => {
                     if !self.welcome {

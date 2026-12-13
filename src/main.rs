@@ -22,6 +22,7 @@ mod theme;
 mod typst_engine;
 mod updater;
 mod uploader;
+mod workspace_search;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

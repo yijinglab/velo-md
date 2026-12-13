@@ -681,6 +681,48 @@ impl EditorView {
                                 },
                             )),
                         ),
+                )
+                .child(
+                    div()
+                        .id("hdr-palette")
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(t.border_hairline))
+                        .bg(rgb(if self.palette_open {
+                            t.accent_soft_bg
+                        } else {
+                            t.bg_canvas
+                        }))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if self.palette_open {
+                            t.accent_bar
+                        } else {
+                            t.text_secondary
+                        }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                            this.hovered_hint = if *hovered {
+                                Some("命令面板与跨文件全文搜索 (Ctrl+K / Ctrl+Shift+F)")
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                            if this.palette_open {
+                                this.close_palette(window, cx);
+                            } else {
+                                this.open_palette(PaletteMode::All, window, cx);
+                            }
+                        }))
+                        .child("⌘K"),
                 );
         }
 
@@ -2151,6 +2193,7 @@ impl EditorView {
     ) -> impl IntoElement {
         let t = self.theme();
         let is_closing = matches!(action, PendingAction::CloseWindow | PendingAction::QuitApp);
+        let is_closing_tab = matches!(action, PendingAction::CloseTab(_));
         let doc_name = self
             .doc
             .path()
@@ -2165,6 +2208,15 @@ impl EditorView {
                 ),
                 "保存并退出",
                 "不保存直接退出",
+            )
+        } else if is_closing_tab {
+            (
+                "关闭标签页前是否保存修改？",
+                format!(
+                    "标签页「{doc_name}」包含未保存的更改。关闭后未保存内容将丢失。"
+                ),
+                "保存并关闭",
+                "不保存关闭",
             )
         } else {
             (
