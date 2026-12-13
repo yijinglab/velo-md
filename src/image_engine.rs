@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{AnimationDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use lru::LruCache;
 use memmap2::Mmap;
 use parking_lot::Mutex;
@@ -61,6 +63,18 @@ pub enum ImageQuality {
     Full,
 }
 
+/// 单张动图（GIF / Animated WebP）最大解码帧数上限，防超长动图撑爆内存。
+const MAX_ANIM_FRAMES: usize = 64;
+/// 动图单帧最大缩放宽度（像素）。
+const MAX_ANIM_WIDTH: u32 = 800;
+
+/// 单帧已转为 BGRA8 的动图帧及其帧间隔（毫秒）。
+#[derive(Clone)]
+pub struct AnimatedFrame {
+    pub bgra: Vec<u8>,
+    pub delay_ms: u32,
+}
+
 /// 已转为 GPUI 原生 `BGRA8` 字节序的解码位图。
 #[derive(Clone)]
 pub struct DecodedImage {
@@ -74,6 +88,17 @@ pub struct DecodedImage {
     pub decode_ms: f64,
     /// GPUI 纹理字节流（`width * height * 4`，已原地完成 `RGBA -> BGRA` 翻转）。
     pub bgra: Arc<Vec<u8>>,
+    /// 多帧动图序列（仅多帧 GIF / Animated WebP 非空；静态图恒为 `None` 零额外开销）。
+    pub anim_frames: Option<Arc<Vec<AnimatedFrame>>>,
+}
+
+impl DecodedImage {
+    fn byte_cost(&self) -> usize {
+        match &self.anim_frames {
+            Some(frames) => frames.iter().map(|f| f.bgra.len()).sum::<usize>().max(self.bgra.len()),
+            None => self.bgra.len(),
+        }
+    }
 }
 
 /// 第一阶段渐进输出：含可立即上屏的预览（或小图直出高清）与待第二阶段重采样的原始 RGBA。
@@ -106,18 +131,18 @@ impl ByteBudgetCache {
     }
 
     fn insert(&mut self, key: u64, entry: Arc<DecodedImage>) {
-        let new_bytes = entry.bgra.len();
+        let new_bytes = entry.byte_cost();
         if let Some(prev) = self.lru.pop(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bgra.len());
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_cost());
         }
         while self.total_bytes + new_bytes > IMAGE_CACHE_MAX_BYTES {
             let Some((_, evicted)) = self.lru.pop_lru() else {
                 break;
             };
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.bgra.len());
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_cost());
         }
         if let Some((_, displaced)) = self.lru.push(key, entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(displaced.bgra.len());
+            self.total_bytes = self.total_bytes.saturating_sub(displaced.byte_cost());
         }
         self.total_bytes = self.total_bytes.saturating_add(new_bytes);
     }
@@ -475,6 +500,32 @@ pub fn decode_stage_first(
         });
     }
 
+    let clamped_target = target_px_w.clamp(128, 2560);
+
+    // 动图快速通道（仅 GIF / Animated WebP）：完整解码多帧 BGRA 供 GPUI 原生 GPU 播放。
+    if let Some(anim) = try_decode_animated_source(source, clamped_target, started) {
+        let mkey = meta_key(source);
+        meta_cache().lock().put(
+            mkey,
+            Ok(ImageMeta {
+                orig_w: anim.orig_w,
+                orig_h: anim.orig_h,
+                file_bytes: anim.file_bytes,
+                format_label: anim.format_label,
+            }),
+        );
+        pixel_cache().lock().insert(key, Arc::new(anim.clone()));
+        return Ok(IntermediateDecode {
+            orig_w: anim.orig_w,
+            orig_h: anim.orig_h,
+            file_bytes: anim.file_bytes,
+            format_label: anim.format_label,
+            decode_ms: anim.decode_ms,
+            image: anim,
+            pending_rgba: None,
+        });
+    }
+
     let (rgba, format_label, file_bytes) = match source {
         ImageSource::RemoteUrl(url) => {
             let cached_path = ensure_remote_cached_file(url)?;
@@ -496,7 +547,6 @@ pub fn decode_stage_first(
         }),
     );
 
-    let clamped_target = target_px_w.clamp(128, 2560);
     let is_small = (orig_w <= 480 && orig_h <= 480)
         || (orig_w <= clamped_target && u64::from(orig_w) * u64::from(orig_h) <= 360_000);
 
@@ -521,6 +571,7 @@ pub fn decode_stage_first(
             quality: ImageQuality::Full,
             decode_ms,
             bgra: Arc::new(bgra),
+            anim_frames: None,
         };
         pixel_cache().lock().insert(key, Arc::new(decoded.clone()));
         return Ok(IntermediateDecode {
@@ -551,6 +602,7 @@ pub fn decode_stage_first(
         quality: ImageQuality::Preview,
         decode_ms,
         bgra: Arc::new(preview_bgra),
+        anim_frames: None,
     };
 
     Ok(IntermediateDecode {
@@ -598,6 +650,7 @@ pub fn finish_stage_full(
         quality: ImageQuality::Full,
         decode_ms: total_ms,
         bgra: Arc::new(bgra),
+        anim_frames: None,
     });
 
     pixel_cache().lock().insert(key, decoded.clone());
@@ -843,6 +896,129 @@ fn decode_file_to_rgba(path: &Path) -> Result<(RgbaImage, &'static str, u64), St
         .map_err(|err| format!("读取图片字节失败: {err}"))?;
     let (rgba, fmt, _) = decode_bytes_to_rgba(&raw)?;
     Ok((rgba, fmt, file_bytes))
+}
+
+fn maybe_animated_header(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::WebP);
+    }
+    None
+}
+
+fn try_decode_animated_source(
+    source: &ImageSource,
+    target_px_w: u32,
+    started: Instant,
+) -> Option<DecodedImage> {
+    let raw_bytes: Vec<u8> = match source {
+        ImageSource::DataUri(bytes) => {
+            maybe_animated_header(bytes)?;
+            bytes.clone()
+        }
+        ImageSource::LocalFile(path) => {
+            let mut file = File::open(path).ok()?;
+            let mut hdr = [0u8; 12];
+            let n = file.read(&mut hdr).ok()?;
+            maybe_animated_header(&hdr[..n])?;
+            let file_len = file.metadata().ok()?.len();
+            if file_len == 0 || file_len > MAX_REMOTE_IMAGE_BYTES {
+                return None;
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+            buf.extend_from_slice(&hdr[..n]);
+            file.read_to_end(&mut buf).ok()?;
+            buf
+        }
+        ImageSource::RemoteUrl(url) => {
+            let cached = ensure_remote_cached_file(url).ok()?;
+            let mut file = File::open(&cached).ok()?;
+            let mut hdr = [0u8; 12];
+            let n = file.read(&mut hdr).ok()?;
+            maybe_animated_header(&hdr[..n])?;
+            let file_len = file.metadata().ok()?.len();
+            if file_len == 0 || file_len > MAX_REMOTE_IMAGE_BYTES {
+                return None;
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+            buf.extend_from_slice(&hdr[..n]);
+            file.read_to_end(&mut buf).ok()?;
+            buf
+        }
+    };
+
+    let fmt = maybe_animated_header(&raw_bytes)?;
+    let max_w = target_px_w.min(MAX_ANIM_WIDTH).max(128);
+    let mut frames_rgba: Vec<(RgbaImage, u32)> = Vec::new();
+    let format_label = match fmt {
+        ImageFormat::Gif => {
+            let dec = GifDecoder::new(Cursor::new(&raw_bytes)).ok()?;
+            for frame_res in dec.into_frames().take(MAX_ANIM_FRAMES) {
+                let frame = frame_res.ok()?;
+                let (num, den) = frame.delay().numer_denom_ms();
+                let ms = if den == 0 { 100 } else { (num / den).clamp(20, 2000) };
+                frames_rgba.push((frame.into_buffer(), ms));
+            }
+            "GIF"
+        }
+        ImageFormat::WebP => {
+            let dec = WebPDecoder::new(Cursor::new(&raw_bytes)).ok()?;
+            if !dec.has_animation() {
+                return None;
+            }
+            for frame_res in dec.into_frames().take(MAX_ANIM_FRAMES) {
+                let frame = frame_res.ok()?;
+                let (num, den) = frame.delay().numer_denom_ms();
+                let ms = if den == 0 { 100 } else { (num / den).clamp(20, 2000) };
+                frames_rgba.push((frame.into_buffer(), ms));
+            }
+            "WEBP"
+        }
+        _ => return None,
+    };
+
+    if frames_rgba.len() <= 1 {
+        return None;
+    }
+
+    let (orig_w, orig_h) = frames_rgba[0].0.dimensions();
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let (out_w, out_h) = if orig_w > max_w {
+        let nh = ((u64::from(orig_h) * u64::from(max_w)) / u64::from(orig_w)).max(1) as u32;
+        (max_w, nh)
+    } else {
+        (orig_w, orig_h)
+    };
+
+    let mut anim_frames = Vec::with_capacity(frames_rgba.len());
+    for (img, delay_ms) in frames_rgba {
+        let resized = if img.dimensions() != (out_w, out_h) {
+            image::imageops::resize(&img, out_w, out_h, FilterType::Triangle)
+        } else {
+            img
+        };
+        anim_frames.push(AnimatedFrame {
+            bgra: rgba_to_bgra(resized.into_raw()),
+            delay_ms,
+        });
+    }
+    let first_bgra = anim_frames[0].bgra.clone();
+    Some(DecodedImage {
+        width: out_w,
+        height: out_h,
+        orig_w,
+        orig_h,
+        file_bytes: raw_bytes.len() as u64,
+        format_label,
+        quality: ImageQuality::Full,
+        decode_ms: started.elapsed().as_secs_f64() * 1000.0,
+        bgra: Arc::new(first_bgra),
+        anim_frames: Some(Arc::new(anim_frames)),
+    })
 }
 
 fn decode_bytes_to_rgba(bytes: &[u8]) -> Result<(RgbaImage, &'static str, u64), String> {
@@ -1139,5 +1315,43 @@ mod tests {
         assert_eq!(&inter.image.bgra[..4], &[0xF0, 0x80, 0x10, 0xFF]);
 
         invalidate_source_cache(&src);
+    }
+
+    #[test]
+    fn animated_gif_decodes_multiple_bgra_frames_with_delays() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame};
+
+        let mut f1 = RgbaImage::new(4, 4);
+        for px in f1.pixels_mut() {
+            px.0 = [255, 0, 0, 255]; // red
+        }
+        let mut f2 = RgbaImage::new(4, 4);
+        for px in f2.pixels_mut() {
+            px.0 = [0, 0, 255, 255]; // blue
+        }
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(80, 1)))
+                .expect("encode frame 1");
+            enc.encode_frame(Frame::from_parts(f2, 0, 0, Delay::from_numer_denom_ms(120, 1)))
+                .expect("encode frame 2");
+        }
+        let src = ImageSource::DataUri(gif_bytes);
+        let key = image_key(&src, 128);
+        let inter = decode_stage_first(key, &src, 128).expect("decode animated gif");
+        assert_eq!(inter.image.format_label, "GIF");
+        let frames = inter
+            .image
+            .anim_frames
+            .as_ref()
+            .expect("multi-frame gif must populate anim_frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].delay_ms, 80);
+        assert_eq!(frames[1].delay_ms, 120);
+        // Frame 0 red in BGRA -> [0, 0, 255, 255]; Frame 1 blue in BGRA -> [255, 0, 0, 255]
+        assert_eq!(&frames[0].bgra[..4], &[0, 0, 255, 255]);
+        assert_eq!(&frames[1].bgra[..4], &[255, 0, 0, 255]);
     }
 }

@@ -1266,6 +1266,10 @@ impl EditorView {
                 self.close_palette(window, cx);
                 return;
             }
+            if self.table_editor.is_some() {
+                self.close_table_editor(window, cx);
+                return;
+            }
             if self.open_menu.is_some() {
                 self.open_menu = None;
                 self.focus_handle.focus(window, cx);

@@ -134,6 +134,16 @@ pub(super) fn span_highlight(style: SpanStyle, base_weight: FontWeight, t: Theme
             color: Some(rgb(if done { t.emerald } else { t.text_muted }).into()),
             ..Default::default()
         }),
+        SpanStyle::Superscript | SpanStyle::Subscript => Some(HighlightStyle {
+            color: Some(rgb(t.text_secondary).into()),
+            ..Default::default()
+        }),
+        SpanStyle::FootnoteRef => Some(HighlightStyle {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            color: Some(rgb(t.accent_bar).into()),
+            background_color: Some(rgb(t.accent_soft_bg).into()),
+            ..Default::default()
+        }),
     }
 }
 
@@ -161,6 +171,18 @@ pub(super) fn render_inline_text_span(
             base_weight,
             if done { t.emerald } else { t.text_muted },
             false,
+        ),
+        SpanStyle::Superscript | SpanStyle::Subscript => (
+            (base_size * 0.78).max(10.0),
+            base_weight,
+            t.text_secondary,
+            false,
+        ),
+        SpanStyle::FootnoteRef => (
+            (base_size * 0.78).max(10.0),
+            FontWeight::SEMIBOLD,
+            t.accent_bar,
+            true,
         ),
         SpanStyle::Text | SpanStyle::Heading(_) | SpanStyle::Quote => {
             (base_size, base_weight, base_color, false)
@@ -228,11 +250,22 @@ pub(super) fn split_wrap_chunks(text: &str, max_chars: usize) -> Vec<&str> {
     out
 }
 
-/// 把 `image_engine` 产出的 BGRA8 解码缓冲封装为 GPUI `RenderImage`（不再二次 R/B 交换）。
+/// 把 `image_engine` 产出的 BGRA8 解码缓冲封装为 GPUI `RenderImage`（原生支持多帧 GIF / Animated WebP）。
 pub(super) fn to_image_view_entry(decoded: &DecodedImage) -> Option<ImageViewEntry> {
-    let buffer =
-        image::RgbaImage::from_raw(decoded.width, decoded.height, (*decoded.bgra).clone())?;
-    let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+    let image = if let Some(anim) = decoded.anim_frames.as_ref().filter(|f| f.len() > 1) {
+        let mut frames: smallvec::SmallVec<[image::Frame; 1]> =
+            smallvec::SmallVec::with_capacity(anim.len());
+        for f in anim.iter() {
+            let buf = image::RgbaImage::from_raw(decoded.width, decoded.height, f.bgra.clone())?;
+            let delay = image::Delay::from_numer_denom_ms(f.delay_ms.max(20), 1);
+            frames.push(image::Frame::from_parts(buf, 0, 0, delay));
+        }
+        Arc::new(RenderImage::new(frames))
+    } else {
+        let buffer =
+            image::RgbaImage::from_raw(decoded.width, decoded.height, (*decoded.bgra).clone())?;
+        Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+    };
     Some(ImageViewEntry {
         image,
         orig_w: decoded.orig_w,
@@ -1087,7 +1120,12 @@ pub(super) fn detect_block_format_label(raw: &str) -> &'static str {
         },
         Some(RichNode::Table { .. }) => "表格",
         Some(RichNode::CodeBlock { .. }) => "代码块",
+        Some(RichNode::Mermaid { .. }) => "Mermaid 图表",
         Some(RichNode::DisplayMath { .. }) => "公式块",
+        Some(RichNode::Alert { .. }) => "提示块 (Alert)",
+        Some(RichNode::Details { .. }) => "折叠块",
+        Some(RichNode::Frontmatter { .. }) => "YAML 元信息",
+        Some(RichNode::FootnoteDef { .. }) => "脚注定义",
         Some(RichNode::Quote { .. }) => "引用块",
         Some(RichNode::Image { .. }) => "图片",
         Some(RichNode::Rule) => "分割线",
@@ -1166,13 +1204,42 @@ pub(super) fn collect_rich_block_plain_text(block: &RichBlock) -> String {
             RichNode::Heading { content, .. } | RichNode::Paragraph { content } => {
                 append_inline_items_stream(&mut out, content);
             }
-            RichNode::Quote { lines } => {
+            RichNode::Quote { lines } | RichNode::Alert { lines, .. } => {
                 for (li, line) in lines.iter().enumerate() {
                     if li > 0 {
                         out.push('\n');
                     }
                     append_inline_items_stream(&mut out, line);
                 }
+            }
+            RichNode::Details {
+                summary,
+                body_lines,
+            } => {
+                out.push_str(summary);
+                for l in body_lines {
+                    out.push('\n');
+                    out.push_str(l);
+                }
+            }
+            RichNode::Frontmatter { entries } => {
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(k);
+                    out.push_str(": ");
+                    out.push_str(v);
+                }
+            }
+            RichNode::FootnoteDef { label, content } => {
+                out.push_str("[^");
+                out.push_str(label);
+                out.push_str("]: ");
+                append_inline_items_stream(&mut out, content);
+            }
+            RichNode::Mermaid { code } => {
+                out.push_str(code);
             }
             RichNode::List { items } => {
                 for (li, item) in items.iter().enumerate() {

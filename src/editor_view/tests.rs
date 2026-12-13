@@ -324,3 +324,31 @@ fn split_wrap_chunks_respects_utf8_boundaries_and_max_chars() {
     assert_eq!(chunks, vec!["一二三四", "五六七八", "九十"]);
     assert_eq!(split_wrap_chunks("", 4), vec![""]);
 }
+
+#[test]
+fn table_grid_parses_mutates_and_serializes_aligned_gfm_markdown() {
+    use super::table_editor::{TableAlign, TableGrid};
+
+    let raw = "| 特性 | 状态 | 备注 |\n| :--- | :---: | ---: |\n| 表格 | ✅ | 100 |\n| 公式 | ✅ | 200 |";
+    let mut grid = TableGrid::from_markdown(raw).expect("parse gfm table");
+    assert_eq!(grid.col_count(), 3);
+    assert_eq!(grid.total_rows(), 3);
+    assert_eq!(grid.alignments, vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]);
+    assert_eq!(grid.cell(0, 0), "特性");
+    assert_eq!(grid.cell(2, 2), "200");
+
+    let new_r = grid.add_row(2);
+    grid.set_cell(new_r, 0, "Mermaid".to_owned());
+    grid.set_cell(new_r, 1, "A|B".to_owned());
+    grid.move_row(3, -1);
+    assert_eq!(grid.cell(2, 0), "Mermaid");
+
+    let new_c = grid.add_col(2);
+    grid.cycle_align(new_c);
+    assert_eq!(grid.alignments[new_c], TableAlign::Center);
+
+    let out = grid.to_markdown();
+    assert!(out.contains("| :--- | :---: | ---: | :---: |"));
+    assert!(out.contains("A\\|B"));
+    assert!(out.contains("Mermaid"));
+}

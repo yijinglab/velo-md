@@ -590,7 +590,7 @@ impl EditorView {
         let (quote_sz, quote_lh) = tm.quote_metrics();
         let (tbl_sz, tbl_lh) = tm.table_metrics();
 
-        for node in &block.nodes {
+        for (node_idx, node) in block.nodes.iter().enumerate() {
             match node {
                 RichNode::Heading { level, content } => {
                     let (size, line_h) = tm.heading_metrics(*level);
@@ -696,6 +696,47 @@ impl EditorView {
                 }
                 RichNode::Rule => {
                     total += 18.0;
+                }
+                RichNode::Alert { lines, .. } => {
+                    let quote_w = (content_w - 36.0).max(64.0);
+                    let mut a_h = 40.0 + (lines.len().saturating_sub(1) as f32) * 4.0;
+                    for line in lines {
+                        let (l_count, extra, img) =
+                            self.measure_inline_metrics(line, quote_w, quote_sz, false);
+                        has_images |= img;
+                        a_h += l_count as f32 * quote_lh + extra;
+                    }
+                    total += a_h;
+                }
+                RichNode::Details { body_lines, .. } => {
+                    let is_open = self.expanded_details.contains(&(0, node_idx))
+                        || self.expanded_details.iter().any(|&(_, ni)| ni == node_idx);
+                    if is_open {
+                        let body_h = (body_lines.len().max(1) as f32) * body_lh + 18.0;
+                        total += 42.0 + body_h;
+                    } else {
+                        total += 42.0;
+                    }
+                }
+                RichNode::Frontmatter { entries } => {
+                    let rows = entries.len().div_ceil(2).max(1);
+                    total += 38.0 + (rows as f32) * 26.0 + 12.0;
+                }
+                RichNode::FootnoteDef { content, .. } => {
+                    let (lines, extra, img) =
+                        self.measure_inline_metrics(content, (content_w - 48.0).max(80.0), quote_sz, false);
+                    has_images |= img;
+                    total += lines as f32 * quote_lh + 14.0 + extra;
+                }
+                RichNode::Mermaid { code } => {
+                    let key =
+                        crate::mermaid::mermaid_key(code, self.last_scale_factor, self.dark);
+                    let mh = self
+                        .formulas
+                        .get(&key)
+                        .map(|e| (e.logical_h + 62.0).clamp(110.0, 680.0))
+                        .unwrap_or(168.0);
+                    total += mh;
                 }
             }
         }

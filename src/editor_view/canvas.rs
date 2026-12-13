@@ -1857,47 +1857,90 @@ impl EditorView {
                                             .child(format!("{total_rows} 行 × {col_count} 列")),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id(("copy-table", copy_uid))
-                                    .h(px(20.0))
-                                    .px(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(4.0))
-                                    .bg(rgb(if is_copied {
-                                        t.emerald_soft_bg
-                                    } else {
-                                        t.bg_elevated
-                                    }))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if is_copied {
-                                        t.emerald
-                                    } else {
-                                        t.text_secondary
-                                    }))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _ev: &ClickEvent, _window, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_payload.clone(),
-                                            ));
-                                            this.copied_table_block = Some((ix, Instant::now()));
-                                            this.show_toast("✓ 已复制表格 Markdown 到剪贴板", false);
-                                            cx.notify();
-                                        },
-                                    ))
-                                    .child(if is_copied { "✓ 已复制" } else { "复制表格" }),
-                            ),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child({
+                                                let edit_headers = headers.clone();
+                                                let edit_rows = rows.clone();
+                                                div()
+                                                    .id(("edit-table", copy_uid))
+                                                    .h(px(20.0))
+                                                    .px(px(8.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.accent_soft_bg))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.accent_bar))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev: &ClickEvent, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_table_editor(
+                                                                ix,
+                                                                &edit_headers,
+                                                                &edit_rows,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("✎ 编辑表格")
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(("copy-table", copy_uid))
+                                                    .h(px(20.0))
+                                                    .px(px(8.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(if is_copied {
+                                                        t.emerald_soft_bg
+                                                    } else {
+                                                        t.bg_elevated
+                                                    }))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(if is_copied {
+                                                        t.emerald
+                                                    } else {
+                                                        t.text_secondary
+                                                    }))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev: &ClickEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                copy_payload.clone(),
+                                                            ));
+                                                            this.copied_table_block = Some((ix, Instant::now()));
+                                                            this.show_toast("✓ 已复制表格 Markdown 到剪贴板", false);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(if is_copied { "✓ 已复制" } else { "复制表格" }),
+                                            ),
+                                    ),
                     )
                     .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)));
 
@@ -1989,6 +2032,396 @@ impl EditorView {
                     wrote_row = true;
                 }
                 tbl.into_any_element()
+            }
+            RichNode::Alert { kind, lines } => {
+                let (q_size, q_lh) = tm.quote_metrics();
+                let (accent, soft_bg) = match kind {
+                    markdown::AlertKind::Note => (t.accent_bar, t.accent_soft_bg),
+                    markdown::AlertKind::Tip => (t.emerald, t.emerald_soft_bg),
+                    markdown::AlertKind::Important => (t.accent, t.accent_soft_bg),
+                    markdown::AlertKind::Warning => (t.amber, t.amber_soft_bg),
+                    markdown::AlertKind::Caution => (t.danger, t.danger_bg),
+                };
+                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(5.0)).child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(accent))
+                        .child(kind.icon())
+                        .child(kind.label()),
+                );
+                for (li, line) in lines.iter().enumerate() {
+                    if li > 0 {
+                        self.preview_text_cursor += 1;
+                    }
+                    body = body.child(self.render_inline_items(
+                        ix,
+                        (node_idx << 4) ^ li,
+                        line,
+                        q_size,
+                        q_lh,
+                        body_weight,
+                        t.text_primary,
+                        scale_factor,
+                        t,
+                        cx,
+                    ));
+                }
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .bg(rgb(soft_bg))
+                    .child(div().w(px(3.5)).rounded(px(2.0)).bg(rgb(accent)))
+                    .child(body)
+                    .into_any_element()
+            }
+            RichNode::Details {
+                summary,
+                body_lines,
+            } => {
+                let is_open = self.expanded_details.contains(&(ix, node_idx));
+                self.preview_text_cursor += summary.len();
+                for l in body_lines {
+                    self.preview_text_cursor += 1 + l.len();
+                }
+                let uid = (ix << 6) ^ node_idx;
+                let mut card = div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .bg(rgb(t.bg_elevated))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(("details-toggle", uid))
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .bg(rgb(t.bg_code_header))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.bg_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                if !this.expanded_details.remove(&(ix, node_idx)) {
+                                    this.expanded_details.insert((ix, node_idx));
+                                }
+                                let blk = this.rich_block_for(ix);
+                                let w = this.last_preview_content_w;
+                                let _ = this.maybe_sync_rich_block_height(ix, &blk, w);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.accent_bar))
+                                    .child(if is_open { "▾" } else { "▸" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_primary))
+                                    .child(summary.clone()),
+                            ),
+                    );
+                if is_open {
+                    let body_text = body_lines.join("\n");
+                    card = card
+                        .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .text_size(px(tm.body_size()))
+                                .line_height(px(tm.body_line_h()))
+                                .text_color(rgb(t.text_secondary))
+                                .child(body_text),
+                        );
+                }
+                card.into_any_element()
+            }
+            RichNode::Frontmatter { entries } => {
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.preview_text_cursor += 1;
+                    }
+                    self.preview_text_cursor += k.len() + 2 + v.len();
+                }
+                let mut rows_wrap = div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0));
+                for (k, v) in entries {
+                    rows_wrap = rows_wrap.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(t.bg_canvas))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.accent_bar))
+                                    .child(k.clone()),
+                            )
+                            .child(div().text_color(rgb(t.text_primary)).child(v.clone())),
+                    );
+                }
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .bg(rgb(t.bg_elevated))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(26.0))
+                            .px(px(12.0))
+                            .bg(rgb(t.bg_code_header))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text_secondary))
+                                    .child("YAML Frontmatter · 文档元信息"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(t.text_muted))
+                                    .child(format!("{} 项属性", entries.len())),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    .child(rows_wrap)
+                    .into_any_element()
+            }
+            RichNode::FootnoteDef { label, content } => {
+                self.preview_text_cursor += label.len() + 5;
+                let (q_size, q_lh) = tm.quote_metrics();
+                let body_el = self.render_inline_items(
+                    ix,
+                    (node_idx << 4) ^ 9,
+                    content,
+                    q_size,
+                    q_lh,
+                    body_weight,
+                    t.text_secondary,
+                    scale_factor,
+                    t,
+                    cx,
+                );
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(t.bg_elevated))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(rgb(t.accent_soft_bg))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_bar))
+                            .flex_shrink_0()
+                            .child(format!("[^{label}]")),
+                    )
+                    .child(div().flex_1().min_w_0().child(body_el))
+                    .into_any_element()
+            }
+            RichNode::Mermaid { code } => {
+                self.preview_text_cursor += code.len();
+                let is_dark = self.dark;
+                self.ensure_mermaid(ix, code.clone(), scale_factor, is_dark, cx);
+                let key = crate::mermaid::mermaid_key(code, scale_factor, is_dark);
+                let entry = self.formulas.get(&key).cloned();
+                let err = self.formula_errors.get(&key).cloned();
+                let copy_code = code.clone();
+                let copy_uid = (ix << 5) ^ node_idx;
+
+                let stage: AnyElement = if let Some(entry) = entry {
+                    let max_w = (self.last_preview_content_w - 28.0).max(200.0);
+                    let scale = if entry.logical_w > max_w {
+                        max_w / entry.logical_w.max(1.0)
+                    } else {
+                        1.0
+                    };
+                    div()
+                        .w_full()
+                        .py(px(10.0))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(entry.image)
+                                .w(px(entry.logical_w * scale))
+                                .h(px(entry.logical_h * scale)),
+                        )
+                        .into_any_element()
+                } else if let Some(err_msg) = err {
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.amber))
+                                .child(format!("Mermaid 降级源码展示：{err_msg}")),
+                        )
+                        .child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(t.bg_code_card))
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.text_secondary))
+                                .child(code.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .h(px(110.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.text_muted))
+                        .child("正在以纯 Rust + Typst 矢量管线渲染 Mermaid 图表…")
+                        .into_any_element()
+                };
+
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .bg(rgb(t.bg_math_card))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .bg(rgb(t.bg_code_header))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.emerald)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.emerald))
+                                            .child("Mermaid · 原生矢量图"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("copy-mmd", copy_uid))
+                                    .h(px(20.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(t.bg_elevated))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(t.text_secondary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_code.clone(),
+                                            ));
+                                            this.show_toast("✓ 已复制 Mermaid 源码", false);
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child("复制源码"),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))
+                    .child(stage)
+                    .into_any_element()
             }
             RichNode::Rule => {
                 self.preview_text_cursor += 3;

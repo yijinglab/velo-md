@@ -23,6 +23,7 @@ mod palette;
 mod selection;
 mod settings_ui;
 mod sidebar;
+mod table_editor;
 mod tabs;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ mod tests;
 pub(crate) use helpers::load_window_rgba_icon;
 use helpers::*;
 use palette::*;
+use table_editor::*;
 use tabs::*;
 
 use std::cell::{Cell, RefCell};
@@ -576,6 +578,11 @@ pub struct EditorView {
     ws_search_gen: u64,
     ws_search_loading: bool,
     ws_search_result: crate::workspace_search::WorkspaceSearchResult,
+    /// 可交互 `<details>` 折叠块展开状态集合 `(block_ix, node_idx)`。
+    expanded_details: HashSet<(usize, usize)>,
+    /// 可视化表格编辑器弹窗状态与单元格输入框。
+    table_editor: Option<TableEditorState>,
+    table_cell_input: Entity<TextareaState>,
 }
 
 
@@ -979,6 +986,7 @@ impl Render for EditorView {
         self.sync_active_tab_meta(cx);
         self.tick_autosave_if_needed(cx);
         self.sync_palette_input_in_render(window, cx);
+        self.sync_table_cell_input_in_render(window, cx);
         self.sync_window_title(window, cx);
         self.source_active_flag
             .set(self.view_mode == ViewMode::Source && self.active_block.is_some());
@@ -1150,6 +1158,8 @@ impl Render for EditorView {
 
         if self.palette_open {
             tree = tree.child(self.palette_modal_overlay(cx));
+        } else if let Some(tbl_modal) = self.table_editor_modal_overlay(cx) {
+            tree = tree.child(tbl_modal);
         } else if self.settings_open {
             tree = tree.child(self.settings_modal_overlay(cx));
         } else if let Some(modal) = self.formula_modal.as_ref() {

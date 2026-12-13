@@ -15,6 +15,7 @@ mod file_io;
 mod formatting;
 mod image_engine;
 mod markdown;
+mod mermaid;
 mod settings;
 mod stress_gen;
 mod syntax;

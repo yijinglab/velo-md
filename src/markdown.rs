@@ -27,6 +27,52 @@ pub enum SpanStyle {
     Code,
     CodeBlock,
     Task(bool),
+    Superscript,
+    Subscript,
+    FootnoteRef,
+}
+
+/// GitHub Alerts 语义提示框类型（`> [!NOTE]` 等）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    pub fn from_marker(marker: &str) -> Option<Self> {
+        match marker.trim().to_ascii_uppercase().as_str() {
+            "[!NOTE]" => Some(Self::Note),
+            "[!TIP]" => Some(Self::Tip),
+            "[!IMPORTANT]" => Some(Self::Important),
+            "[!WARNING]" => Some(Self::Warning),
+            "[!CAUTION]" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Note => "NOTE · 注意",
+            Self::Tip => "TIP · 提示",
+            Self::Important => "IMPORTANT · 重要",
+            Self::Warning => "WARNING · 警告",
+            Self::Caution => "CAUTION · 危险",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Note => "ℹ",
+            Self::Tip => "💡",
+            Self::Important => "★",
+            Self::Warning => "⚠",
+            Self::Caution => "⛔",
+        }
+    }
 }
 
 /// 一个块的渲染片段。
@@ -294,6 +340,29 @@ pub enum RichNode {
     Table {
         headers: Vec<Vec<InlineItem>>,
         rows: Vec<Vec<Vec<InlineItem>>>,
+    },
+    /// GitHub Alerts 五色语义提示块（`> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`）。
+    Alert {
+        kind: AlertKind,
+        lines: Vec<Vec<InlineItem>>,
+    },
+    /// `<details><summary>...</summary>...</details>` 可交互折叠块。
+    Details {
+        summary: String,
+        body_lines: Vec<String>,
+    },
+    /// 文档头部 YAML Frontmatter 结构化元信息卡片。
+    Frontmatter {
+        entries: Vec<(String, String)>,
+    },
+    /// 脚注定义块（`[^id]: 正文说明`）。
+    FootnoteDef {
+        label: String,
+        content: Vec<InlineItem>,
+    },
+    /// 原生 Mermaid 矢量图表块（```` ```mermaid ````）。
+    Mermaid {
+        code: String,
     },
     Rule,
 }
@@ -944,12 +1013,274 @@ fn extract_standalone_fenced_display_math(trimmed: &str) -> Option<String> {
     Some(inner_lines.join("\n").trim().to_owned())
 }
 
-/// 多行块级解析：完整支持标题、段落、引用、嵌套列表、任务框、围栏代码块、
-/// GFM 表格、水平分割线、行内/块级公式与 Windows/HTML 图片。
+/// 解析独立 YAML Frontmatter 块（首尾均为 `---`，内部包含至少一条 `key: value`）。
+fn extract_yaml_frontmatter_entries(trimmed: &str) -> Option<Vec<(String, String)>> {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    if lines.first()?.trim() != "---" || lines.last()?.trim() != "---" {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for raw in &lines[1..lines.len() - 1] {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some(colon) = l.find(':') {
+            let key = l[..colon].trim();
+            let val = l[colon + 1..].trim().trim_matches(['"', '\'']).to_owned();
+            let valid_key = !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+            if valid_key {
+                entries.push((key.to_owned(), val));
+                continue;
+            }
+        }
+        // 支持 YAML 列表项续行（如 `  - rust`）附加到上一个键
+        if let Some(item) = l.strip_prefix("- ") {
+            if let Some(last) = entries.last_mut() {
+                if !last.1.is_empty() {
+                    last.1.push_str(", ");
+                }
+                last.1.push_str(item.trim().trim_matches(['"', '\'']));
+                continue;
+            }
+        }
+        return None;
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+/// 解析独立 `<details><summary>...</summary>...</details>` 折叠块。
+fn extract_details_block(trimmed: &str) -> Option<(String, Vec<String>)> {
+    let low = trimmed.to_ascii_lowercase();
+    if !low.starts_with("<details") || !low.ends_with("</details>") {
+        return None;
+    }
+    let open_end = trimmed.find('>')?;
+    let close_start = low.rfind("</details>")?;
+    if open_end + 1 > close_start {
+        return None;
+    }
+    let inner = &trimmed[open_end + 1..close_start];
+    let inner_low = inner.to_ascii_lowercase();
+    let (summary, body_str) = if let (Some(s_open), Some(s_close)) =
+        (inner_low.find("<summary"), inner_low.find("</summary>"))
+    {
+        let s_tag_end = inner[s_open..].find('>').map(|o| s_open + o)?;
+        if s_tag_end + 1 <= s_close {
+            let sum = inner[s_tag_end + 1..s_close].trim().to_owned();
+            let rest = &inner[s_close + "</summary>".len()..];
+            (sum, rest)
+        } else {
+            ("展开详情".to_owned(), inner)
+        }
+    } else {
+        ("展开详情".to_owned(), inner)
+    };
+    let summary = if summary.is_empty() {
+        "展开详情".to_owned()
+    } else {
+        summary
+    };
+    let body_lines: Vec<String> = body_str
+        .trim()
+        .lines()
+        .map(|l| l.trim_end().to_owned())
+        .collect();
+    Some((summary, body_lines))
+}
+
+/// 识别独立脚注定义块（一行或多行 `[^label]: 正文`）。
+fn extract_footnote_defs(trimmed: &str) -> Option<Vec<(String, String)>> {
+    let mut defs: Vec<(String, String)> = Vec::new();
+    for line in trimmed.lines() {
+        if let Some(rest) = line.strip_prefix("[^") {
+            if let Some(close) = rest.find("]:") {
+                let label = rest[..close].trim();
+                if !label.is_empty() && !label.contains(char::is_whitespace) {
+                    let body = rest[close + 2..].trim().to_owned();
+                    defs.push((label.to_owned(), body));
+                    continue;
+                }
+            }
+        }
+        if !defs.is_empty() && (line.starts_with("  ") || line.starts_with('\t')) {
+            if let Some(last) = defs.last_mut() {
+                if !last.1.is_empty() {
+                    last.1.push(' ');
+                }
+                last.1.push_str(line.trim());
+                continue;
+            }
+        }
+        return None;
+    }
+    if defs.is_empty() {
+        None
+    } else {
+        Some(defs)
+    }
+}
+
+/// 若引用块首行以 `[!NOTE]` / `[!TIP]` 等 GitHub Alert 标记开头，则转换为 `RichNode::Alert`。
+fn quote_to_alert_or_quote(mut lines: Vec<Vec<InlineItem>>) -> RichNode {
+    if let Some(first_line) = lines.first_mut() {
+        if let Some(InlineItem::Text { text, .. }) = first_line.first_mut() {
+            let trimmed_start = text.trim_start();
+            if let Some(close_br) = trimmed_start.find(']') {
+                let candidate = &trimmed_start[..=close_br];
+                if let Some(kind) = AlertKind::from_marker(candidate) {
+                    let after = trimmed_start[close_br + 1..]
+                        .trim_start_matches([' ', '\t', '\n', '\r'])
+                        .to_owned();
+                    if after.is_empty() {
+                        first_line.remove(0);
+                    } else {
+                        *text = after;
+                    }
+                    if first_line.is_empty() {
+                        lines.remove(0);
+                    }
+                    return RichNode::Alert { kind, lines };
+                }
+            }
+        }
+    }
+    RichNode::Quote { lines }
+}
+
+/// 在行内普通文本段上展开 `[^id]` 脚注引用、`^上标^` 与单波浪 `~下标~`（保护 `~~删除线~~`）。
+fn expand_inline_extensions(items: Vec<InlineItem>) -> Vec<InlineItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let InlineItem::Text { text, style } = item else {
+            out.push(item);
+            continue;
+        };
+        if matches!(
+            style,
+            SpanStyle::Code
+                | SpanStyle::CodeBlock
+                | SpanStyle::Superscript
+                | SpanStyle::Subscript
+                | SpanStyle::FootnoteRef
+        ) || (!text.contains("[^") && !text.contains('^') && !text.contains('~'))
+        {
+            out.push(InlineItem::Text { text, style });
+            continue;
+        }
+
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        let mut seg_start = 0usize;
+        while i < bytes.len() {
+            // 1) `[^label]` 脚注上标引用
+            if bytes[i] == b'[' && i + 2 < bytes.len() && bytes[i + 1] == b'^' {
+                if let Some(rel_end) = text[i + 2..].find(']') {
+                    let label = &text[i + 2..i + 2 + rel_end];
+                    if !label.is_empty() && label.len() <= 24 && !label.contains(char::is_whitespace) {
+                        if i > seg_start {
+                            push_inline_text(&mut out, &text[seg_start..i], style);
+                        }
+                        push_inline_text(&mut out, &format!("[{label}]"), SpanStyle::FootnoteRef);
+                        i = i + 2 + rel_end + 1;
+                        seg_start = i;
+                        continue;
+                    }
+                }
+            }
+            // 2) `^sup^` 上标
+            if bytes[i] == b'^' && i + 2 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+                if let Some(rel_end) = text[i + 1..].find('^') {
+                    let inner = &text[i + 1..i + 1 + rel_end];
+                    if !inner.is_empty() && inner.len() <= 32 && !inner.contains('\n') {
+                        if i > seg_start {
+                            push_inline_text(&mut out, &text[seg_start..i], style);
+                        }
+                        push_inline_text(&mut out, inner, SpanStyle::Superscript);
+                        i = i + 1 + rel_end + 1;
+                        seg_start = i;
+                        continue;
+                    }
+                }
+            }
+            // 3) 单波浪 `~sub~` 下标（跳过 `~~`）
+            if bytes[i] == b'~'
+                && i + 2 < bytes.len()
+                && bytes[i + 1] != b'~'
+                && !bytes[i + 1].is_ascii_whitespace()
+            {
+                if let Some(rel_end) = text[i + 1..].find('~') {
+                    let end_pos = i + 1 + rel_end;
+                    let next_is_tilde = bytes.get(end_pos + 1).copied() == Some(b'~');
+                    let inner = &text[i + 1..end_pos];
+                    if !next_is_tilde && !inner.is_empty() && inner.len() <= 32 && !inner.contains('\n') {
+                        if i > seg_start {
+                            push_inline_text(&mut out, &text[seg_start..i], style);
+                        }
+                        push_inline_text(&mut out, inner, SpanStyle::Subscript);
+                        i = end_pos + 1;
+                        seg_start = i;
+                        continue;
+                    }
+                }
+            }
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            i += ch_len;
+        }
+        if seg_start < text.len() {
+            push_inline_text(&mut out, &text[seg_start..], style);
+        }
+    }
+    out
+}
+
+/// 多行块级解析：完整支持标题、段落、引用、GitHub Alerts、YAML Frontmatter、`<details>` 折叠块、
+/// 脚注定义与引用、上下标、嵌套列表、任务框、围栏代码块、Mermaid 图表、GFM 表格、公式与图片。
 pub fn parse_rich_block(text: &str) -> RichBlock {
     let trimmed = text.trim_end_matches(&['\n', '\r'][..]);
     if trimmed.trim().is_empty() {
         return RichBlock::default();
+    }
+
+    if let Some(entries) = extract_yaml_frontmatter_entries(trimmed) {
+        return RichBlock {
+            nodes: vec![RichNode::Frontmatter { entries }],
+        };
+    }
+
+    if let Some((summary, body_lines)) = extract_details_block(trimmed) {
+        return RichBlock {
+            nodes: vec![RichNode::Details {
+                summary,
+                body_lines,
+            }],
+        };
+    }
+
+    if let Some(defs) = extract_footnote_defs(trimmed) {
+        let mut nodes = Vec::with_capacity(defs.len());
+        for (label, body) in defs {
+            let parsed = parse_rich_block(&body);
+            let content = match parsed.nodes.into_iter().next() {
+                Some(RichNode::Paragraph { content }) => content,
+                _ => vec![InlineItem::Text {
+                    text: body,
+                    style: SpanStyle::Text,
+                }],
+            };
+            nodes.push(RichNode::FootnoteDef { label, content });
+        }
+        return RichBlock { nodes };
     }
 
     if let Some(latex) = extract_standalone_fenced_display_math(trimmed) {
@@ -980,6 +1311,8 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
     let mut current_item: Option<RichListItem> = None;
     let mut task_ordinal: usize = 0;
     let mut table: Option<TableBuilder> = None;
+    let mut html_sup_depth: usize = 0;
+    let mut html_sub_depth: usize = 0;
 
     for ev in Parser::new_ext(&normalized, opts) {
         match ev {
@@ -1070,6 +1403,10 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                                 if !latex.is_empty() {
                                     nodes.push(RichNode::DisplayMath { latex });
                                 }
+                            } else if lang.trim().eq_ignore_ascii_case("mermaid") {
+                                nodes.push(RichNode::Mermaid {
+                                    code: body.trim_end_matches('\n').to_string(),
+                                });
                             } else {
                                 nodes.push(RichNode::CodeBlock {
                                     lang,
@@ -1099,9 +1436,7 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                             quote_lines.push(std::mem::take(&mut inline_buf));
                         }
                         if quote_depth == 0 && !quote_lines.is_empty() {
-                            nodes.push(RichNode::Quote {
-                                lines: std::mem::take(&mut quote_lines),
-                            });
+                            nodes.push(quote_to_alert_or_quote(std::mem::take(&mut quote_lines)));
                         }
                     }
                     Tag::Item => {
@@ -1204,7 +1539,13 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                 } else if let Some((_, alt)) = active_image.as_mut() {
                     alt.push_str(&s);
                 } else {
-                    let style = style_of(&stack);
+                    let style = if html_sup_depth > 0 {
+                        SpanStyle::Superscript
+                    } else if html_sub_depth > 0 {
+                        SpanStyle::Subscript
+                    } else {
+                        style_of(&stack)
+                    };
                     let target = if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
                         &mut tb.current_cell
                     } else if let Some(item) = current_item.as_mut() {
@@ -1230,6 +1571,20 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
                 }
             }
             Event::Html(h) | Event::InlineHtml(h) => {
+                let h_low = h.trim().to_ascii_lowercase();
+                if h_low == "<sup>" || h_low.starts_with("<sup ") {
+                    html_sup_depth += 1;
+                    continue;
+                } else if h_low == "</sup>" {
+                    html_sup_depth = html_sup_depth.saturating_sub(1);
+                    continue;
+                } else if h_low == "<sub>" || h_low.starts_with("<sub ") {
+                    html_sub_depth += 1;
+                    continue;
+                } else if h_low == "</sub>" {
+                    html_sub_depth = html_sub_depth.saturating_sub(1);
+                    continue;
+                }
                 if let Some((src, alt, width_hint)) = parse_html_img_tag(&h) {
                     if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
                         tb.current_cell.push(InlineItem::Image {
@@ -1385,7 +1740,44 @@ pub fn parse_rich_block(text: &str) -> RichBlock {
         }
     }
     if !quote_lines.is_empty() {
-        nodes.push(RichNode::Quote { lines: quote_lines });
+        nodes.push(quote_to_alert_or_quote(quote_lines));
+    }
+
+    // 统一对各节点的行内流展开脚注引用 `[^id]` 与上下标 `^sup^`/`~sub~`。
+    for node in &mut nodes {
+        match node {
+            RichNode::Heading { content, .. }
+            | RichNode::Paragraph { content }
+            | RichNode::FootnoteDef { content, .. } => {
+                let taken = std::mem::take(content);
+                *content = expand_inline_extensions(taken);
+            }
+            RichNode::Quote { lines } | RichNode::Alert { lines, .. } => {
+                for l in lines {
+                    let taken = std::mem::take(l);
+                    *l = expand_inline_extensions(taken);
+                }
+            }
+            RichNode::List { items } => {
+                for it in items {
+                    let taken = std::mem::take(&mut it.content);
+                    it.content = expand_inline_extensions(taken);
+                }
+            }
+            RichNode::Table { headers, rows } => {
+                for c in headers {
+                    let taken = std::mem::take(c);
+                    *c = expand_inline_extensions(taken);
+                }
+                for r in rows {
+                    for c in r {
+                        let taken = std::mem::take(c);
+                        *c = expand_inline_extensions(taken);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     RichBlock { nodes }
@@ -2524,6 +2916,56 @@ mod tests {
         assert!(matches!(
             with_blank.nodes.as_slice(),
             [RichNode::DisplayMath { latex }] if latex == "a = 1\n\nb = 2"
+        ));
+    }
+
+    #[test]
+    fn parses_github_alerts_frontmatter_details_footnotes_scripts_and_mermaid() {
+        let alert = parse_rich_block("> [!WARNING]\n> 注意原子落盘与外部冲突保护");
+        assert!(matches!(
+            alert.nodes.as_slice(),
+            [RichNode::Alert { kind: AlertKind::Warning, lines }] if !lines.is_empty()
+        ));
+
+        let fm = parse_rich_block("---\ntitle: \"Velo-MD 架构\"\nauthor: yijinglab\ntags:\n  - rust\n  - gpui\n---");
+        match fm.nodes.as_slice() {
+            [RichNode::Frontmatter { entries }] => {
+                assert_eq!(entries.len(), 3);
+                assert_eq!(entries[0], ("title".to_owned(), "Velo-MD 架构".to_owned()));
+                assert_eq!(entries[2].1, "rust, gpui");
+            }
+            other => panic!("expected frontmatter, got {other:?}"),
+        }
+
+        let details = parse_rich_block("<details>\n<summary>展开性能细节</summary>\n\n50MB 48ms\n</details>");
+        match details.nodes.as_slice() {
+            [RichNode::Details { summary, body_lines }] => {
+                assert_eq!(summary, "展开性能细节");
+                assert!(body_lines.iter().any(|l| l.contains("50MB")));
+            }
+            other => panic!("expected details, got {other:?}"),
+        }
+
+        let fdef = parse_rich_block("[^1]: 参考 Typst 0.13 官方文档");
+        assert!(matches!(
+            fdef.nodes.as_slice(),
+            [RichNode::FootnoteDef { label, .. }] if label == "1"
+        ));
+
+        let scripts = parse_rich_block("H<sub>2</sub>O 与 x^2^ 和 CO~2~ 参考[^1]");
+        match scripts.nodes.as_slice() {
+            [RichNode::Paragraph { content }] => {
+                assert!(content.iter().any(|i| matches!(i, InlineItem::Text { text, style: SpanStyle::Subscript } if text == "2")));
+                assert!(content.iter().any(|i| matches!(i, InlineItem::Text { text, style: SpanStyle::Superscript } if text == "2")));
+                assert!(content.iter().any(|i| matches!(i, InlineItem::Text { text, style: SpanStyle::FootnoteRef } if text == "[1]")));
+            }
+            other => panic!("expected paragraph with scripts/footnote, got {other:?}"),
+        }
+
+        let mmd = parse_rich_block("```mermaid\nflowchart LR\n  A --> B\n```");
+        assert!(matches!(
+            mmd.nodes.as_slice(),
+            [RichNode::Mermaid { code }] if code.contains("flowchart LR")
         ));
     }
 }

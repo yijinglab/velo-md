@@ -539,6 +539,99 @@ pub fn lookup_cached(
     Some(formula)
 }
 
+/// 通用 Typst 片段缓存键（供 Mermaid 矢量图等复用全局 `OnceLock` 字体册与 BGRA 管线）。
+pub fn snippet_key(cache_tag: &str, content: &str, scale: f32, is_dark: bool) -> u64 {
+    let mut tagged = String::with_capacity(cache_tag.len() + content.len() + 1);
+    tagged.push_str(cache_tag);
+    tagged.push('\0');
+    tagged.push_str(content);
+    cache_key(
+        crate::markdown::math_hash(&tagged, true, scale.to_bits()),
+        is_dark,
+    )
+}
+
+/// 同步快路径查询通用 Typst 片段缓存。
+pub fn lookup_snippet_cached(
+    cache_tag: &str,
+    content: &str,
+    scale: f32,
+    is_dark: bool,
+) -> Option<RenderedFormula> {
+    if !scale.is_finite() || scale <= 0.0 || scale > 16.0 {
+        return None;
+    }
+    let key = snippet_key(cache_tag, content, scale, is_dark);
+    let started = std::time::Instant::now();
+    let mut cache = cache().lock();
+    let hit = cache.get(&key)?;
+    let mut item = (**hit).clone();
+    item.cache_hit = true;
+    item.compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Some(item)
+}
+
+/// 渲染任意已拼装好的 Typst 页面源码（如 Mermaid 矢量图表），复用 `OnceLock` 字体单例、
+/// `scale * 2.0` 超采样、BGRA 转换、全局 LRU 与 `comemo::evict(32)`。
+pub fn render_typst_snippet(
+    cache_tag: &str,
+    cache_content: &str,
+    typst_source: &str,
+    scale: f32,
+    is_dark: bool,
+) -> Result<RenderedFormula, String> {
+    if !scale.is_finite() || scale <= 0.0 || scale > 16.0 {
+        return Err(format!("非法缩放系数: {scale}"));
+    }
+    let key = snippet_key(cache_tag, cache_content, scale, is_dark);
+    let started = std::time::Instant::now();
+    {
+        let mut cache = cache().lock();
+        if let Some(hit) = cache.get(&key) {
+            let mut item = (**hit).clone();
+            item.cache_hit = true;
+            item.compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(item);
+        }
+    }
+
+    let mut rendered = render_typst(typst_source, scale * 2.0)?;
+    rendered.compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+    rendered.cache_hit = false;
+    comemo::evict(32);
+
+    let _ = cache().lock().put(key, Arc::new(rendered.clone()));
+    Ok(rendered)
+}
+
+/// 将完整 Typst 源码编译为 `PagedDocument`（复用全局 `OnceLock` 字体册，供 PDF 导出与矢量预览共用）。
+pub fn compile_typst_document(source_text: &str) -> Result<PagedDocument, String> {
+    let resources = shared();
+    let source = Source::new(resources.main_id, source_text.to_owned());
+    let world = FormulaWorld {
+        resources,
+        main: resources.main_id,
+        source,
+    };
+
+    let warned = typst::compile::<PagedDocument>(&world);
+    let doc = warned.output.map_err(|errors| {
+        if errors.is_empty() {
+            return "Typst 编译失败（无诊断信息）".to_owned();
+        }
+        let mut message = String::new();
+        for (i, diagnostic) in errors.iter().enumerate() {
+            if i > 0 {
+                message.push_str("; ");
+            }
+            message.push_str(&diagnostic.message);
+        }
+        message
+    })?;
+    comemo::evict(32);
+    Ok(doc)
+}
+
 /// 当前 LRU 缓存已驻留的公式纹理数，供状态栏与侧栏遥测使用。
 pub fn cached_count() -> usize {
     cache().lock().len()

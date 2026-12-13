@@ -40,6 +40,74 @@ use super::*;
 impl EditorView {
     // ------------------------------------------------------------ 公式异步引擎与 2x 灯箱
 
+    /// 异步调度原生 Mermaid 矢量图表渲染（复用全局 `OnceLock` Typst 引擎与 `formulas` 视图缓存）。
+    pub(super) fn ensure_mermaid(
+        &mut self,
+        block_ix: usize,
+        code: String,
+        scale_factor: f32,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if code.trim().is_empty() {
+            return;
+        }
+        let key = crate::mermaid::mermaid_key(&code, scale_factor, is_dark);
+        if self.formulas.contains_key(&key)
+            || self.formula_errors.contains_key(&key)
+            || self.pending.contains(&key)
+        {
+            return;
+        }
+        if let Some(hit) = crate::mermaid::lookup_cached(&code, scale_factor, is_dark) {
+            if let Some(entry) = to_formula_entry(&hit, scale_factor, true) {
+                self.insert_formula_entry(key, entry.clone());
+                self.maybe_expand_math_block_height(block_ix, entry.logical_h + 44.0);
+                return;
+            }
+        }
+        if self.is_canvas_scrollbar_dragging() || self.pending.len() >= MAX_IN_FLIGHT_FORMULAS {
+            return;
+        }
+        self.pending.insert(key);
+        let executor = cx.background_executor().clone();
+        let visible_window = self.visible_window.clone();
+        cx.spawn(async move |this, cx| {
+            let rendered = executor
+                .spawn(async move {
+                    let v_start = visible_window.0.load(Ordering::Relaxed);
+                    let v_end = visible_window.1.load(Ordering::Relaxed);
+                    let near = block_ix >= v_start.saturating_sub(24)
+                        && block_ix <= v_end.saturating_add(24);
+                    if !near {
+                        return None;
+                    }
+                    Some(crate::mermaid::render_mermaid(&code, scale_factor, is_dark))
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.pending.remove(&key);
+                match rendered {
+                    None => {}
+                    Some(Ok(formula)) => {
+                        if let Some(entry) = to_formula_entry(&formula, scale_factor, true) {
+                            let h = entry.logical_h + 44.0;
+                            this.insert_formula_entry(key, entry);
+                            this.maybe_expand_math_block_height(block_ix, h);
+                        }
+                    }
+                    Some(Err(err)) => {
+                        this.formula_errors.insert(key, err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 同步查缓存 -> 未命中则按并发上限异步派发到 `background_executor`。
     pub(super) fn ensure_formula(
         &mut self,

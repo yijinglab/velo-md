@@ -67,6 +67,9 @@ impl EditorView {
             TextareaState::new(window, cx)
                 .placeholder("输入命令、标题、文件名，或按 Tab 切换跨文件全文搜索…")
         });
+        let table_cell_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("编辑当前单元格内容（支持行内 Markdown 与 $公式$）…")
+        });
         let settings_inputs = build_settings_inputs(&app_settings, window, cx);
         let initial_bed_tab = match app_settings.image_bed_provider {
             ImageBedProvider::TencentCos => 1,
@@ -203,6 +206,9 @@ impl EditorView {
             ws_search_gen: 0,
             ws_search_loading: false,
             ws_search_result: crate::workspace_search::WorkspaceSearchResult::default(),
+            expanded_details: HashSet::new(),
+            table_editor: None,
+            table_cell_input,
         };
         view.refresh_disk_stamp_from_active();
         view.sync_active_tab_meta(cx);
@@ -1403,6 +1409,8 @@ impl EditorView {
         self.welcome = false;
         self.formula_modal = None;
         self.image_modal = None;
+        self.table_editor = None;
+        self.expanded_details.clear();
         self.pending_action = None;
         self.allow_close_without_prompt = false;
         self.open_menu = None;
