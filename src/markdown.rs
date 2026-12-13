@@ -760,10 +760,10 @@ pub fn collect_block_images<'a>(block: &'a RichBlock, out: &mut Vec<(&'a str, Op
             RichNode::Image {
                 src, width_hint, ..
             } => out.push((src.as_str(), *width_hint)),
-            RichNode::Heading { content, .. } | RichNode::Paragraph { content } => {
-                collect_inline(content, out)
-            }
-            RichNode::Quote { lines } => {
+            RichNode::Heading { content, .. }
+            | RichNode::Paragraph { content }
+            | RichNode::FootnoteDef { content, .. } => collect_inline(content, out),
+            RichNode::Quote { lines } | RichNode::Alert { lines, .. } => {
                 for line in lines {
                     collect_inline(line, out);
                 }
@@ -783,7 +783,12 @@ pub fn collect_block_images<'a>(block: &'a RichBlock, out: &mut Vec<(&'a str, Op
                     }
                 }
             }
-            RichNode::CodeBlock { .. } | RichNode::DisplayMath { .. } | RichNode::Rule => {}
+            RichNode::CodeBlock { .. }
+            | RichNode::DisplayMath { .. }
+            | RichNode::Details { .. }
+            | RichNode::Frontmatter { .. }
+            | RichNode::Mermaid { .. }
+            | RichNode::Rule => {}
         }
     }
 }
