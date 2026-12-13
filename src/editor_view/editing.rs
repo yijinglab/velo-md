@@ -86,9 +86,14 @@ impl EditorView {
             let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
             let disp_h = self.display_height_for(ix, base_h);
             let lines = text.split('\n').count().max(1);
-            ((lines as f32) * 21.0 + 124.0)
-                .clamp(172.0, 650.0)
-                .max(disp_h.min(650.0))
+            let math_extra = if first_latex_in_text(&text).is_some() {
+                46.0
+            } else {
+                0.0
+            };
+            ((lines as f32) * 21.0 + 62.0 + math_extra)
+                .clamp(94.0, 680.0)
+                .max(disp_h.min(680.0))
         };
 
         let placeholder = if self.view_mode == ViewMode::Source {
@@ -840,11 +845,16 @@ impl EditorView {
                 .1
         } else {
             let lines = text.split('\n').count().max(1);
-            let base_h = self.base_heights.get(ix).copied().unwrap_or(172.0);
+            let base_h = self.base_heights.get(ix).copied().unwrap_or(96.0);
             let disp_h = self.display_height_for(ix, base_h);
-            ((lines as f32) * 21.0 + 124.0)
-                .clamp(172.0, 650.0)
-                .max(disp_h.min(650.0))
+            let math_extra = if first_latex_in_text(text).is_some() {
+                46.0
+            } else {
+                0.0
+            };
+            ((lines as f32) * 21.0 + 62.0 + math_extra)
+                .clamp(94.0, 680.0)
+                .max(disp_h.min(680.0))
         };
         self.set_item_height(ix, active_h);
     }
@@ -1110,7 +1120,7 @@ impl EditorView {
         self.sync_active_draft_history(cx);
         self.sync_fence_completion_popup(cx);
 
-        // 检查是否触发了语言补全浮层或自动闭合
+        // 检查是否触发了语言补全浮层、围栏自动闭合、或智能表格展开/列表续写
         let override_lang = self
             .fence_popup
             .as_ref()
@@ -1119,6 +1129,7 @@ impl EditorView {
 
         let Some((next_text, next_cursor)) =
             compute_auto_close_on_enter(&text, sel.start, override_lang)
+                .or_else(|| compute_smart_enter_edit(&text, sel.start))
         else {
             return false;
         };
@@ -1140,6 +1151,180 @@ impl EditorView {
         let handle = self.input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         cx.notify();
+        true
+    }
+
+    /// `Tab` / `Shift+Tab`：优先确认代码语言补全浮层，否则对列表/任务行执行 2 空格缩进/反缩进。
+    pub(super) fn try_handle_active_tab(
+        &mut self,
+        outdent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !outdent && self.try_confirm_fence_popup(window, cx) {
+            return true;
+        }
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing || sel.start != sel.end {
+            return false;
+        }
+        let Some((next_text, next_cursor)) = compute_list_indent_edit(&text, sel.start, outdent)
+        else {
+            return false;
+        };
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        self.sync_active_draft_history(cx);
+        self.input.update(cx, |state, cx| {
+            state.set_value(next_text.clone(), &mut *window, cx);
+            state.set_selected_range(next_cursor..next_cursor, cx);
+        });
+        self.record_active_discrete_step(next_text.clone(), next_cursor);
+        self.update_active_row_height_for_text(ix, &next_text);
+        cx.notify();
+        true
+    }
+
+    /// 智能括号/引号/公式/行内标记配对与选区包裹。
+    pub(super) fn try_handle_active_auto_pair(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ch = match (key, shift) {
+            ("(", _) | ("9", true) => '(',
+            (")", _) | ("0", true) => ')',
+            ("[", false) => '[',
+            ("{", _) | ("[", true) => '{',
+            ("]", false) => ']',
+            ("}", _) | ("]", true) => '}',
+            ("\"", _) | ("'", true) => '"',
+            ("`", false) => '`',
+            ("~", _) | ("`", true) => '~',
+            ("$", _) | ("4", true) => '$',
+            ("*", _) | ("8", true) => '*',
+            _ => return false,
+        };
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing {
+            return false;
+        }
+        let Some((next_text, ns, ne)) = compute_auto_pair_edit(&text, sel, ch) else {
+            return false;
+        };
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        self.sync_active_draft_history(cx);
+        self.input.update(cx, |state, cx| {
+            state.set_value(next_text.clone(), &mut *window, cx);
+            state.set_selected_range(ns..ne, cx);
+        });
+        self.record_active_discrete_step(next_text.clone(), ne);
+        self.update_active_row_height_for_text(ix, &next_text);
+        cx.notify();
+        true
+    }
+
+    /// 空自动配对内按 `Backspace` 一键成对删除。
+    pub(super) fn try_handle_active_smart_backspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing || sel.start != sel.end {
+            return false;
+        }
+        let Some((next_text, next_cursor)) = compute_smart_backspace_pair(&text, sel.start) else {
+            return false;
+        };
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        self.sync_active_draft_history(cx);
+        self.input.update(cx, |state, cx| {
+            state.set_value(next_text.clone(), &mut *window, cx);
+            state.set_selected_range(next_cursor..next_cursor, cx);
+        });
+        self.record_active_discrete_step(next_text.clone(), next_cursor);
+        self.update_active_row_height_for_text(ix, &next_text);
+        cx.notify();
+        true
+    }
+
+    /// `Alt + Up` / `Alt + Down` 上下整块移动（支持预览态与编辑态，带完整原子撤销）。
+    pub(super) fn move_block_vertical(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.welcome || self.doc.block_count() < 2 {
+            return false;
+        }
+        let was_active = self.active_block.is_some();
+        let saved_cursor = if was_active {
+            Some(self.input.read(cx).cursor())
+        } else {
+            None
+        };
+        let Some(ix) = self.active_block.or(self.selected_block) else {
+            return false;
+        };
+        if was_active {
+            self.commit_active_block(None, cx);
+        }
+        let Some(new_ix) = self.doc.swap_adjacent_blocks(ix, delta) else {
+            if was_active && ix < self.doc.block_count() {
+                self.activate_block_with_cursor(ix, saved_cursor, window, cx);
+            }
+            return false;
+        };
+        self.parsed_cache.clear();
+        self.refresh_headings();
+        self.rebuild_all_heights();
+        self.selected_block = Some(new_ix);
+        self.scroll_handle
+            .scroll_to_item(new_ix, ScrollStrategy::Center);
+        if was_active {
+            self.activate_block_with_cursor(new_ix, saved_cursor, window, cx);
+        } else {
+            cx.notify();
+        }
         true
     }
 
@@ -1363,8 +1548,17 @@ impl EditorView {
             return;
         }
 
-        // Alt + 助记字母快速展开一级菜单（Windows 成熟桌面软件体验）。
+        // Alt + Up / Down 上下移动当前块；Alt + 助记字母快速展开一级菜单。
         if m.alt && !cmd {
+            if !m.shift && key == "up" {
+                if self.move_block_vertical(-1, window, cx) {
+                    return;
+                }
+            } else if !m.shift && key == "down" {
+                if self.move_block_vertical(1, window, cx) {
+                    return;
+                }
+            }
             let menu = match (key, m.shift) {
                 ("f", false) => Some(MenuId::File),
                 ("e", false) => Some(MenuId::Edit),

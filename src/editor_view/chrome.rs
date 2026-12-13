@@ -1141,6 +1141,16 @@ impl EditorView {
                     ))
                     .child(self.menu_section_header("导出", t))
                     .child(self.menu_item_row(
+                        119,
+                        "导出为矢量 PDF (.pdf)...".to_owned(),
+                        "Typst",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| this.export_pdf_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
                         108,
                         "导出为 HTML (.html)...".to_owned(),
                         "",

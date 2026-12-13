@@ -935,6 +935,49 @@ impl Document {
         Some(edit)
     }
 
+    /// 原子交换相邻两块的位置（`delta = -1` 上移，`delta = 1` 下移），纳入 2048 步撤销栈。
+    pub fn swap_adjacent_blocks(&mut self, ix: usize, delta: isize) -> Option<usize> {
+        let count = self.blocks.len();
+        if count < 2 || ix >= count {
+            return None;
+        }
+        let target = ix as isize + delta;
+        if target < 0 || target as usize >= count {
+            return None;
+        }
+        let other = target as usize;
+        let first = ix.min(other);
+        let second = ix.max(other);
+        // 仅支持紧邻两块交换（保留块尾换行分隔符以防合并成单块）
+        if second != first + 1 {
+            return None;
+        }
+        let a_body = self.edit_text(first);
+        let b_body = self.edit_text(second);
+        let first_range = *self.blocks.get(first)?;
+        let second_range = *self.blocks.get(second)?;
+        let old_text = self
+            .rope
+            .byte_slice(first_range.start..second_range.end)
+            .to_string();
+        let second_raw = self.block_text(second);
+        let tail_sep = &second_raw[second_raw.trim_end_matches(&['\n', '\r'][..]).len()..];
+        let combined = format!("{b_body}\n\n{a_body}{tail_sep}");
+        let edit = self.replace_span(first, 2, &combined)?;
+        let had_redo = self.history.can_redo();
+        if old_text != combined {
+            self.history.push(EditRecord {
+                index: first,
+                old_text,
+                new_text: combined,
+                old_count: 2,
+                new_count: edit.new_blocks,
+            });
+            self.bump_revision(had_redo);
+        }
+        Some(other)
+    }
+
     /// 单趟为全文估算预览行高（GUI 打开文档时调用一次，不影响 `--headless-bench`）。
     ///
     /// 无换行超长硬切块（如 Base64）返回固定摘要高度；超长多行表格/列表与围栏代码块按实际内容估算。
@@ -2784,6 +2827,25 @@ msf5 >\n\
         assert_eq!(doc.edit_text(1), "新增段落");
         assert!(doc.redo());
         assert_eq!(doc.edit_text(1), "新增段落！");
+    }
+
+    #[test]
+    fn swap_adjacent_blocks_moves_up_down_and_undoes_cleanly() {
+        let mut doc = Document::from_bytes("第一段\n\n第二段\n\n第三段\n\n".as_bytes());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.swap_adjacent_blocks(1, -1), Some(0));
+        assert_eq!(doc.edit_text(0), "第二段");
+        assert_eq!(doc.edit_text(1), "第一段");
+        assert_eq!(doc.edit_text(2), "第三段");
+
+        assert_eq!(doc.swap_adjacent_blocks(0, 1), Some(1));
+        assert_eq!(doc.edit_text(0), "第一段");
+        assert_eq!(doc.edit_text(1), "第二段");
+
+        assert!(doc.undo());
+        assert_eq!(doc.edit_text(0), "第二段");
+        assert!(doc.undo());
+        assert_eq!(doc.edit_text(0), "第一段");
     }
 }
 

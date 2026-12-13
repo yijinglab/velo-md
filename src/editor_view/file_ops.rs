@@ -623,6 +623,65 @@ impl EditorView {
         "velo-md-document".to_owned()
     }
 
+    pub(super) fn export_pdf_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if self.welcome {
+            return;
+        }
+        self.commit_active_block(Some(window), cx);
+        let stem = self.export_stem();
+        let picked = rfd::FileDialog::new()
+            .set_title("导出为原生矢量 PDF (Typst 引擎)")
+            .add_filter("PDF 文档", &["pdf"])
+            .set_file_name(format!("{stem}.pdf"))
+            .save_file();
+        let Some(out_path) = picked else {
+            return;
+        };
+        let raw_bytes = self.doc.rope.to_string().into_bytes();
+        let doc_path = self.doc.path().map(PathBuf::from);
+        let title = stem;
+        let out_name = out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("export.pdf")
+            .to_owned();
+        self.show_toast(format!("正在通过 Typst 引擎生成矢量 PDF：{out_name}…"), false);
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = executor
+                .spawn(async move {
+                    let mut snap = Document::from_bytes(&raw_bytes);
+                    snap.path = doc_path;
+                    crate::pdf_export::export_pdf(&snap, &out_path, &title)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(stats) => {
+                        this.show_toast(
+                            format!(
+                                "✓ 已导出矢量 PDF 至 {out_name}（{} 页 · {} · {:.0} ms）",
+                                stats.pages,
+                                format_compact_bytes(stats.bytes),
+                                stats.elapsed_ms
+                            ),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        this.show_toast(format!("导出 PDF 失败: {err}"), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn export_html_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         if self.welcome {

@@ -19,6 +19,7 @@ pulldown-cmark = { version = "0.12", default-features = false }
 # Typst 内存公式渲染管线（统一锁定同版本族）
 typst = "0.13"
 typst-render = "0.13"
+typst-pdf = "0.13"
 typst-assets = { version = "0.13", features = ["fonts"] }
 mitex = "0.2"
 comemo = "0.4"

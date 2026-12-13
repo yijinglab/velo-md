@@ -23,6 +23,7 @@ mod palette;
 mod selection;
 mod settings_ui;
 mod sidebar;
+mod smart_edit;
 mod table_editor;
 mod tabs;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod tests;
 pub(crate) use helpers::load_window_rgba_icon;
 use helpers::*;
 use palette::*;
+use smart_edit::*;
 use table_editor::*;
 use tabs::*;
 
@@ -1029,16 +1031,28 @@ impl Render for EditorView {
             }
         }
 
-        // 激活态编辑区实时按当前输入行数自适应撑高，防止多行源码或按 Enter 新增行被裁切。
+        // 激活态编辑区实时按当前输入行数自适应撑高，并在含公式时后台预编译实时公式预览条。
         if let Some(ix) = self.active_block {
             if ix < self.doc.block_count() {
+                let live_val = self.input.read(cx).value().to_string();
+                let live_latex = first_latex_in_text(&live_val);
+                if let Some(latex) = live_latex.as_ref() {
+                    self.ensure_formula(
+                        ix,
+                        latex.clone(),
+                        true,
+                        self.last_scale_factor,
+                        self.dark,
+                        false,
+                        cx,
+                    );
+                }
                 let cur_h = self
                     .item_sizes
                     .get(ix)
                     .map(|s| s.height.as_f32())
                     .unwrap_or(0.0);
                 let (desired_h, threshold) = if self.view_mode == ViewMode::Source {
-                    let live_val = self.input.read(cx).value();
                     let (_, row_h) = self.source_editor_and_row_height(
                         ix,
                         live_val.as_ref(),
@@ -1046,12 +1060,27 @@ impl Render for EditorView {
                     );
                     (row_h, 0.5)
                 } else {
-                    let live_lines = self.input.read(cx).value().split('\n').count().max(1);
+                    let live_lines = live_val.split('\n').count().max(1);
                     let base_h = self.base_heights.get(ix).copied().unwrap_or(38.0);
                     let disp_h = self.display_height_for(ix, base_h);
-                    let card_h = ((live_lines as f32) * 21.0 + 124.0)
-                        .clamp(172.0, 650.0)
-                        .max(disp_h.min(650.0));
+                    let math_extra = live_latex
+                        .as_ref()
+                        .map(|latex| {
+                            let key = typst_engine::formula_key(
+                                latex,
+                                true,
+                                self.last_scale_factor,
+                                self.dark,
+                            );
+                            self.formulas
+                                .get(&key)
+                                .map(|e| (e.logical_h + 26.0).clamp(42.0, 180.0))
+                                .unwrap_or(46.0)
+                        })
+                        .unwrap_or(0.0);
+                    let card_h = ((live_lines as f32) * 21.0 + 62.0 + math_extra)
+                        .clamp(94.0, 680.0)
+                        .max(disp_h.min(680.0));
                     (card_h, 2.0)
                 };
                 if (desired_h - cur_h).abs() > threshold {

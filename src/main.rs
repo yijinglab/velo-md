@@ -16,6 +16,7 @@ mod formatting;
 mod image_engine;
 mod markdown;
 mod mermaid;
+mod pdf_export;
 mod settings;
 mod stress_gen;
 mod syntax;

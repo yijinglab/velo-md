@@ -509,7 +509,7 @@ impl EditorView {
                 }
             }))
             .capture_action(cx.listener(|this, _action: &IndentInline, window, cx| {
-                if this.try_confirm_fence_popup(window, cx) {
+                if this.try_handle_active_tab(false, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -571,6 +571,30 @@ impl EditorView {
                         return;
                     }
                 }
+                if m.alt && !cmd && !m.shift {
+                    if key == "up" && this.move_block_vertical(-1, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if key == "down" && this.move_block_vertical(1, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if !cmd && !m.alt {
+                    if key == "tab" && this.try_handle_active_tab(m.shift, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !m.shift && key == "backspace" && this.try_handle_active_smart_backspace(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.try_handle_active_auto_pair(key, m.shift, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if !cmd && !m.alt && !m.shift {
                     let handled = match key {
                         "up" => {
@@ -584,7 +608,6 @@ impl EditorView {
                         "left" => this.try_cross_block_horizontal_move(-1, window, cx),
                         "right" => this.try_cross_block_horizontal_move(1, window, cx),
                         "enter" => this.try_handle_active_enter(window, cx),
-                        "tab" => this.try_confirm_fence_popup(window, cx),
                         "escape" => this.try_dismiss_fence_popup(cx),
                         _ => false,
                     };
@@ -826,7 +849,7 @@ impl EditorView {
         container.into_any_element()
     }
 
-    /// 渲染激活态源码编辑卡片：四角分区布局（左上：上方插块/删除/完成；右上：格式与大小信息；左下：下方插块）。
+    /// 渲染低阻力流式原地编辑块：紧贴正文排版高度、紧凑单行操作条（含 Alt+↑/↓ 块移位）+ 实时公式预览带。
     pub(super) fn render_active_block(
         &self,
         ix: usize,
@@ -840,18 +863,35 @@ impl EditorView {
         let live_lines = live_str.split('\n').count().max(1);
         let format_label = detect_block_format_label(live_str);
 
-        let base_h = self.base_heights.get(ix).copied().unwrap_or(172.0);
+        let live_latex = first_latex_in_text(live_str);
+        let live_math_preview: Option<(FormulaEntry, String)> = live_latex.as_ref().and_then(|latex| {
+            let key = typst_engine::formula_key(latex, true, self.last_scale_factor, self.dark);
+            self.formulas.get(&key).cloned().map(|e| (e, latex.clone()))
+        });
+        let live_math_err: Option<String> = live_latex.as_ref().and_then(|latex| {
+            let key = typst_engine::formula_key(latex, true, self.last_scale_factor, self.dark);
+            self.formula_errors.get(&key).cloned()
+        });
+        let math_preview_h = if let Some((ref entry, _)) = live_math_preview {
+            (entry.logical_h + 26.0).clamp(42.0, 180.0)
+        } else if live_latex.is_some() {
+            46.0
+        } else {
+            0.0
+        };
+
+        let base_h = self.base_heights.get(ix).copied().unwrap_or(96.0);
         let disp_h = self.display_height_for(ix, base_h);
         let cur_item_h = self
             .item_sizes
             .get(ix)
             .map(|s| s.height.as_f32())
             .unwrap_or(0.0);
-        let computed_h = ((live_lines as f32) * 21.0 + 124.0)
-            .clamp(172.0, 650.0)
-            .max(disp_h.min(650.0))
+        let computed_h = ((live_lines as f32) * 21.0 + 62.0 + math_preview_h)
+            .clamp(94.0, 680.0)
+            .max(disp_h.min(680.0))
             .max(cur_item_h);
-        let textarea_h = (computed_h - 94.0).max(76.0);
+        let textarea_h = (computed_h - 48.0 - math_preview_h).max(40.0);
 
         div()
             .id(("active-card", ix))
@@ -882,7 +922,7 @@ impl EditorView {
                 }
             }))
             .capture_action(cx.listener(|this, _action: &IndentInline, window, cx| {
-                if this.try_confirm_fence_popup(window, cx) {
+                if this.try_handle_active_tab(false, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -944,6 +984,30 @@ impl EditorView {
                         return;
                     }
                 }
+                if m.alt && !cmd && !m.shift {
+                    if key == "up" && this.move_block_vertical(-1, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if key == "down" && this.move_block_vertical(1, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if !cmd && !m.alt {
+                    if key == "tab" && this.try_handle_active_tab(m.shift, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !m.shift && key == "backspace" && this.try_handle_active_smart_backspace(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.try_handle_active_auto_pair(key, m.shift, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if !cmd && !m.alt && !m.shift {
                     let handled = match key {
                         "up" => {
@@ -957,7 +1021,6 @@ impl EditorView {
                         "left" => this.try_cross_block_horizontal_move(-1, window, cx),
                         "right" => this.try_cross_block_horizontal_move(1, window, cx),
                         "enter" => this.try_handle_active_enter(window, cx),
-                        "tab" => this.try_confirm_fence_popup(window, cx),
                         "escape" => this.try_dismiss_fence_popup(cx),
                         _ => false,
                     };
@@ -1000,81 +1063,145 @@ impl EditorView {
                     .h_full()
                     .flex()
                     .flex_row()
-                    .gap(px(10.0))
-                    .p(px(10.0))
-                    .rounded(px(9.0))
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
                     .border_1()
-                    .border_color(rgb(t.accent))
+                    .border_color(rgb(t.border_subtle))
                     .bg(rgb(t.bg_active_block))
                     .child(
                         div()
-                            .w(px(3.0))
+                            .w(px(2.5))
                             .h_full()
                             .rounded(px(2.0))
                             .bg(rgb(t.accent_bar)),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let mut body_col = div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            // 卡片顶栏：左上角（+ 上方插块 / 删除 / 完成）+ 右上角（格式信息 + 区块大小信息）
+                            .gap(px(4.0))
+                            // 紧凑单行浮标工具条：左（上移/下移/+上/+下/删/完成）+ 右（格式与统计）
                             .child(
                                 div()
                                     .w_full()
+                                    .h(px(22.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
-                                    // 左上角：操作按钮组
+                                    .gap(px(6.0))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(4.0))
                                             .flex_shrink_0()
                                             .child(
                                                 div()
-                                                    .id(("active-insert-above", ix))
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
+                                                    .id(("active-move-up", ix))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.bg_elevated))
-                                                    .border_1()
-                                                    .border_color(rgb(t.border_hairline))
                                                     .text_size(px(10.0))
                                                     .text_color(rgb(t.text_secondary))
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(
-                                                            |_this, _ev: &MouseDownEvent, _window, cx| {
-                                                                cx.stop_propagation();
-                                                            },
-                                                        ),
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.move_block_vertical(-1, window, cx);
+                                                    }))
+                                                    .child("↑"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("active-move-down", ix))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.bg_elevated))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.move_block_vertical(1, window, cx);
+                                                    }))
+                                                    .child("↓"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("active-insert-above", ix))
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.bg_elevated))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
                                                     )
                                                     .on_click(cx.listener(
                                                         move |this, _ev: &ClickEvent, window, cx| {
                                                             cx.stop_propagation();
-                                                            this.insert_and_edit_before(
-                                                                Some(ix),
-                                                                window,
-                                                                cx,
-                                                            );
+                                                            this.insert_and_edit_before(Some(ix), window, cx);
                                                         },
                                                     ))
-                                                    .child("+ 上方插块"),
+                                                    .child("+上"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("active-insert-below", ix))
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.bg_elevated))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev: &ClickEvent, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.insert_and_edit_after(Some(ix), window, cx);
+                                                        },
+                                                    ))
+                                                    .child("+下"),
                                             )
                                             .child(
                                                 div()
                                                     .id(("active-delete", ix))
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.danger_bg))
                                                     .text_size(px(10.0))
@@ -1082,11 +1209,9 @@ impl EditorView {
                                                     .cursor_pointer()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(
-                                                            |_this, _ev: &MouseDownEvent, _window, cx| {
-                                                                cx.stop_propagation();
-                                                            },
-                                                        ),
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
                                                     )
                                                     .on_click(cx.listener(
                                                         |this, _ev: &ClickEvent, window, cx| {
@@ -1094,13 +1219,13 @@ impl EditorView {
                                                             this.delete_active_block(window, cx);
                                                         },
                                                     ))
-                                                    .child("删除"),
+                                                    .child("删"),
                                             )
                                             .child(
                                                 div()
                                                     .id(("active-done", ix))
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
+                                                    .px(px(7.0))
+                                                    .py(px(1.0))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.accent_soft_bg))
                                                     .text_size(px(10.0))
@@ -1109,25 +1234,19 @@ impl EditorView {
                                                     .cursor_pointer()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(
-                                                            |_this, _ev: &MouseDownEvent, _window, cx| {
-                                                                cx.stop_propagation();
-                                                            },
-                                                        ),
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
                                                     )
                                                     .on_click(cx.listener(
                                                         |this, _ev: &ClickEvent, window, cx| {
                                                             cx.stop_propagation();
-                                                            this.commit_active_block(
-                                                                Some(window),
-                                                                cx,
-                                                            );
+                                                            this.commit_active_block(Some(window), cx);
                                                         },
                                                     ))
                                                     .child("完成 (Esc)"),
                                             ),
                                     )
-                                    // 右上角：实时格式标签 + 区块大小信息
                                     .child(
                                         div()
                                             .min_w_0()
@@ -1138,19 +1257,19 @@ impl EditorView {
                                             .overflow_hidden()
                                             .child(
                                                 div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
                                                     .rounded(px(4.0))
-                                                    .bg(rgb(t.accent))
+                                                    .bg(rgb(t.accent_soft_bg))
                                                     .text_size(px(9.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xFFFF_FFFF))
+                                                    .text_color(rgb(t.accent_bar))
                                                     .flex_shrink_0()
                                                     .child(format_label),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(9.5))
                                                     .text_color(rgb(t.text_muted))
                                                     .whitespace_nowrap()
                                                     .child(format!(
@@ -1163,12 +1282,20 @@ impl EditorView {
                                             ),
                                     ),
                             )
-                            // 原生多行输入区（承接 Windows/macOS IME 与原生双击划词）
-                            .child(Textarea::new(&self.input).h(px(textarea_h)))
-                            // 卡片底栏：左下角（+ 下方插块）+ 右下角轻提示
-                            .child(
+                            // 原生多行输入区
+                            .child(Textarea::new(&self.input).h(px(textarea_h)));
+
+                        // 实时内联公式预览带：编辑含 $...$/$$...$$ 段落时即时呈现 Typst 渲染效果
+                        if let Some((entry, _)) = live_math_preview {
+                            body_col = body_col.child(
                                 div()
                                     .w_full()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.bg_math_card))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -1176,46 +1303,40 @@ impl EditorView {
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .id(("active-insert-below", ix))
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgb(t.bg_elevated))
-                                            .border_1()
-                                            .border_color(rgb(t.border_hairline))
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(t.text_secondary))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    |_this, _ev: &MouseDownEvent, _window, cx| {
-                                                        cx.stop_propagation();
-                                                    },
-                                                ),
-                                            )
-                                            .on_click(cx.listener(
-                                                move |this, _ev: &ClickEvent, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.insert_and_edit_after(
-                                                        Some(ix),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            ))
-                                            .child("+ 下方插块"),
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.accent_bar))
+                                            .child("Σ 实时公式预览"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(t.text_muted))
-                                            .whitespace_nowrap()
-                                            .child("Ctrl+Shift+Enter 上插 · Ctrl+Enter 下插"),
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(entry.image)
+                                                    .w(px(entry.logical_w))
+                                                    .h(px(entry.logical_h)),
+                                            ),
                                     ),
-                            ),
-                    ),
+                            );
+                        } else if let Some(err) = live_math_err {
+                            body_col = body_col.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(t.danger_bg))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(t.danger))
+                                    .child(format!("Σ 公式语法提示：{err}")),
+                            );
+                        }
+
+                        body_col
+                    }),
             )
             .into_any_element()
     }

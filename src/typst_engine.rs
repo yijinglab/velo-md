@@ -604,6 +604,104 @@ pub fn render_typst_snippet(
     Ok(rendered)
 }
 
+/// 带内存资源映射的 `World`（供矢量 PDF 导出内嵌本地图片，严格复用 `OnceLock` 字体单例、零系统字体扫描）。
+struct AssetWorld<'a> {
+    resources: &'a SharedTypstResources,
+    main: FileId,
+    source: Source,
+    assets: &'a std::collections::HashMap<String, Bytes>,
+}
+
+impl World for AssetWorld<'_> {
+    fn library(&self) -> &LazyHash<Library> {
+        &self.resources.library
+    }
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        &self.resources.book
+    }
+
+    fn main(&self) -> FileId {
+        self.main
+    }
+
+    fn source(&self, id: FileId) -> Result<Source, FileError> {
+        if id == self.main {
+            Ok(self.source.clone())
+        } else if id == self.resources.scope_id {
+            Ok(self.resources.scope_source.clone())
+        } else {
+            Err(FileError::NotFound(
+                id.vpath().as_rooted_path().to_path_buf(),
+            ))
+        }
+    }
+
+    fn file(&self, id: FileId) -> Result<Bytes, FileError> {
+        let key = id
+            .vpath()
+            .as_rooted_path()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(bytes) = self.assets.get(&key) {
+            Ok(bytes.clone())
+        } else {
+            Err(FileError::NotFound(
+                id.vpath().as_rooted_path().to_path_buf(),
+            ))
+        }
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.resources.fonts.get(index).cloned()
+    }
+
+    fn today(&self, _offset: Option<i64>) -> Option<Datetime> {
+        None
+    }
+}
+
+/// 将完整 Typst 源码与内存图片资源编译为 `PagedDocument`（复用全局 `OnceLock` 字体单例，供原生 PDF 导出使用）。
+pub fn compile_typst_with_assets(
+    source_text: &str,
+    raw_assets: &std::collections::HashMap<String, Vec<u8>>,
+) -> Result<PagedDocument, String> {
+    let resources = shared();
+    let source = Source::new(resources.main_id, source_text.to_owned());
+    let assets: std::collections::HashMap<String, Bytes> = raw_assets
+        .iter()
+        .map(|(k, v)| (k.clone(), Bytes::new(v.clone())))
+        .collect();
+    let world = AssetWorld {
+        resources,
+        main: resources.main_id,
+        source,
+        assets: &assets,
+    };
+
+    let warned = typst::compile::<PagedDocument>(&world);
+    let doc = warned.output.map_err(|errors| {
+        if errors.is_empty() {
+            return "Typst 编译失败（无诊断信息）".to_owned();
+        }
+        let mut message = String::new();
+        for (i, diagnostic) in errors.iter().enumerate() {
+            if i > 0 {
+                message.push_str("; ");
+            }
+            message.push_str(&diagnostic.message);
+        }
+        message
+    })?;
+    comemo::evict(32);
+    Ok(doc)
+}
+
+/// 将 LaTeX 数学源码转为 Typst 数学源码（供 PDF / Typst 导出复用，包含完整的 MiTeX 兼容补丁）。
+pub fn convert_latex_for_export(latex: &str, display: bool) -> Result<String, String> {
+    convert_latex_to_typst(latex, display, 0)
+}
+
 /// 将完整 Typst 源码编译为 `PagedDocument`（复用全局 `OnceLock` 字体册，供 PDF 导出与矢量预览共用）。
 pub fn compile_typst_document(source_text: &str) -> Result<PagedDocument, String> {
     let resources = shared();

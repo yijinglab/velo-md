@@ -64,6 +64,7 @@ pub(super) enum PaletteCommandId {
     FindInDoc,
     ReplaceInDoc,
     WorkspaceSearch,
+    ExportPdf,
     ExportHtml,
     ExportTypst,
     ExportTxt,
@@ -125,6 +126,7 @@ const PALETTE_COMMANDS: &[(PaletteCommandId, &str, &str, &str)] = &[
     (PaletteCommandId::InsertTable, "插入 Markdown 表格", "Insert GFM table", "Ctrl+Shift+T"),
     (PaletteCommandId::InsertCodeBlock, "插入代码块", "Insert fenced code block", "Ctrl+Shift+K"),
     (PaletteCommandId::InsertMathBlock, "插入块级数学公式", "Insert Typst/LaTeX math", "Ctrl+Shift+M"),
+    (PaletteCommandId::ExportPdf, "导出为出版级原生矢量 PDF (.pdf)", "Export native vector PDF via Typst", ""),
     (PaletteCommandId::ExportHtml, "导出为独立 HTML 网页", "Export standalone HTML", ""),
     (PaletteCommandId::ExportTypst, "导出为 Typst 排版源码 (.typ)", "Export Typst source", ""),
     (PaletteCommandId::ExportTxt, "导出为纯文本 (.txt)", "Export plain text", ""),
@@ -596,6 +598,7 @@ impl EditorView {
             PaletteCommandId::InsertMathBlock => {
                 self.apply_block_action(BlockFormat::MathBlock, window, cx);
             }
+            PaletteCommandId::ExportPdf => self.export_pdf_dialog(window, cx),
             PaletteCommandId::ExportHtml => self.export_html_dialog(window, cx),
             PaletteCommandId::ExportTypst => self.export_typst_dialog(window, cx),
             PaletteCommandId::ExportTxt => self.export_txt_dialog(window, cx),
