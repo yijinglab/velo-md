@@ -336,42 +336,57 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          set -euo pipefail
-          PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-          mkdir -p dist-windows
+          set +e
+          set -o pipefail
+          (
+            set -euo pipefail
+            PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+            mkdir -p dist-windows
 
-          # 端到端冒烟验收原生 CLI：二进制差分补丁 + Ed25519 签名与严格验签
-          printf 'MZ\x90\x00' > old.bin
-          dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\0' 'A' >> old.bin
-          printf 'MZ\x90\x00' > new.bin
-          dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\0' 'A' >> new.bin
-          printf 'VELO-DELTA-PATCH-OK' >> new.bin
-          dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\0' 'A' >> new.bin
-          ./target/release/velo-md.exe --make-delta old.bin new.bin test.vdelta
-          ./target/release/velo-md.exe --apply-delta old.bin test.vdelta rebuilt.bin
-          cmp -s new.bin rebuilt.bin
-          TEST_KEY="9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-          SIGN_OUT=$(VELO_UPDATE_SIGNING_KEY="${TEST_KEY}" ./target/release/velo-md.exe --sign-file new.bin new.bin.minisig | tr -d '\r')
-          echo "${SIGN_OUT}"
-          PUBKEY=$(echo "${SIGN_OUT}" | sed -n 's/.*pubkey=//p')
-          ./target/release/velo-md.exe --verify-file new.bin new.bin.minisig "${PUBKEY}"
-          rm -f old.bin new.bin test.vdelta rebuilt.bin new.bin.minisig
+            # 端到端冒烟验收原生 CLI：二进制差分补丁 + Ed25519 签名与严格验签
+            printf 'MZ\x90\x00' > old.bin
+            dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\0' 'A' >> old.bin
+            printf 'MZ\x90\x00' > new.bin
+            dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\0' 'A' >> new.bin
+            printf 'VELO-DELTA-PATCH-OK' >> new.bin
+            dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\0' 'A' >> new.bin
+            ./target/release/velo-md.exe --make-delta old.bin new.bin test.vdelta
+            ./target/release/velo-md.exe --apply-delta old.bin test.vdelta rebuilt.bin
+            H1=$(sha256sum new.bin | awk '{print $1}')
+            H2=$(sha256sum rebuilt.bin | awk '{print $1}')
+            echo "Delta SHA-256 check: ${H1} == ${H2}"
+            test "${H1}" = "${H2}"
+            TEST_KEY="9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+            SIGN_OUT=$(VELO_UPDATE_SIGNING_KEY="${TEST_KEY}" ./target/release/velo-md.exe --sign-file new.bin new.bin.minisig 2>&1 | tr -d '\r')
+            echo "${SIGN_OUT}"
+            PUBKEY=$(echo "${SIGN_OUT}" | sed -n 's/.*pubkey=//p')
+            test -n "${PUBKEY}"
+            ./target/release/velo-md.exe --verify-file new.bin new.bin.minisig "${PUBKEY}"
+            rm -f old.bin new.bin test.vdelta rebuilt.bin new.bin.minisig
 
-          ISCC=""
-          if command -v iscc >/dev/null 2>&1; then
-            ISCC="$(command -v iscc)"
-          elif [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
-            ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
-          elif [ -f "/c/Program Files/Inno Setup 6/ISCC.exe" ]; then
-            ISCC="/c/Program Files/Inno Setup 6/ISCC.exe"
-          else
-            choco install innosetup -y --no-progress
-            ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+            ISCC=""
+            if command -v iscc >/dev/null 2>&1; then
+              ISCC="$(command -v iscc)"
+            elif [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+              ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+            elif [ -f "/c/Program Files/Inno Setup 6/ISCC.exe" ]; then
+              ISCC="/c/Program Files/Inno Setup 6/ISCC.exe"
+            else
+              choco install innosetup -y --no-progress
+              ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+            fi
+            echo "Using Inno Setup compiler: ${ISCC}"
+            MSYS_NO_PATHCONV=1 "${ISCC}" "/DAppVersion=${PKG_VER}" "packaging/windows/velo-md.iss"
+            test -s dist-windows/Velo-MD-Setup-x64.exe
+            ls -lh target/release/velo-md.exe dist-windows/Velo-MD-Setup-x64.exe
+          ) 2>&1 | tee step5.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            MSG=$(tail -n 100 step5.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
+            echo "::error title=Step 5 failed (windows-x86_64) rc=${rc}::${MSG}"
+            exit "$rc"
           fi
-          echo "Using Inno Setup compiler: ${ISCC}"
-          "${ISCC}" "/DAppVersion=${PKG_VER}" "packaging/windows/velo-md.iss"
-          test -s dist-windows/Velo-MD-Setup-x64.exe
-          ls -lh target/release/velo-md.exe dist-windows/Velo-MD-Setup-x64.exe
+          rm -f step5.log
 
       - name: Step 5 - Package Linux Portable Tarball & Debian/Ubuntu .deb
         if: runner.os == 'Linux'
