@@ -15,6 +15,40 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = REPO_ROOT / "packaging" / "RELEASE_NOTES.md"
 
 HISTORICAL_NOTES: dict[str, str] = {
+    "v1.2.0": """# Velo-MD v1.2.0
+
+> **Rust + GPUI + Ropey + Typst 0.13 原生构建的高性能流式 Markdown 创作工作台**
+> 50MB 超大文档毫秒秒开 · 120Hz 满帧虚拟滚动 · 原生矢量 PDF 导出 · 纯 Rust Mermaid 图表 · 多标签与 Ctrl+K 命令面板 · 中英双语热切 · 二进制差分更新
+
+---
+
+## 📥 全平台下载选型指南（对应版本怎么选？）
+
+请按您的**操作系统与芯片架构**直接选择对应安装包（均为零运行时依赖原生构建，开箱即用）：
+
+| 操作系统与芯片架构 | 推荐下载的文件 | 说明与安装方式 |
+|---|---|---|
+| **Windows 10 (1903+) / Windows 11（64 位 x64）** | **`Velo-MD-Setup-x64.exe`**（标准安装版）<br>或 `velo-md.exe` / `Velo-MD-Windows.zip`（单文件绿色版） | DirectX 11 GPU 硬件加速；标准安装版自动创建开始菜单/桌面快捷方式并关联 `.md`/`.markdown` 文件；绿色版免安装双击即用 |
+| **macOS 12.3+ Monterey 及以上（M1 / M2 / M3 / M4 芯片 Mac）** | **`Velo-MD-macOS-arm64.dmg`**（推荐）<br>或 `Velo-MD-macOS-arm64.zip` / `Velo-MD-macOS-universal.dmg` | 纯 Apple Silicon 原生包体积更小、Metal 硬件加速；打开 `.dmg` 将 `Velo-MD.app` 拖入 `Applications` |
+| **macOS 12.3+ Monterey 及以上（Intel 芯片 Mac）** | **`Velo-MD-macOS-x86_64.dmg`**（推荐）<br>或 `Velo-MD-macOS-x86_64.zip` / `Velo-MD-macOS-universal.dmg` | 纯 Intel 原生包体积更小；打开 `.dmg` 将 `Velo-MD.app` 拖入 `Applications` |
+| **macOS 12.3+（不确定芯片型号 / 跨机型通用）** | **`Velo-MD-macOS-universal.dmg`** / `.zip` | Universal2 单包同时内含 `arm64 + x86_64` 双架构，Intel 与 M 系列 Mac 均可原生运行 |
+| **Ubuntu 22.04+ / 24.04+、Debian 12+、Mint、Deepin/UOS（x86_64 电脑）** | **`velo-md_1.2.0_amd64.deb`** | 执行 `sudo apt install ./velo-md_1.2.0_amd64.deb`，自动补全运行库并注册桌面图标与 `.md` 文件关联 |
+| **Ubuntu 22.04+ / 24.04+、Debian 12+（ARM64 / 树莓派 4/5 等）** | **`velo-md_1.2.0_arm64.deb`** | 执行 `sudo apt install ./velo-md_1.2.0_arm64.deb`，原生 Wayland & X11 + Vulkan 硬件加速 |
+| **Arch Linux / Manjaro / Fedora / openSUSE 等通用 Linux（x86_64）** | **`Velo-MD-Linux-x86_64.tar.gz`** | 解压后运行 `./install.sh`（用户级 `~/.local`，免 root）或 `sudo ./install.sh --system` |
+| **Arch Linux ARM / Asahi Linux 等通用 Linux（ARM64 / aarch64）** | **`Velo-MD-Linux-aarch64.tar.gz`** | 解压后运行 `./install.sh` 即可安装桌面快捷方式与 `.md` 关联 |
+
+---
+
+## ✨ v1.2.0 核心重磅更新
+
+- **多标签工作区、防抖自动保存、外部变更防覆盖与 `Ctrl+K` 命令面板 / `Ctrl+Shift+F` 跨文件全文搜索**；
+- **出版级原生矢量 PDF 导出**（基于 Typst 0.13 + `typst-pdf`，零浏览器/外部 CLI 依赖，含目录书签与矢量公式/Mermaid）；
+- **丰富技术文档语法与媒体升级**：GitHub Alerts、YAML Frontmatter 卡片、`<details><summary>` 折叠块、脚注与上下标、纯 Rust 原生 Mermaid（6 大图类）、原生 GPU 多帧 GIF/WebP 动图播放与可视化表格编辑器；
+- **低阻力流式编辑与智能输入手感**：紧凑原地编辑区 + 实时公式预览带、智能 `Enter` / `Tab` / 自动配对与选区包裹 / 空对双删 / `Alt+↑/↓` 原子移块；
+- **轻量中英双语 `i18n` 热切、macOS `.dmg` 与 Windows Inno Setup 安装包、二进制差分更新（`v1.1.2 → v1.2.0` 仅 `2.46 MiB`）**。
+
+**完整提交记录**：https://github.com/yijinglab/velo-md/compare/v1.1.2...v1.2.0
+""",
     "v1.1.2": """# Velo-MD v1.1.2
 
 > **Rust + GPUI + Ropey + Typst 原生构建的高性能流式 Markdown 创作工作台**
@@ -300,6 +334,8 @@ def render_release_notes(
 
     if prev_tag:
         compare_url = f"https://github.com/{repo}/compare/{prev_tag}...{tag}"
+    elif tag == "v1.2.1":
+        compare_url = f"https://github.com/{repo}/compare/v1.2.0...v1.2.1"
     elif tag == "v1.2.0":
         compare_url = f"https://github.com/{repo}/compare/v1.1.2...v1.2.0"
     elif tag == "v1.1.2":

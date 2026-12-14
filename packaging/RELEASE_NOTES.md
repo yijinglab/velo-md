@@ -55,16 +55,24 @@
 - **社区国际化**：新增完整英文文档 `README.en.md` 与 3 张自包含交互演示动画 SVG。
 
 <!-- UPDATER_SECTION_START -->
-### 6. Ed25519 / Minisign 非对称签名与纯 Rust 二进制差分更新
-- **非对称签名严格校验**：内置纯 Rust `ed25519-dalek`（`VerifyingKey::verify_strict`），兼容标准 Minisign `.minisig` 与 `RW...` 公钥格式；同时提供 `--sign-file` / `--verify-file` CLI 供 CI 自动签发与离线校验。
+### 6. 正式启用 Ed25519 / Minisign 非对称签名与纯 Rust 二进制差分更新
+- **官方公钥静态固化 + `.minisig` 自动签发**：本版本起四平台二进制均已内置官方 Ed25519 / Minisign 发布公钥（`RWQXxGTmw2au0sEy6/Rx/YfrrO9iEaPfg1s8f0gMSVfyVJFbDdzDBb0K`，Key ID `17c464e6c366aed2`），发布同步附带经 CI 严格自验签的 `update-manifest.json.minisig` 与 `SHA256SUMS.txt.minisig`，更新器调用 `VerifyingKey::verify_strict` 杜绝任何镜像或传输层篡改。
 - **`VDELTA01` 二进制差分补丁**：基于纯 Rust `qbsdiff` 自动生成相对上一版本的 `.vdelta` 增量补丁（含源/目标双 SHA-256 严格核验与 200 MiB 硬上限），客户端更新时优先下载极小差分包本地重建，任意异常无缝回退完整包下载。
 <!-- UPDATER_SECTION_END -->
 
 ---
 
-## 🛡 安装包完整性与防劫持校验
+## 🛡 安装包完整性、Ed25519 签名与防劫持校验
 
-- GitHub Releases 页面每个文件右侧均附带官方服务端计算的 `sha256:` 摘要<!-- MANIFEST_NOTE -->，下载后可自行核对文件哈希确保未被篡改：
+- 本次发布同步附带 `SHA256SUMS.txt`、`update-manifest.json` 及其 Ed25519 / Minisign 签名文件（`SHA256SUMS.txt.minisig`、`update-manifest.json.minisig`），官方发布公钥为：
+  ```text
+  RWQXxGTmw2au0sEy6/Rx/YfrrO9iEaPfg1s8f0gMSVfyVJFbDdzDBb0K
+  ```
+- 离线验签示例：
+  ```bash
+  velo-md --verify-file update-manifest.json update-manifest.json.minisig RWQXxGTmw2au0sEy6/Rx/YfrrO9iEaPfg1s8f0gMSVfyVJFbDdzDBb0K
+  ```
+- 哈希校验（同步见 GitHub Releases 文件右侧官方 `sha256:` 摘要<!-- MANIFEST_NOTE -->）：
   - **Windows (PowerShell)**：`Get-FileHash .\Velo-MD-Setup-x64.exe -Algorithm SHA256`
   - **macOS**：`shasum -a 256 Velo-MD-macOS-*.dmg`
   - **Linux**：`sha256sum velo-md_*`

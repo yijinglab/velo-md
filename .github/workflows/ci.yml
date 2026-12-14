@@ -615,11 +615,17 @@ jobs:
           )
           PY
 
-          # 若配置了 secrets.VELO_UPDATE_SIGNING_KEY，则使用 Ed25519 / Minisign 自动签发 .minisig
+          # 若配置了 secrets.VELO_UPDATE_SIGNING_KEY，则使用 Ed25519 / Minisign 自动签发 .minisig 并用 VELO_RELEASE_PUBKEY 自检匹配
           if [ -n "${VELO_UPDATE_SIGNING_KEY:-}" ] && [ -n "${VELO_CLI}" ]; then
             "${VELO_CLI}" --sign-file release-out/update-manifest.json release-out/update-manifest.json.minisig
             "${VELO_CLI}" --sign-file release-out/SHA256SUMS.txt release-out/SHA256SUMS.txt.minisig
-            echo "Signed update-manifest.json & SHA256SUMS.txt with Ed25519 (.minisig)"
+            if [ -n "${VELO_RELEASE_PUBKEY:-}" ]; then
+              "${VELO_CLI}" --verify-file release-out/update-manifest.json release-out/update-manifest.json.minisig "${VELO_RELEASE_PUBKEY}"
+              "${VELO_CLI}" --verify-file release-out/SHA256SUMS.txt release-out/SHA256SUMS.txt.minisig "${VELO_RELEASE_PUBKEY}"
+              echo "Signed & strictly verified update-manifest.json & SHA256SUMS.txt against VELO_RELEASE_PUBKEY"
+            else
+              echo "Signed update-manifest.json & SHA256SUMS.txt with Ed25519 (.minisig)"
+            fi
           else
             echo "::notice title=Ed25519 signing skipped::Configure secret VELO_UPDATE_SIGNING_KEY & variable VELO_RELEASE_PUBKEY to enable signed .minisig releases."
           fi
