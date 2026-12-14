@@ -204,54 +204,59 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          set -euo pipefail
-          PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-          IS_RELEASE_TAG="${{ startsWith(github.ref, 'refs/tags/v') }}"
+          set +e
+          set -o pipefail
+          (
+            set -euo pipefail
+            PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+            IS_RELEASE_TAG="${{ startsWith(github.ref, 'refs/tags/v') }}"
 
-          echo "=== Verifying macOS architectures (release_tag=${IS_RELEASE_TAG}) ==="
-          ARCHS=$(lipo -archs target/release/velo-md)
-          echo "lipo -archs: ${ARCHS}"
-          echo "${ARCHS}" | grep -qw arm64
-          if [ "${IS_RELEASE_TAG}" = "true" ]; then
-            echo "${ARCHS}" | grep -qw x86_64
-          fi
+            echo "=== Verifying macOS architectures (release_tag=${IS_RELEASE_TAG}) ==="
+            ARCHS=$(lipo -archs target/release/velo-md)
+            echo "lipo -archs: ${ARCHS}"
+            echo "${ARCHS}" | grep -qw arm64
+            if [ "${IS_RELEASE_TAG}" = "true" ]; then
+              echo "${ARCHS}" | grep -qw x86_64
+            fi
 
-          echo "=== Verifying macOS 12.3 deployment target (LC_BUILD_VERSION) ==="
-          SLICES=(target/aarch64-apple-darwin/release/velo-md)
-          if [ "${IS_RELEASE_TAG}" = "true" ]; then
-            SLICES+=(target/x86_64-apple-darwin/release/velo-md)
-          fi
-          for slice in "${SLICES[@]}"; do
-            echo "--- ${slice} ---"
-            vtool -show-build "${slice}" | tee /tmp/vtool.out
-            grep -qE 'minos[[:space:]]+12\.3' /tmp/vtool.out
-          done
+            echo "=== Verifying macOS 12.3 deployment target (LC_BUILD_VERSION) ==="
+            SLICES=(target/aarch64-apple-darwin/release/velo-md)
+            if [ "${IS_RELEASE_TAG}" = "true" ]; then
+              SLICES+=(target/x86_64-apple-darwin/release/velo-md)
+            fi
+            for slice in "${SLICES[@]}"; do
+              echo "--- ${slice} ---"
+              vtool -show-build "${slice}" | tee /tmp/vtool.out
+              grep -qE 'minos[[:space:]]+12\.3' /tmp/vtool.out
+            done
 
-          rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS-*.zip Velo-MD-macOS-*.dmg dmg_stage
-          mkdir -p AppIcon.iconset
-          sips -z 16 16     assets/logo.png --out AppIcon.iconset/icon_16x16.png >/dev/null
-          sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_16x16@2x.png >/dev/null
-          sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_32x32.png >/dev/null
-          sips -z 64 64     assets/logo.png --out AppIcon.iconset/icon_32x32@2x.png >/dev/null
-          sips -z 128 128   assets/logo.png --out AppIcon.iconset/icon_128x128.png >/dev/null
-          sips -z 256 256   assets/logo.png --out AppIcon.iconset/icon_128x128@2x.png >/dev/null
-          sips -z 256 256   assets/logo.png --out AppIcon.iconset/icon_256x256.png >/dev/null
-          sips -z 512 512   assets/logo.png --out AppIcon.iconset/icon_256x256@2x.png >/dev/null
-          cp assets/logo.png AppIcon.iconset/icon_512x512.png
-          sips -z 1024 1024 assets/logo.png --out AppIcon.iconset/icon_512x512@2x.png >/dev/null
-          iconutil -c icns AppIcon.iconset -o AppIcon.icns
+            rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS-*.zip Velo-MD-macOS-*.dmg dmg_stage
+            mkdir -p AppIcon.iconset
+            sips -z 16 16     assets/logo.png --out AppIcon.iconset/icon_16x16.png >/dev/null
+            sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_16x16@2x.png >/dev/null
+            sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_32x32.png >/dev/null
+            sips -z 64 64     assets/logo.png --out AppIcon.iconset/icon_32x32@2x.png >/dev/null
+            sips -z 128 128   assets/logo.png --out AppIcon.iconset/icon_128x128.png >/dev/null
+            sips -z 256 256   assets/logo.png --out AppIcon.iconset/icon_128x128@2x.png >/dev/null
+            sips -z 256 256   assets/logo.png --out AppIcon.iconset/icon_256x256.png >/dev/null
+            sips -z 512 512   assets/logo.png --out AppIcon.iconset/icon_256x256@2x.png >/dev/null
+            cp assets/logo.png AppIcon.iconset/icon_512x512.png
+            sips -z 1024 1024 assets/logo.png --out AppIcon.iconset/icon_512x512@2x.png >/dev/null
+            iconutil -c icns AppIcon.iconset -o AppIcon.icns
 
-          build_macos_bundle() {
-            local bin_path="$1"
-            local out_zip="$2"
-            local out_dmg="${out_zip%.zip}.dmg"
-            rm -rf Velo-MD.app dmg_stage "${out_zip}" "${out_dmg}"
-            mkdir -p Velo-MD.app/Contents/MacOS Velo-MD.app/Contents/Resources
-            cp "${bin_path}" Velo-MD.app/Contents/MacOS/velo-md
-            chmod +x Velo-MD.app/Contents/MacOS/velo-md
-            cp AppIcon.icns Velo-MD.app/Contents/Resources/AppIcon.icns
+            build_macos_bundle() {
+              local bin_path="$1"
+              local out_zip="$2"
+              local out_dmg="${out_zip%.zip}.dmg"
+              local arch_tag="${out_zip#Velo-MD-macOS-}"
+              arch_tag="${arch_tag%.zip}"
+              rm -rf Velo-MD.app dmg_stage "${out_zip}" "${out_dmg}"
+              mkdir -p Velo-MD.app/Contents/MacOS Velo-MD.app/Contents/Resources
+              cp "${bin_path}" Velo-MD.app/Contents/MacOS/velo-md
+              chmod +x Velo-MD.app/Contents/MacOS/velo-md
+              cp AppIcon.icns Velo-MD.app/Contents/Resources/AppIcon.icns
 
-            cat <<EOF > Velo-MD.app/Contents/Info.plist
+              cat <<EOF > Velo-MD.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -305,32 +310,51 @@ jobs:
           </plist>
           EOF
 
-            codesign --force --deep --sign - Velo-MD.app
-            codesign --verify --deep --strict Velo-MD.app
-            ditto -c -k --sequesterRsrc --keepParent Velo-MD.app "${out_zip}"
+              codesign --force --deep --sign - Velo-MD.app
+              codesign --verify --deep --strict Velo-MD.app
+              ditto -c -k --sequesterRsrc --keepParent Velo-MD.app "${out_zip}"
 
-            # 原生 macOS .dmg 磁盘镜像（内置 Velo-MD.app 与 /Applications 拖拽安装软链）
-            mkdir -p dmg_stage
-            ditto Velo-MD.app dmg_stage/Velo-MD.app
-            ln -s /Applications dmg_stage/Applications
-            hdiutil create \
-              -volname "Velo-MD ${PKG_VER}" \
-              -srcfolder dmg_stage \
-              -ov \
-              -format UDZO \
-              -imagekey zlib-level=9 \
-              "${out_dmg}"
-            rm -rf dmg_stage
-            test -s "${out_dmg}"
-          }
+              # 原生 macOS .dmg 磁盘镜像（HFS+ + 独立卷名 + 5 次退避重试防 macOS Spotlight Resource busy 竞态）
+              mkdir -p dmg_stage
+              ditto Velo-MD.app dmg_stage/Velo-MD.app
+              ln -s /Applications dmg_stage/Applications
+              local dmg_ok=0
+              for attempt in 1 2 3 4 5; do
+                rm -f "${out_dmg}"
+                if hdiutil create \
+                  -volname "Velo-MD ${PKG_VER} (${arch_tag})" \
+                  -fs HFS+ \
+                  -srcfolder dmg_stage \
+                  -ov \
+                  -format UDZO \
+                  -imagekey zlib-level=9 \
+                  "${out_dmg}"; then
+                  dmg_ok=1
+                  break
+                fi
+                echo "hdiutil attempt ${attempt} failed for ${out_dmg}, retrying after backoff..."
+                sleep $((attempt * 3))
+              done
+              rm -rf dmg_stage
+              test "${dmg_ok}" -eq 1
+              test -s "${out_dmg}"
+            }
 
-          build_macos_bundle target/aarch64-apple-darwin/release/velo-md Velo-MD-macOS-arm64.zip
-          if [ "${IS_RELEASE_TAG}" = "true" ]; then
-            build_macos_bundle target/release/velo-md Velo-MD-macOS-universal.zip
-            build_macos_bundle target/x86_64-apple-darwin/release/velo-md Velo-MD-macOS-x86_64.zip
+            build_macos_bundle target/aarch64-apple-darwin/release/velo-md Velo-MD-macOS-arm64.zip
+            if [ "${IS_RELEASE_TAG}" = "true" ]; then
+              build_macos_bundle target/release/velo-md Velo-MD-macOS-universal.zip
+              build_macos_bundle target/x86_64-apple-darwin/release/velo-md Velo-MD-macOS-x86_64.zip
+            fi
+
+            ls -lh AppIcon.icns Velo-MD-macOS-*.zip Velo-MD-macOS-*.dmg
+          ) 2>&1 | tee step5-macos.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            MSG=$(tail -n 100 step5-macos.log | awk '{gsub(/\033\[[0-9;]*[a-zA-Z]/,""); gsub(/%/,"%25"); gsub(/\r/,""); printf "%s%%0A", $0}')
+            echo "::error title=Step 5 failed (macos-12.3) rc=${rc}::${MSG}"
+            exit "$rc"
           fi
-
-          ls -lh AppIcon.icns Velo-MD-macOS-*.zip Velo-MD-macOS-*.dmg
+          rm -f step5-macos.log
 
       - name: Step 5 - Build Windows Installer (Inno Setup) & Verify Delta/Ed25519 CLI
         if: runner.os == 'Windows'
