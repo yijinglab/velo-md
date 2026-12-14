@@ -15,6 +15,64 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = REPO_ROOT / "packaging" / "RELEASE_NOTES.md"
 
 HISTORICAL_NOTES: dict[str, str] = {
+    "v1.1.2": """# Velo-MD v1.1.2
+
+> **Rust + GPUI + Ropey + Typst 原生构建的高性能流式 Markdown 创作工作台**
+> 50MB 超大文档毫秒秒开 · 120Hz 满帧虚拟滚动 · 全平台 GPU 硬件加速 · 印刷级 Typst 数学公式 · 多云图床一体化
+
+---
+
+## 📥 全平台下载选型指南（对应版本怎么选？）
+
+请按您的**操作系统与芯片架构**直接选择对应安装包（均为零运行时依赖原生构建，开箱即用）：
+
+| 操作系统与芯片架构 | 推荐下载的文件 | 说明与安装方式 |
+|---|---|---|
+| **Windows 10 (1903+) / Windows 11（64 位 x64）** | `velo-md.exe` 或 `Velo-MD-Windows.zip` | 两者程序完全相同（DirectX 11 GPU 硬件加速单文件绿色版，免安装双击即用）；若浏览器拦截直下 `.exe` 可下载 `.zip` 解压运行 |
+| **macOS 12.3+ Monterey 及以上（M1 / M2 / M3 / M4 芯片 Mac）** | **`Velo-MD-macOS-arm64.zip`**（推荐）<br>或 `Velo-MD-macOS-universal.zip` | 纯 Apple Silicon 原生包体积更小、Metal 硬件加速；解压后将 `Velo-MD.app` 拖入「应用程序」 |
+| **macOS 12.3+ Monterey 及以上（Intel 芯片 Mac）** | **`Velo-MD-macOS-x86_64.zip`**（推荐）<br>或 `Velo-MD-macOS-universal.zip` | 纯 Intel 原生包体积更小；解压后将 `Velo-MD.app` 拖入「应用程序」 |
+| **macOS 12.3+（不确定芯片型号 / 跨机型通用）** | **`Velo-MD-macOS-universal.zip`** | Universal2 单包同时内含 `arm64 + x86_64` 双架构，Intel 与 M 系列 Mac 均可直接原生运行 |
+| **Ubuntu 22.04+ / 24.04+、Debian 12+、Mint、Deepin/UOS（x86_64 电脑）** | **`velo-md_1.1.2_amd64.deb`** | 执行 `sudo apt install ./velo-md_1.1.2_amd64.deb`，自动补全运行库并注册桌面图标与 `.md` 文件关联 |
+| **Ubuntu 22.04+ / 24.04+、Debian 12+（ARM64 / 树莓派 4/5 等）** | **`velo-md_1.1.2_arm64.deb`** | 执行 `sudo apt install ./velo-md_1.1.2_arm64.deb`，原生 Wayland & X11 + Vulkan 硬件加速 |
+| **Arch Linux / Manjaro / Fedora / openSUSE 等通用 Linux（x86_64）** | **`Velo-MD-Linux-x86_64.tar.gz`** | 解压后运行 `./install.sh`（用户级 `~/.local`，免 root）或 `sudo ./install.sh --system`；Arch 用户亦可用仓库 `packaging/arch/PKGBUILD` 执行 `makepkg -si` |
+| **Arch Linux ARM / Asahi Linux 等通用 Linux（ARM64 / aarch64）** | **`Velo-MD-Linux-aarch64.tar.gz`** | 解压后运行 `./install.sh` 即可安装桌面快捷方式与 `.md` 关联 |
+
+### 首次启动小贴士
+- **Windows**：若出现 SmartScreen 未知发布者提示，点击「更多信息 → 仍要运行」即可。
+- **macOS**：当前应用采用 ad-hoc 本地签名（未付费公证），拖入 `/Applications` 后首次打开如遇 Gatekeeper 提示「已损坏或无法验证开发者」，在终端执行一次即可正常使用：
+  ```
+  xattr -cr /Applications/Velo-MD.app
+  ```
+- **Linux**：支持 Wayland 与 X11 双后端（Vulkan 硬件加速）；在 Wayland/X11 下剪贴板图片粘贴建议安装 `wl-clipboard` 或 `xclip`。
+
+---
+
+## ✨ 本次版本核心更新内容
+
+### 1. 细粒度单步原子撤销 / 重做（每次仅撤销一步）
+- **告别整块一次性回滚**：重构激活编辑块与文档历史栈（`ActiveBlockHistory` + `Document::replace_block_with_steps`，容量提升至 `2,048` 步），自动按单词、标点、换行、删除、IME 上屏、粘贴与围栏自动闭合拆分为独立原子操作步。
+- **块内与跨块无缝衔接**：无论在区块内连续编辑，还是切块/按 `Esc` 提交之后，通过 `Ctrl/Cmd+Z`、`Ctrl/Cmd+Y` / `Ctrl/Cmd+Shift+Z`、工具栏或编辑菜单均严格**每次只撤销或重做一步**，且回退至保存点时自动恢复「已保存」状态。
+
+### 2. 代码块自动闭合、50+ 语言智能补全浮层与多语言语法高亮
+- **自动闭合尾部标记**：输入 ```` ``` ```` + `Enter` 或 ```` ```代码类型 ```` + `Enter` 时自动补全尾部闭合 ```` ``` ````，并将光标精准停在首尾标记之间的中间空行等待输入。
+- **实时语言前缀补全浮层**：输入 ```` ``` ```` 或 ```` ```b ```` 等前缀自动弹出顶层语言候选浮层，支持 `↑`/`↓` 选择、`Enter`/`Tab`/点击确认及 `Esc` 收起。
+- **全新零依赖多语言语法高亮引擎**：内置 50+ 常见语言词典与 8 大词法族差异化深浅双主题高亮。
+
+### 3. 公式块自动闭合与标准三行源码规范化
+- **公式块一键自动闭合**：输入 `$$` + `Enter` 自动补全尾部闭合标记生成 `"$$\n\n$$"`，光标停在中间空行等待输入公式。
+- **标准三行源码形态**：独立单行 `$$...$$` 统一规范化为 `"$$\n公式内容\n$$"`，完整支持含空行的多行对齐公式解析。
+
+### 4. 修复左侧文件夹工作区展开挤压与无滚动条 BUG
+- 修复展开多层目录后文件项被压缩且右侧无滚动条的问题，支持最高 `1,200` 项稳定行高展示与折叠回钳。
+
+### 5. 彻底消除首次打开小 `.md` 文件长尾卡顿
+- `<= 4 MiB` 中小文件采用单线程顺序直读快路径（零 `mmap` / 零线程创建），消除 Windows Defender 实时节扫描与对话框锁竞争导致的数百毫秒卡顿。
+
+### 6. 内置防劫持安全更新中心与智能大陆镜像加速
+- 随 Release 附带 `SHA256SUMS.txt` 与 `update-manifest.json`，支持 GitHub 官方与大陆加速镜像自动切换及六层防劫持校验。
+
+**完整提交记录**：https://github.com/yijinglab/velo-md/compare/v1.1.1...v1.1.2
+""",
     "v1.1.1": """# Velo-MD v1.1.1
 
 > **Rust + GPUI + Ropey + Typst 原生构建的高性能流式 Markdown 创作工作台**
@@ -242,6 +300,8 @@ def render_release_notes(
 
     if prev_tag:
         compare_url = f"https://github.com/{repo}/compare/{prev_tag}...{tag}"
+    elif tag == "v1.2.0":
+        compare_url = f"https://github.com/{repo}/compare/v1.1.2...v1.2.0"
     elif tag == "v1.1.2":
         compare_url = f"https://github.com/{repo}/compare/v1.1.1...v1.1.2"
     elif tag == "v1.1.1":
@@ -277,7 +337,7 @@ def sync_existing_github_releases(repo: str) -> None:
         has_updater = "update-manifest.json" in asset_names or "SHA256SUMS.txt" in asset_names
         prev_tag = tags_sorted[idx + 1] if idx + 1 < len(tags_sorted) else None
 
-        if tag in HISTORICAL_NOTES or tag.startswith("v1.1") or has_updater:
+        if tag in HISTORICAL_NOTES or tag.startswith(("v1.1", "v1.2")) or has_updater:
             rendered = render_release_notes(
                 tag=tag,
                 has_updater=has_updater,

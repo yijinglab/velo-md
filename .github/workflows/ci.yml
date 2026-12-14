@@ -461,6 +461,24 @@ jobs:
         with:
           path: dist
 
+      - name: Install Runtime Libs for Headless Delta/Signing CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1 \
+            libfreetype6 \
+            libxcb1 \
+            libx11-xcb1 \
+            libxcb-render0 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libwayland-client0 \
+            libvulkan1
+
       - name: Package, Generate Delta Patches & Sign Manifest
         shell: bash
         env:
