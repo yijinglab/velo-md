@@ -9,6 +9,7 @@
 // 因此 `--gen-stress` / `--headless-bench` 的输出依然可见。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod delta;
 mod document;
 mod editor_view;
 mod file_io;
@@ -54,7 +55,7 @@ const FIRST_SCREEN_BLOCKS: usize = 25;
 const USAGE: &str = concat!(
     "velo-md v",
     env!("CARGO_PKG_VERSION"),
-    "\n\nUSAGE:\n    velo-md [FILE]                  以 GUI 模式打开 FILE（缺省为内置演示文档）\n    velo-md --gen-stress [OUT]      生成 50MB 压力测试文档（默认 50MB_stress.md）\n    velo-md --headless-bench [FILE] 云端无头验收：加载 / 索引 / 首屏 / 驻留内存\n    velo-md --help                  显示本帮助"
+    "\n\nUSAGE:\n    velo-md [FILE]                                以 GUI 模式打开 FILE（缺省为内置演示文档）\n    velo-md --gen-stress [OUT]                    生成 50MB 压力测试文档（默认 50MB_stress.md）\n    velo-md --headless-bench [FILE]               云端无头验收：加载 / 索引 / 首屏 / 驻留内存\n    velo-md --make-delta <OLD> <NEW> <OUT.vdelta> 生成自校验二进制差分更新补丁\n    velo-md --apply-delta <OLD> <PATCH> <OUT>     应用二进制差分更新补丁并校验双 SHA-256\n    velo-md --sign-file <FILE> <OUT.minisig>      使用环境变量 VELO_UPDATE_SIGNING_KEY 签名\n    velo-md --verify-file <FILE> <SIG> <PUBKEY>   使用 Ed25519 / Minisign 公钥严格验签\n    velo-md --help                                显示本帮助"
 );
 
 fn main() {
@@ -83,6 +84,100 @@ fn run() -> Result<()> {
         Some("--headless-bench") => {
             let path = args.next().unwrap_or_else(|| "50MB_stress.md".to_owned());
             headless_bench(&path)
+        }
+        Some("--make-delta") => {
+            let old_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --make-delta <OLD> <NEW> <OUT.vdelta>"))?;
+            let new_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --make-delta <OLD> <NEW> <OUT.vdelta>"))?;
+            let out_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --make-delta <OLD> <NEW> <OUT.vdelta>"))?;
+            let stats = delta::make_delta_files(
+                std::path::Path::new(&old_p),
+                std::path::Path::new(&new_p),
+                std::path::Path::new(&out_p),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let ratio = if stats.target_size > 0 {
+                (stats.delta_size as f64 / stats.target_size as f64) * 100.0
+            } else {
+                100.0
+            };
+            println!(
+                "[delta] {out_p} | base={} target={} delta={} ({ratio:.1}%) | base_sha={} target_sha={} delta_sha={}",
+                stats.source_size,
+                stats.target_size,
+                stats.delta_size,
+                stats.source_sha256,
+                stats.target_sha256,
+                stats.delta_sha256,
+            );
+            Ok(())
+        }
+        Some("--apply-delta") => {
+            let old_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --apply-delta <OLD> <PATCH> <OUT>"))?;
+            let patch_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --apply-delta <OLD> <PATCH> <OUT>"))?;
+            let out_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --apply-delta <OLD> <PATCH> <OUT>"))?;
+            let stats = delta::apply_delta_files(
+                std::path::Path::new(&old_p),
+                std::path::Path::new(&patch_p),
+                std::path::Path::new(&out_p),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "[delta] rebuilt {out_p} | {} bytes | sha256={}",
+                stats.target_size, stats.target_sha256
+            );
+            Ok(())
+        }
+        Some("--sign-file") => {
+            let in_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --sign-file <FILE> <OUT.minisig>"))?;
+            let out_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --sign-file <FILE> <OUT.minisig>"))?;
+            let secret = std::env::var("VELO_UPDATE_SIGNING_KEY").map_err(|_| {
+                anyhow::anyhow!("环境变量 VELO_UPDATE_SIGNING_KEY 未设置（需 64 位 Hex 或 32 字节 Base64 Ed25519 私钥种子）")
+            })?;
+            let payload = std::fs::read(&in_p).with_context(|| format!("读取 {in_p} 失败"))?;
+            let (minisig, pubkey) = delta::sign_ed25519_minisig(
+                &payload,
+                &secret,
+                &format!("velo-md release signature for {in_p}"),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            std::fs::write(&out_p, minisig.as_bytes())
+                .with_context(|| format!("写入签名 {out_p} 失败"))?;
+            println!("[sign] signed {in_p} -> {out_p} | pubkey={pubkey}");
+            Ok(())
+        }
+        Some("--verify-file") => {
+            let in_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --verify-file <FILE> <SIG> <PUBKEY>"))?;
+            let sig_p = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --verify-file <FILE> <SIG> <PUBKEY>"))?;
+            let pubkey = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("用法: --verify-file <FILE> <SIG> <PUBKEY>"))?;
+            let payload = std::fs::read(&in_p).with_context(|| format!("读取 {in_p} 失败"))?;
+            let sig_txt =
+                std::fs::read_to_string(&sig_p).with_context(|| format!("读取 {sig_p} 失败"))?;
+            delta::verify_ed25519_detached(&payload, &sig_txt, &pubkey)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("[verify] OK: {in_p} verified with Ed25519 strict check");
+            Ok(())
         }
         Some("--help" | "-h") => {
             println!("{USAGE}");

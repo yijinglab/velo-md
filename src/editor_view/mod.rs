@@ -369,6 +369,8 @@ enum UpdateUiState {
         channel: String,
         switched_mirror: bool,
         can_self_replace: bool,
+        used_delta: bool,
+        downloaded_bytes: u64,
     },
     Error {
         message: String,

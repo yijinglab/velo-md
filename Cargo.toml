@@ -38,6 +38,10 @@ rfd = "0.15"
 # 远程网络图片拉取与图床 HTTPS 上传（纯 Rust rustls + webpki-roots，零 OpenSSL 依赖）
 ureq = "2.10"
 
+# 更新包 Ed25519 / Minisign 非对称签名验证与 bsdiff 二进制差分补丁（纯 Rust，零 C 依赖）
+ed25519-dalek = "2.1"
+qbsdiff = "1.4"
+
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ico = "0.6"

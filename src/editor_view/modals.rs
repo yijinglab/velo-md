@@ -768,8 +768,21 @@ impl EditorView {
                             channel: done.channel_label,
                             switched_mirror: done.switched_to_mirror,
                             can_self_replace: done.can_windows_self_replace,
+                            used_delta: done.used_delta,
+                            downloaded_bytes: done.downloaded_bytes,
                         };
-                        this.show_toast("✓ 更新包已通过防劫持 SHA-256 严格校验", false);
+                        let toast_msg = if done.used_delta {
+                            this.tr(
+                                "✓ 差分补丁重建并已通过 SHA-256 严格校验",
+                                "✓ Delta patch reconstructed & verified via SHA-256",
+                            )
+                        } else {
+                            this.tr(
+                                "✓ 更新包已通过防劫持 SHA-256 严格校验",
+                                "✓ Update package verified via SHA-256",
+                            )
+                        };
+                        this.show_toast(toast_msg, false);
                     }
                     Err(err) => {
                         if err.message.contains("已取消") {
@@ -1370,7 +1383,17 @@ impl EditorView {
                 } else {
                     sha_full.clone()
                 };
-                let size_str = if info.display_size > 0 {
+                let size_str = if let Some(ref d) = info.delta_patch {
+                    format!(
+                        "{}（⚡ 差分补丁 {}）",
+                        if info.display_size > 0 {
+                            updater::format_human_bytes(info.display_size)
+                        } else {
+                            "全量包".to_owned()
+                        },
+                        updater::format_human_bytes(d.delta_size)
+                    )
+                } else if info.display_size > 0 {
                     updater::format_human_bytes(info.display_size)
                 } else {
                     "校验时确认".to_owned()
@@ -1431,7 +1454,11 @@ impl EditorView {
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.emerald))
-                                    .child("SHA-256 已锁定"),
+                                    .child(if info.ed25519_verified {
+                                        "Ed25519 + SHA-256"
+                                    } else {
+                                        "SHA-256 已锁定"
+                                    }),
                             ),
                     )
                     .child(
@@ -1700,6 +1727,8 @@ impl EditorView {
                 channel,
                 switched_mirror,
                 can_self_replace,
+                used_delta,
+                downloaded_bytes,
             } => {
                 let sha_short = if sha256_hex.len() >= 24 {
                     format!(
@@ -1713,10 +1742,15 @@ impl EditorView {
                 let saved_display = saved_path.display().to_string();
                 let path_for_reveal = saved_path.clone();
                 let linux_cmd = updater::linux_install_command_hint(saved_path);
-                let channel_info = if *switched_mirror {
-                    format!("下载通道：{channel}（自动加速）· 二进制头与 SHA-256 全量一致")
+                let delta_tag = if *used_delta {
+                    format!(" · ⚡ 差分下载 {}", updater::format_human_bytes(*downloaded_bytes))
                 } else {
-                    format!("下载通道：{channel} · 二进制头与 SHA-256 全量一致")
+                    String::new()
+                };
+                let channel_info = if *switched_mirror {
+                    format!("下载通道：{channel}（自动加速）{delta_tag} · 二进制头与 SHA-256 全量一致")
+                } else {
+                    format!("下载通道：{channel}{delta_tag} · 二进制头与 SHA-256 全量一致")
                 };
 
                 let mut actions = div().mt(px(2.0)).flex().flex_row().items_center().gap(px(8.0));

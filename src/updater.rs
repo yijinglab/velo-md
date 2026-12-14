@@ -30,6 +30,10 @@ use crate::settings::{self, parse_json, ChinaMirrorId, JsonVal, UpdateChannelMod
 /// 当前编译版本（唯一权威来源 `Cargo.toml`）。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 可选编译期固定的官方 Ed25519 / Minisign 发布公钥（由 CI 环境变量 `VELO_RELEASE_PUBKEY` 注入）。
+/// 配置后，更新器将对 `update-manifest.json` + `.minisig` 执行 `verify_strict` 非对称验签。
+pub const PINNED_RELEASE_PUBKEY: Option<&str> = option_env!("VELO_RELEASE_PUBKEY");
+
 /// 官方仓库固定标识（硬编码防窜库）。
 const CANONICAL_OWNER: &str = "yijinglab";
 const CANONICAL_REPO: &str = "velo-md";
@@ -182,6 +186,10 @@ pub fn ordered_mirrors(pref: ChinaMirrorId) -> Vec<&'static MirrorSpec> {
 /// 安全信任级别（展示在「关于」与启动更新提示条中）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustProof {
+    /// 官方通道 + Ed25519 / Minisign 非对称签名严格验签通过。
+    Ed25519SignedOfficial,
+    /// 大陆加速镜像通道，但清单已通过编译期固定公钥的 Ed25519 非对称签名严格验签。
+    Ed25519SignedMirror(&'static str),
     /// 直接通过 `rustls` HTTPS 从官方 `api.github.com` / `github.com` 获取并锁定 SHA-256。
     OfficialDirect,
     /// 由大陆加速镜像探测，但已与官方 `github.com` 核对 64 位 SHA-256 完全一致。
@@ -193,6 +201,8 @@ pub enum TrustProof {
 impl TrustProof {
     pub fn badge_text(&self) -> String {
         match self {
+            Self::Ed25519SignedOfficial => "Ed25519 非对称签名 + 官方 TLS 校验通过".to_owned(),
+            Self::Ed25519SignedMirror(_) => "Ed25519 非对称签名严格校验通过".to_owned(),
             Self::OfficialDirect => "官方 GitHub TLS 直连校验".to_owned(),
             Self::OfficialCrossVerified => "官方 GitHub SHA-256 交叉核验通过".to_owned(),
             Self::DualIndependentMirrorConsensus(_, _) => {
@@ -200,6 +210,17 @@ impl TrustProof {
             }
         }
     }
+}
+
+/// 二进制差分更新补丁元数据（由 CI 针对上一版本生成并写入 `update-manifest.json` 的 `deltas` 数组）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaPatchMeta {
+    pub from_version: String,
+    pub target_asset: String,
+    pub delta_name: String,
+    pub delta_size: u64,
+    pub delta_sha256: String,
+    pub base_sha256: String,
 }
 
 /// 经严格防劫持校验后确认可安装的新版本信息。
@@ -217,6 +238,9 @@ pub struct VerifiedUpdateInfo {
     /// 64 位小写十六进制 SHA-256 权威指纹。
     pub expected_sha256: String,
     pub trust_proof: TrustProof,
+    pub ed25519_verified: bool,
+    /// 若存在匹配本机当前版本的二进制差分补丁，则优先下载极小 `.vdelta` 补丁，失败自动回退完整包。
+    pub delta_patch: Option<DeltaPatchMeta>,
     pub detected_channel: String,
     pub switched_to_mirror: bool,
     pub elapsed_ms: u64,
@@ -297,6 +321,8 @@ pub struct VerifiedDownloadResult {
     pub channel_label: String,
     pub switched_to_mirror: bool,
     pub can_windows_self_replace: bool,
+    pub used_delta: bool,
+    pub downloaded_bytes: u64,
 }
 
 // ------------------------------------------------------------------ 内部清单解析模型
@@ -316,6 +342,8 @@ struct ReleaseManifest {
     published_at: String,
     notes: String,
     assets: Vec<ReleaseAssetMeta>,
+    deltas: Vec<DeltaPatchMeta>,
+    ed25519_verified: bool,
 }
 
 // ------------------------------------------------------------------ 严格 URL / 资产名 / 重定向安全门禁
@@ -337,8 +365,10 @@ pub fn is_allowed_asset_name(name: &str) -> bool {
     let valid_prefix = name.starts_with("Velo-MD-") || name.starts_with("velo-md");
     let valid_ext = name.ends_with(".exe")
         || name.ends_with(".zip")
+        || name.ends_with(".dmg")
         || name.ends_with(".tar.gz")
-        || name.ends_with(".deb");
+        || name.ends_with(".deb")
+        || name.ends_with(".vdelta");
     valid_prefix && valid_ext
 }
 
@@ -440,6 +470,22 @@ pub fn verify_package_magic_bytes(asset_name: &str, header: &[u8]) -> Result<(),
             return Ok(());
         }
         return Err("文件头校验失败：期望 Debian 安装包 (!<arch>)，实际内容疑似被劫持或损坏".to_owned());
+    }
+    if asset_name.ends_with(".vdelta") {
+        if header.len() >= 8 && &header[..8] == crate::delta::VDELTA_MAGIC {
+            return Ok(());
+        }
+        return Err("文件头校验失败：期望 Velo-MD 差分补丁 (VDELTA01)，实际内容疑似被劫持或损坏".to_owned());
+    }
+    if asset_name.ends_with(".dmg") {
+        let looks_like_html_or_json = header.starts_with(b"<")
+            || header.starts_with(b"<!")
+            || header.starts_with(b"{")
+            || header.starts_with(b"HTTP/");
+        if header.len() >= 8 && !looks_like_html_or_json {
+            return Ok(());
+        }
+        return Err("文件头校验失败：期望 macOS DMG 磁盘镜像，实际内容疑似劫持页或损坏".to_owned());
     }
     Err(format!("不支持的安装包格式：{asset_name}"))
 }
@@ -616,10 +662,12 @@ fn parse_github_release_json(raw: &str) -> Result<ReleaseManifest, String> {
         published_at,
         notes,
         assets,
+        deltas: Vec::new(),
+        ed25519_verified: false,
     })
 }
 
-/// 解析 CI 发布的 `update-manifest.json`。
+/// 解析 CI 发布的 `update-manifest.json`（含全量资产清单与可选 `deltas` 二进制差分补丁列表）。
 fn parse_update_manifest_json(raw: &str) -> Result<ReleaseManifest, String> {
     let root = match parse_json(raw).map_err(|e| format!("清单 JSON 解析失败: {e}"))? {
         JsonVal::Object(m) => m,
@@ -671,13 +719,94 @@ fn parse_update_manifest_json(raw: &str) -> Result<ReleaseManifest, String> {
         }
     }
 
+    let mut deltas = Vec::new();
+    if let Some(JsonVal::Array(arr)) = root.get("deltas") {
+        for item in arr {
+            let JsonVal::Object(obj) = item else {
+                continue;
+            };
+            let Some(JsonVal::Str(from_version)) = obj.get("from_version") else {
+                continue;
+            };
+            let Some(JsonVal::Str(target_asset)) = obj.get("target_asset") else {
+                continue;
+            };
+            let Some(JsonVal::Str(delta_name)) = obj.get("delta_name") else {
+                continue;
+            };
+            let Some(JsonVal::Str(delta_sha_raw)) = obj.get("delta_sha256") else {
+                continue;
+            };
+            let Some(JsonVal::Str(base_sha_raw)) = obj.get("base_sha256") else {
+                continue;
+            };
+            let delta_size = match obj.get("delta_size") {
+                Some(JsonVal::Num(n)) if *n > 0.0 && n.is_finite() => *n as u64,
+                _ => continue,
+            };
+            if !is_allowed_asset_name(target_asset)
+                || !is_allowed_asset_name(delta_name)
+                || !delta_name.ends_with(".vdelta")
+            {
+                continue;
+            }
+            let Some(delta_sha256) = normalize_sha256_field(delta_sha_raw) else {
+                continue;
+            };
+            let Some(base_sha256) = normalize_sha256_field(base_sha_raw) else {
+                continue;
+            };
+            deltas.push(DeltaPatchMeta {
+                from_version: from_version.trim().trim_start_matches(['v', 'V']).to_owned(),
+                target_asset: target_asset.clone(),
+                delta_name: delta_name.clone(),
+                delta_size,
+                delta_sha256,
+                base_sha256,
+            });
+        }
+    }
+
     Ok(ReleaseManifest {
         tag: version.tag_string(),
         version,
         published_at,
         notes: String::new(),
         assets,
+        deltas,
+        ed25519_verified: false,
     })
+}
+
+/// 严格校验经 Ed25519 / Minisign 签名的 `update-manifest.json` 原始字节并提取其差分补丁清单。
+#[allow(dead_code)]
+pub fn verify_signed_manifest_bytes(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    pubkey_text: &str,
+) -> Result<Vec<DeltaPatchMeta>, String> {
+    crate::delta::verify_ed25519_detached(manifest_bytes, sig_text, pubkey_text)?;
+    let raw = std::str::from_utf8(manifest_bytes)
+        .map_err(|_| "update-manifest.json 不是合法 UTF-8 文本".to_owned())?;
+    let parsed = parse_update_manifest_json(raw)?;
+    Ok(parsed.deltas)
+}
+
+/// 端到端差分重建并校验魔数与最终目标 64 位 SHA-256（供运行期更新器与 CI 红队单测共用）。
+pub fn reconstruct_package_from_delta(
+    base_bytes: &[u8],
+    delta_bytes: &[u8],
+    asset_name: &str,
+    expected_target_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    verify_package_magic_bytes("velo-md.vdelta", delta_bytes)?;
+    let rebuilt = crate::delta::apply_delta(base_bytes, delta_bytes)?;
+    verify_package_magic_bytes(asset_name, &rebuilt)?;
+    let actual = sha256_hex(&rebuilt);
+    if !constant_time_eq_hex(&actual, expected_target_sha256) {
+        return Err("安全拦截：差分重建后完整包 SHA-256 与官方声明不一致！".to_owned());
+    }
+    Ok(rebuilt)
 }
 
 /// 解析 GitHub Release 页面 `expanded_assets/<tag>` HTML（免受 60/hr API 限流，且自带服务端计算 `sha256:` 摘要）。
@@ -739,6 +868,8 @@ fn parse_expanded_assets_html(tag_raw: &str, html: &str) -> Result<ReleaseManife
         published_at,
         notes: String::new(),
         assets,
+        deltas: Vec::new(),
+        ed25519_verified: false,
     })
 }
 
@@ -867,8 +998,25 @@ fn fetch_web_latest_manifest(
         read_timeout,
         "application/json",
     ) {
-        if let Ok(parsed) = parse_update_manifest_json(&json_txt) {
+        if let Ok(mut parsed) = parse_update_manifest_json(&json_txt) {
             if parsed.version == ver && !parsed.assets.is_empty() {
+                if let Some(pinned_pk) = PINNED_RELEASE_PUBKEY {
+                    let sig_url = format!("{manifest_url}.minisig");
+                    if let Ok((sig_txt, _)) = fetch_text_checked(
+                        &sig_url,
+                        allowed_host,
+                        connect_timeout,
+                        read_timeout,
+                        "text/plain",
+                    ) {
+                        crate::delta::verify_ed25519_detached(
+                            json_txt.as_bytes(),
+                            &sig_txt,
+                            pinned_pk,
+                        )?;
+                        parsed.ed25519_verified = true;
+                    }
+                }
                 return Ok(parsed);
             }
         }
@@ -907,8 +1055,15 @@ fn fetch_official_github_manifest(
         "application/vnd.github+json",
     ) {
         Ok((json_txt, _)) => {
-            if let Ok(manifest) = parse_github_release_json(&json_txt) {
+            if let Ok(mut manifest) = parse_github_release_json(&json_txt) {
                 if !manifest.assets.is_empty() {
+                    // 尝试补充拉取同版本 `update-manifest.json`（获取差分补丁列表并执行 Ed25519 验签）
+                    enrich_manifest_with_signed_deltas(
+                        &mut manifest,
+                        None,
+                        connect_timeout,
+                        read_timeout,
+                    )?;
                     return Ok(manifest);
                 }
             }
@@ -919,6 +1074,55 @@ fn fetch_official_github_manifest(
             fetch_web_latest_manifest(None, connect_timeout, read_timeout)
         }
     }
+}
+
+fn enrich_manifest_with_signed_deltas(
+    manifest: &mut ReleaseManifest,
+    mirror: Option<&MirrorSpec>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(), String> {
+    let allowed_host = mirror.map(|m| m.host);
+    let clean_tag = &manifest.tag;
+    let manifest_url = match mirror {
+        Some(m) => format!(
+            "{}https://github.com/{CANONICAL_OWNER}/{CANONICAL_REPO}/releases/download/{clean_tag}/update-manifest.json",
+            m.prefix
+        ),
+        None => format!(
+            "https://github.com/{CANONICAL_OWNER}/{CANONICAL_REPO}/releases/download/{clean_tag}/update-manifest.json"
+        ),
+    };
+    let Ok((json_txt, _)) = fetch_text_checked(
+        &manifest_url,
+        allowed_host,
+        connect_timeout,
+        read_timeout,
+        "application/json",
+    ) else {
+        return Ok(());
+    };
+    let Ok(parsed) = parse_update_manifest_json(&json_txt) else {
+        return Ok(());
+    };
+    if parsed.version != manifest.version {
+        return Ok(());
+    }
+    if let Some(pinned_pk) = PINNED_RELEASE_PUBKEY {
+        let sig_url = format!("{manifest_url}.minisig");
+        if let Ok((sig_txt, _)) = fetch_text_checked(
+            &sig_url,
+            allowed_host,
+            connect_timeout,
+            read_timeout,
+            "text/plain",
+        ) {
+            crate::delta::verify_ed25519_detached(json_txt.as_bytes(), &sig_txt, pinned_pk)?;
+            manifest.ed25519_verified = true;
+        }
+    }
+    manifest.deltas = parsed.deltas;
+    Ok(())
 }
 
 fn fetch_mirror_manifest(
@@ -938,8 +1142,14 @@ fn fetch_mirror_manifest(
             read_timeout,
             "application/vnd.github+json",
         ) {
-            if let Ok(manifest) = parse_github_release_json(&json_txt) {
+            if let Ok(mut manifest) = parse_github_release_json(&json_txt) {
                 if !manifest.assets.is_empty() {
+                    enrich_manifest_with_signed_deltas(
+                        &mut manifest,
+                        Some(mirror),
+                        connect_timeout,
+                        read_timeout,
+                    )?;
                     return Ok(manifest);
                 }
             }
@@ -1156,8 +1366,15 @@ pub fn check_for_updates(
         ))
     })?;
 
-    // 4. 严格防劫持交叉核验：凡来自第三方镜像的更新，必须经官方源或独立双源哈希一致
-    let trust_proof = match source_mirror {
+    // 4. 严格防劫持交叉核验：若已通过编译期固定公钥 Ed25519 验签则直接获得最高加密信任；
+    //    否则凡来自第三方镜像的更新，必须经官方源或独立双源哈希一致。
+    let trust_proof = if manifest.ed25519_verified {
+        match source_mirror {
+            None => TrustProof::Ed25519SignedOfficial,
+            Some(primary_mirror) => TrustProof::Ed25519SignedMirror(primary_mirror.host),
+        }
+    } else {
+        match source_mirror {
         None => TrustProof::OfficialDirect,
         Some(primary_mirror) => {
             match cross_verify_with_official_github(
@@ -1222,7 +1439,11 @@ pub fn check_for_updates(
                 }
             }
         }
+    }
     };
+
+    // 匹配针对当前运行版本与当前可执行文件 SHA-256 的二进制差分补丁（仅当补丁小于完整包 75% 且本机基线匹配时启用）
+    let delta_patch = select_applicable_delta(&manifest.deltas, &asset.name, asset.display_size);
 
     let release_html_url = format!(
         "https://github.com/{CANONICAL_OWNER}/{CANONICAL_REPO}/releases/tag/{}",
@@ -1239,11 +1460,55 @@ pub fn check_for_updates(
         display_size: asset.display_size,
         expected_sha256: asset.sha256_hex,
         trust_proof,
+        ed25519_verified: manifest.ed25519_verified,
+        delta_patch,
         detected_channel: channel_label,
         switched_to_mirror,
         elapsed_ms,
         release_html_url,
     }))
+}
+
+fn current_exe_sha256_hex() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let mut f = fs::File::open(exe).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize_hex())
+}
+
+fn select_applicable_delta(
+    deltas: &[DeltaPatchMeta],
+    target_asset: &str,
+    full_size: u64,
+) -> Option<DeltaPatchMeta> {
+    // 差分原地重建目前适用于单可执行文件目标（如 Windows `velo-md.exe`）
+    if !target_asset.ends_with(".exe") {
+        return None;
+    }
+    let candidates: Vec<&DeltaPatchMeta> = deltas
+        .iter()
+        .filter(|d| {
+            d.from_version == CURRENT_VERSION
+                && d.target_asset == target_asset
+                && (full_size == 0 || d.delta_size < (full_size * 3) / 4)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let local_sha = current_exe_sha256_hex()?;
+    candidates
+        .into_iter()
+        .find(|d| constant_time_eq_hex(&d.base_sha256, &local_sha))
+        .cloned()
 }
 
 fn fetch_first_available_mirror(
@@ -1320,6 +1585,26 @@ pub fn download_and_verify_update(
         }
     }
 
+    // 0. 若存在匹配本机的二进制差分补丁，优先尝试下载极小 `.vdelta` 并在本地重建 + 全量 SHA-256 校验；
+    //    若任何非取消环节出错，自动静默回退至全量安装包下载，确保 100% 升级成功率。
+    if let Some(delta) = info.delta_patch.as_ref() {
+        if let Some(res) = try_download_and_apply_delta(
+            info,
+            delta,
+            &ver,
+            &staging_dir,
+            &attempts,
+            &progress,
+        )? {
+            return Ok(res);
+        }
+        // 回退全量包前恢复进度条总字节提示
+        progress
+            .total_bytes
+            .store(info.exact_size.unwrap_or(info.display_size), Ordering::Relaxed);
+        progress.downloaded_bytes.store(0, Ordering::Relaxed);
+    }
+
     let mut last_error: Option<UpdateError> = None;
 
     for (mirror_opt, enable_slow_watchdog) in attempts {
@@ -1354,7 +1639,7 @@ pub fn download_and_verify_update(
             Ok(actual_sha256) => {
                 let final_path = finalize_verified_package(&part_path, &info.version, &info.asset_name)
                     .map_err(|e| UpdateError::network(format!("写入已校验安装包失败: {e}")))?;
-
+                let downloaded_bytes = progress.downloaded_bytes.load(Ordering::Relaxed);
                 let can_windows_self_replace = cfg!(windows) && info.asset_name.ends_with(".exe");
                 return Ok(VerifiedDownloadResult {
                     saved_path: final_path,
@@ -1362,6 +1647,8 @@ pub fn download_and_verify_update(
                     channel_label,
                     switched_to_mirror: progress.switched_to_mirror.load(Ordering::Relaxed),
                     can_windows_self_replace,
+                    used_delta: false,
+                    downloaded_bytes,
                 });
             }
             Err(SingleDownloadFailure::Cancelled) => {
@@ -1394,6 +1681,113 @@ pub fn download_and_verify_update(
     }
 
     Err(last_error.unwrap_or_else(|| UpdateError::network("所有更新下载通道均失败")))
+}
+
+/// 尝试下载 `.vdelta` 差分补丁并基于当前可执行文件本地重建完整目标包；
+/// 若用户取消返回 `Err`，若通道或应用补丁失败则返回 `Ok(None)` 以无缝回退全量包下载。
+fn try_download_and_apply_delta(
+    info: &VerifiedUpdateInfo,
+    delta: &DeltaPatchMeta,
+    ver: &SemVer,
+    staging_dir: &Path,
+    attempts: &[(Option<&'static MirrorSpec>, bool)],
+    progress: &Arc<DownloadProgress>,
+) -> Result<Option<VerifiedDownloadResult>, UpdateError> {
+    let Ok(cur_exe_path) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    let Ok(base_bytes) = fs::read(&cur_exe_path) else {
+        return Ok(None);
+    };
+    if !constant_time_eq_hex(&sha256_hex(&base_bytes), &delta.base_sha256) {
+        return Ok(None);
+    }
+
+    progress.total_bytes.store(delta.delta_size, Ordering::Relaxed);
+    let delta_part = staging_dir.join(format!("{}.part", delta.delta_name));
+
+    for &(mirror_opt, enable_slow_watchdog) in attempts {
+        if progress.cancel_requested.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&delta_part);
+            return Err(UpdateError::network("已取消下载更新"));
+        }
+        let channel_label = match mirror_opt {
+            Some(m) => format!("{} (差分)", m.label),
+            None => "GitHub 官方直连 (差分)".to_owned(),
+        };
+        progress.set_channel(&channel_label);
+        progress.downloaded_bytes.store(0, Ordering::Relaxed);
+        progress.speed_bps.store(0, Ordering::Relaxed);
+
+        let Ok(url) = build_canonical_asset_url(mirror_opt, ver, &delta.delta_name) else {
+            return Ok(None);
+        };
+        let _ = fs::remove_file(&delta_part);
+
+        let mut delta_info = info.clone();
+        delta_info.asset_name = delta.delta_name.clone();
+        delta_info.exact_size = Some(delta.delta_size);
+        delta_info.display_size = delta.delta_size;
+        delta_info.expected_sha256 = delta.delta_sha256.clone();
+
+        match stream_download_and_verify_single(
+            &url,
+            mirror_opt.map(|m| m.host),
+            &delta_info,
+            &delta_part,
+            enable_slow_watchdog,
+            progress,
+        ) {
+            Ok(_) => {
+                let delta_bytes = match fs::read(&delta_part) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        let _ = fs::remove_file(&delta_part);
+                        return Ok(None);
+                    }
+                };
+                let _ = fs::remove_file(&delta_part);
+                let Ok(rebuilt) = reconstruct_package_from_delta(
+                    &base_bytes,
+                    &delta_bytes,
+                    &info.asset_name,
+                    &info.expected_sha256,
+                ) else {
+                    return Ok(None);
+                };
+                let rebuilt_part = staging_dir.join(format!("{}.rebuilt.part", info.asset_name));
+                if fs::write(&rebuilt_part, &rebuilt).is_err() {
+                    let _ = fs::remove_file(&rebuilt_part);
+                    return Ok(None);
+                }
+                let Ok(final_path) =
+                    finalize_verified_package(&rebuilt_part, &info.version, &info.asset_name)
+                else {
+                    let _ = fs::remove_file(&rebuilt_part);
+                    return Ok(None);
+                };
+                let can_windows_self_replace = cfg!(windows) && info.asset_name.ends_with(".exe");
+                return Ok(Some(VerifiedDownloadResult {
+                    saved_path: final_path,
+                    sha256_hex: info.expected_sha256.clone(),
+                    channel_label,
+                    switched_to_mirror: progress.switched_to_mirror.load(Ordering::Relaxed),
+                    can_windows_self_replace,
+                    used_delta: true,
+                    downloaded_bytes: delta.delta_size,
+                }));
+            }
+            Err(SingleDownloadFailure::Cancelled) => {
+                let _ = fs::remove_file(&delta_part);
+                return Err(UpdateError::network("已取消下载更新"));
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&delta_part);
+                continue;
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn stream_download_and_verify_single(
@@ -1535,7 +1929,12 @@ fn stream_download_and_verify_single(
         .map_err(|e| SingleDownloadFailure::Network(format!("刷新磁盘缓存失败: {e}")))?;
     drop(file);
 
-    if total_read < MIN_UPDATE_PACKAGE_BYTES {
+    let min_bytes = if info.asset_name.ends_with(".vdelta") {
+        crate::delta::VDELTA_HEADER_LEN as u64
+    } else {
+        MIN_UPDATE_PACKAGE_BYTES
+    };
+    if total_read < min_bytes {
         return Err(SingleDownloadFailure::SecurityViolation(format!(
             "安全拦截：下载文件仅 {total_read} 字节，低于最小安装包体积（疑似异常响应或截断）"
         )));
@@ -2163,5 +2562,70 @@ mod tests {
         assert!(verify_package_magic_bytes("Velo-MD-macOS-arm64.zip", html_portal).is_err());
         assert!(verify_package_magic_bytes("Velo-MD-Linux-x86_64.tar.gz", html_portal).is_err());
         assert!(verify_package_magic_bytes("velo-md_1.2.0_amd64.deb", html_portal).is_err());
+        assert!(verify_package_magic_bytes("velo-md-1.1.2-to-1.2.0.vdelta", html_portal).is_err());
+        assert!(verify_package_magic_bytes("Velo-MD-macOS-arm64.dmg", html_portal).is_err());
+        assert!(verify_package_magic_bytes("velo-md-1.1.2-to-1.2.0.vdelta", b"VDELTA01xxxxxxxx").is_ok());
+        assert!(verify_package_magic_bytes("Velo-MD-macOS-arm64.dmg", b"x\x01\x73\x0d\x62\x62\x60\x00").is_ok());
+    }
+
+    #[test]
+    fn signed_manifest_ed25519_and_delta_reconstruction_end_to_end() {
+        let mut base_exe = b"MZ\x90\x00\x03\x00\x00\x00".to_vec();
+        base_exe.resize(65_544, 0x41u8);
+        let mut new_exe = base_exe.clone();
+        new_exe[1024..1088].fill(0x5B);
+        new_exe.extend_from_slice(b"VELO_MD_V1_2_0_SECTION");
+
+        let delta_bytes = crate::delta::make_delta(&base_exe, &new_exe).expect("make_delta");
+        let base_sha = sha256_hex(&base_exe);
+        let new_sha = sha256_hex(&new_exe);
+        let delta_sha = sha256_hex(&delta_bytes);
+
+        let manifest_json = format!(
+            r#"{{
+              "repo": "yijinglab/velo-md",
+              "tag": "v1.2.0",
+              "version": "1.2.0",
+              "assets": [
+                {{ "name": "velo-md.exe", "size": {}, "sha256": "{new_sha}" }},
+                {{ "name": "Velo-MD-macOS-arm64.dmg", "size": 30000000, "sha256": "{new_sha}" }}
+              ],
+              "deltas": [
+                {{
+                  "from_version": "1.1.2",
+                  "target_asset": "velo-md.exe",
+                  "delta_name": "velo-md-1.1.2-to-1.2.0-windows-x64.vdelta",
+                  "delta_size": {},
+                  "delta_sha256": "{delta_sha}",
+                  "base_sha256": "{base_sha}"
+                }}
+              ]
+            }}"#,
+            new_exe.len(),
+            delta_bytes.len()
+        );
+
+        let seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let (sig, pubkey) =
+            crate::delta::sign_ed25519_minisig(manifest_json.as_bytes(), seed, "ci test")
+                .expect("sign");
+
+        let deltas =
+            verify_signed_manifest_bytes(manifest_json.as_bytes(), &sig, &pubkey).expect("verify");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].from_version, "1.1.2");
+        assert_eq!(deltas[0].delta_sha256, delta_sha);
+
+        let rebuilt =
+            reconstruct_package_from_delta(&base_exe, &delta_bytes, "velo-md.exe", &new_sha)
+                .expect("reconstruct");
+        assert_eq!(rebuilt, new_exe);
+
+        // 篡改目标 SHA-256 必须拦截
+        let wrong_sha = "0".repeat(64);
+        assert!(
+            reconstruct_package_from_delta(&base_exe, &delta_bytes, "velo-md.exe", &wrong_sha)
+                .is_err()
+        );
     }
 }
