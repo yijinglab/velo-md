@@ -849,7 +849,7 @@ impl EditorView {
         container.into_any_element()
     }
 
-    /// 渲染低阻力流式原地编辑块：紧贴正文排版高度、紧凑单行操作条（含 Alt+↑/↓ 块移位）+ 实时公式预览带。
+    /// 渲染激活态源码编辑卡片：四角分区布局（左上：+ 上方插块 / 移块 / 删除 / 完成；右上：格式与统计；左下：+ 下方插块；右下：快捷键提示）+ 实时公式预览带。
     pub(super) fn render_active_block(
         &self,
         ix: usize,
@@ -873,25 +873,25 @@ impl EditorView {
             self.formula_errors.get(&key).cloned()
         });
         let math_preview_h = if let Some((ref entry, _)) = live_math_preview {
-            (entry.logical_h + 26.0).clamp(42.0, 180.0)
+            (entry.logical_h + 30.0).clamp(46.0, 184.0)
         } else if live_latex.is_some() {
             46.0
         } else {
             0.0
         };
 
-        let base_h = self.base_heights.get(ix).copied().unwrap_or(96.0);
+        let base_h = self.base_heights.get(ix).copied().unwrap_or(128.0);
         let disp_h = self.display_height_for(ix, base_h);
         let cur_item_h = self
             .item_sizes
             .get(ix)
             .map(|s| s.height.as_f32())
             .unwrap_or(0.0);
-        let computed_h = ((live_lines as f32) * 21.0 + 62.0 + math_preview_h)
-            .clamp(94.0, 680.0)
+        let computed_h = ((live_lines as f32) * 21.0 + 96.0 + math_preview_h)
+            .clamp(128.0, 680.0)
             .max(disp_h.min(680.0))
             .max(cur_item_h);
-        let textarea_h = (computed_h - 48.0 - math_preview_h).max(40.0);
+        let textarea_h = (computed_h - 80.0 - math_preview_h).max(46.0);
 
         div()
             .id(("active-card", ix))
@@ -1064,11 +1064,11 @@ impl EditorView {
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(t.border_subtle))
+                    .border_color(rgb(t.accent))
                     .bg(rgb(t.bg_active_block))
                     .child(
                         div()
@@ -1083,8 +1083,8 @@ impl EditorView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            // 紧凑单行浮标工具条：左（上移/下移/+上/+下/删/完成）+ 右（格式与统计）
+                            .gap(px(5.0))
+                            // 卡片顶栏：左上角（+ 上方插块 / 上下移块 / 删除 / 完成）+ 右上角（格式与统计）
                             .child(
                                 div()
                                     .w_full()
@@ -1094,22 +1094,50 @@ impl EditorView {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(6.0))
+                                    // 左上角：+ 上方插块放在首位，随后为块移位、删除与完成
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(5.0))
                                             .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(("active-insert-above", ix))
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.bg_elevated))
+                                                    .border_1()
+                                                    .border_color(rgb(t.border_hairline))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev: &ClickEvent, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.insert_and_edit_before(Some(ix), window, cx);
+                                                        },
+                                                    ))
+                                                    .child(self.tr("+ 上方插块", "+ Insert Above")),
+                                            )
                                             .child(
                                                 div()
                                                     .id(("active-move-up", ix))
                                                     .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .py(px(1.5))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.bg_elevated))
                                                     .text_size(px(10.0))
-                                                    .text_color(rgb(t.text_secondary))
+                                                    .text_color(rgb(t.text_muted))
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
                                                     .on_mouse_down(
@@ -1128,11 +1156,11 @@ impl EditorView {
                                                 div()
                                                     .id(("active-move-down", ix))
                                                     .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .py(px(1.5))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.bg_elevated))
                                                     .text_size(px(10.0))
-                                                    .text_color(rgb(t.text_secondary))
+                                                    .text_color(rgb(t.text_muted))
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(rgb(t.bg_hover)))
                                                     .on_mouse_down(
@@ -1149,59 +1177,9 @@ impl EditorView {
                                             )
                                             .child(
                                                 div()
-                                                    .id(("active-insert-above", ix))
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(t.bg_elevated))
-                                                    .text_size(px(10.0))
-                                                    .text_color(rgb(t.text_secondary))
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev: &ClickEvent, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.insert_and_edit_before(Some(ix), window, cx);
-                                                        },
-                                                    ))
-                                                    .child(self.tr("+上", "+Up")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("active-insert-below", ix))
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(t.bg_elevated))
-                                                    .text_size(px(10.0))
-                                                    .text_color(rgb(t.text_secondary))
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(rgb(t.bg_hover)))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _ev: &ClickEvent, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.insert_and_edit_after(Some(ix), window, cx);
-                                                        },
-                                                    ))
-                                                    .child(self.tr("+下", "+Down")),
-                                            )
-                                            .child(
-                                                div()
                                                     .id(("active-delete", ix))
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.danger_bg))
                                                     .text_size(px(10.0))
@@ -1219,13 +1197,13 @@ impl EditorView {
                                                             this.delete_active_block(window, cx);
                                                         },
                                                     ))
-                                                    .child(self.tr("删", "Del")),
+                                                    .child(self.tr("删除", "Delete")),
                                             )
                                             .child(
                                                 div()
                                                     .id(("active-done", ix))
                                                     .px(px(7.0))
-                                                    .py(px(1.0))
+                                                    .py(px(1.5))
                                                     .rounded(px(4.0))
                                                     .bg(rgb(t.accent_soft_bg))
                                                     .text_size(px(10.0))
@@ -1247,6 +1225,7 @@ impl EditorView {
                                                     .child(self.tr("完成 (Esc)", "Done (Esc)")),
                                             ),
                                     )
+                                    // 右上角：实时格式标签 + 区块大小信息
                                     .child(
                                         div()
                                             .min_w_0()
@@ -1290,6 +1269,8 @@ impl EditorView {
                             body_col = body_col.child(
                                 div()
                                     .w_full()
+                                    .max_h(px(164.0))
+                                    .overflow_hidden()
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .rounded(px(6.0))
@@ -1338,6 +1319,58 @@ impl EditorView {
                                     )),
                             );
                         }
+
+                        // 卡片底栏：左下角（+ 下方插块）+ 右下角快捷键轻提示
+                        body_col = body_col.child(
+                            div()
+                                .w_full()
+                                .h(px(22.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id(("active-insert-below", ix))
+                                        .flex_shrink_0()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(t.bg_elevated))
+                                        .border_1()
+                                        .border_color(rgb(t.border_hairline))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(t.text_secondary))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.bg_hover)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _ev: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _ev: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.insert_and_edit_after(Some(ix), window, cx);
+                                            },
+                                        ))
+                                        .child(self.tr("+ 下方插块", "+ Insert Below")),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(t.text_muted))
+                                        .whitespace_nowrap()
+                                        .child(self.tr(
+                                            "Ctrl+Shift+Enter 上插 · Ctrl+Enter 下插",
+                                            "Ctrl+Shift+Enter Above · Ctrl+Enter Below",
+                                        )),
+                                ),
+                        );
 
                         body_col
                     }),

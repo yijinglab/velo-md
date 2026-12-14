@@ -864,6 +864,46 @@ impl Document {
             None => 0,
         };
 
+        // 若前一块（例如文末最后一块或无空行的紧凑标题块）末尾缺少空行分隔符，
+        // 补齐分隔符后再追加新块，防止用户在新块内输入正文后与前一块粘连合并。
+        if at > 0 {
+            let prev_ix = at - 1;
+            let prev_raw = self.block_text(prev_ix);
+            let pad = if prev_raw.ends_with("\n\n") || prev_raw.ends_with("\r\n\r\n") {
+                ""
+            } else if prev_raw.ends_with("\r\n") {
+                "\r\n"
+            } else if prev_raw.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            if !pad.is_empty() {
+                let prev_padded = format!("{prev_raw}{pad}");
+                let expected_inserted = index_blocks(payload.as_bytes()).len();
+                let combined = format!("{prev_padded}{payload}");
+                if index_blocks(prev_padded.as_bytes()).len() == 1
+                    && index_blocks(combined.as_bytes()).len() == 1 + expected_inserted
+                {
+                    let new_total = self
+                        .replace_span(prev_ix, 1, &combined)
+                        .map(|e| e.new_blocks)
+                        .unwrap_or(1 + expected_inserted);
+                    let inserted = new_total.saturating_sub(1).max(1);
+                    let had_redo = self.history.can_redo();
+                    self.history.push(EditRecord {
+                        index: prev_ix,
+                        old_text: prev_raw,
+                        new_text: combined,
+                        old_count: 1,
+                        new_count: new_total,
+                    });
+                    self.bump_revision(had_redo);
+                    return (at, inserted);
+                }
+            }
+        }
+
         // 复用 replace_span 的插入路径（count = 0），保留真实 new_blocks 以保证撤销/重做一致。
         let new_count = self
             .replace_span(at, 0, &payload)
@@ -885,6 +925,13 @@ impl Document {
     /// 在 `ix` 之后插入一个段落块；`None` 表示插到文档开头。返回新块索引。
     pub fn insert_block_after(&mut self, ix: Option<usize>, text: &str) -> usize {
         self.insert_blocks_after(ix, text).0
+    }
+
+    /// 在第 `ix` 块之前（上方）插入一个段落块；`0` 表示插到文档最顶部。返回新块索引。
+    pub fn insert_block_before(&mut self, ix: usize, text: &str) -> usize {
+        let clamped = ix.min(self.blocks.len());
+        let after_anchor = clamped.checked_sub(1);
+        self.insert_block_after(after_anchor, text)
     }
 
     /// 删除第 `ix` 块；若文档只剩最后一块，则重置为空白可编辑块，确保画布始终可点击。
@@ -2846,6 +2893,57 @@ msf5 >\n\
         assert_eq!(doc.edit_text(0), "第二段");
         assert!(doc.undo());
         assert_eq!(doc.edit_text(0), "第一段");
+    }
+
+    #[test]
+    fn insert_block_before_and_after_preserve_strict_order_and_eof_separators() {
+        // 末块无尾部空行的常见文件：上插必须严格在目标块之上，下插必须严格在目标块之下且绝不粘连。
+        let mut doc = Document::from_bytes("# 标题\n正文段落".as_bytes());
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.edit_text(0), "# 标题");
+        assert_eq!(doc.edit_text(1), "正文段落");
+
+        // 1) 在第 0 块上方插入空块并写入文本 -> 严格位于 "# 标题" 上方
+        let top_ix = doc.insert_block_before(0, "");
+        assert_eq!(top_ix, 0);
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(0), "");
+        assert_eq!(doc.edit_text(1), "# 标题");
+        doc.replace_block(top_ix, "置顶前言\n\n");
+        assert_eq!(doc.edit_text(0), "置顶前言");
+        assert_eq!(doc.edit_text(1), "# 标题");
+
+        // 2) 在第 2 块（"正文段落"）上方插入空块并写入文本 -> 严格位于 "# 标题" 下方、"正文段落" 上方
+        let mid_ix = doc.insert_block_before(2, "");
+        assert_eq!(mid_ix, 2);
+        assert_eq!(doc.block_count(), 4);
+        assert_eq!(doc.edit_text(1), "# 标题");
+        assert_eq!(doc.edit_text(2), "");
+        assert_eq!(doc.edit_text(3), "正文段落");
+        doc.replace_block(mid_ix, "插在正文上方\n\n");
+        assert_eq!(doc.edit_text(2), "插在正文上方");
+        assert_eq!(doc.edit_text(3), "正文段落");
+
+        // 3) 在文末无尾部空行的最后一块（"正文段落"）下方插入空块并写入文本 -> 不得与前一块粘连合并
+        let tail_ix = doc.insert_block_after(Some(3), "");
+        assert_eq!(tail_ix, 4);
+        assert_eq!(doc.block_count(), 5);
+        assert_eq!(doc.edit_text(3), "正文段落");
+        assert_eq!(doc.edit_text(4), "");
+        doc.replace_block(tail_ix, "插在正文下方\n\n");
+        let reparsed = Document::from_bytes(doc.full_text().as_bytes());
+        assert_eq!(reparsed.block_count(), 5);
+        assert_eq!(reparsed.edit_text(0), "置顶前言");
+        assert_eq!(reparsed.edit_text(1), "# 标题");
+        assert_eq!(reparsed.edit_text(2), "插在正文上方");
+        assert_eq!(reparsed.edit_text(3), "正文段落");
+        assert_eq!(reparsed.edit_text(4), "插在正文下方");
+
+        // 撤销末块编辑与下插，完整回到 4 块
+        assert!(doc.undo());
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 4);
+        assert_eq!(doc.edit_text(3), "正文段落");
     }
 }
 

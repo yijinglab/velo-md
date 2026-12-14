@@ -1140,12 +1140,12 @@ impl Render for EditorView {
                             );
                             self.formulas
                                 .get(&key)
-                                .map(|e| (e.logical_h + 26.0).clamp(42.0, 180.0))
+                                .map(|e| (e.logical_h + 30.0).clamp(46.0, 184.0))
                                 .unwrap_or(46.0)
                         })
                         .unwrap_or(0.0);
-                    let card_h = ((live_lines as f32) * 21.0 + 62.0 + math_extra)
-                        .clamp(94.0, 680.0)
+                    let card_h = ((live_lines as f32) * 21.0 + 96.0 + math_extra)
+                        .clamp(128.0, 680.0)
                         .max(disp_h.min(680.0));
                     (card_h, 2.0)
                 };

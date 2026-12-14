@@ -91,8 +91,8 @@ impl EditorView {
             } else {
                 0.0
             };
-            ((lines as f32) * 21.0 + 62.0 + math_extra)
-                .clamp(94.0, 680.0)
+            ((lines as f32) * 21.0 + 96.0 + math_extra)
+                .clamp(128.0, 680.0)
                 .max(disp_h.min(680.0))
         };
 
@@ -466,17 +466,16 @@ impl EditorView {
         } else {
             before
         };
-        let after_anchor = match target_ix {
-            Some(0) | None => None,
-            Some(ix) => Some(ix.saturating_sub(1)),
+        let new_ix = match target_ix {
+            Some(ix) => self.doc.insert_block_before(ix, ""),
+            None => self.doc.insert_block_after(None, ""),
         };
-        let new_ix = self.doc.insert_block_after(after_anchor, "");
         self.splice_heights(new_ix, 0, 1);
         self.parsed_cache.clear();
         self.refresh_headings_after_edit(new_ix, 0, 1, false);
+        self.activate_block(new_ix, window, cx);
         self.scroll_handle
             .scroll_to_item(new_ix, ScrollStrategy::Center);
-        self.activate_block(new_ix, window, cx);
     }
 
     /// 在 `after` 之后（下方）插入新段落块并立即进入编辑态。
@@ -491,22 +490,22 @@ impl EditorView {
             self.commit_active_block_with_span(None, cx)
                 .map(|(ix, count)| {
                     if count == 0 {
-                        ix.saturating_sub(1)
+                        ix.checked_sub(1)
                     } else {
-                        ix + count - 1
+                        Some(ix + count - 1)
                     }
                 })
-                .or(after)
+                .unwrap_or(after)
         } else {
-            after
+            after.or_else(|| self.doc.block_count().checked_sub(1))
         };
         let new_ix = self.doc.insert_block_after(base_anchor, "");
         self.splice_heights(new_ix, 0, 1);
         self.parsed_cache.clear();
         self.refresh_headings_after_edit(new_ix, 0, 1, false);
+        self.activate_block(new_ix, window, cx);
         self.scroll_handle
             .scroll_to_item(new_ix, ScrollStrategy::Center);
-        self.activate_block(new_ix, window, cx);
     }
 
     /// 删除当前激活块（支持 `Ctrl+Z` 完整撤销）。
@@ -845,15 +844,15 @@ impl EditorView {
                 .1
         } else {
             let lines = text.split('\n').count().max(1);
-            let base_h = self.base_heights.get(ix).copied().unwrap_or(96.0);
+            let base_h = self.base_heights.get(ix).copied().unwrap_or(128.0);
             let disp_h = self.display_height_for(ix, base_h);
             let math_extra = if first_latex_in_text(text).is_some() {
                 46.0
             } else {
                 0.0
             };
-            ((lines as f32) * 21.0 + 62.0 + math_extra)
-                .clamp(94.0, 680.0)
+            ((lines as f32) * 21.0 + 96.0 + math_extra)
+                .clamp(128.0, 680.0)
                 .max(disp_h.min(680.0))
         };
         self.set_item_height(ix, active_h);
