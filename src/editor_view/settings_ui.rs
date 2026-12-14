@@ -980,16 +980,25 @@ impl EditorView {
 
         let (page_title, page_desc) = match self.settings_tab {
             0 => (
-                "外观与排版",
-                "自定义界面主题、正文字体族与阅读韵律，所有调整实时重算虚拟列表行高",
+                self.tr("外观、语言与排版", "Appearance, Language & Typography"),
+                self.tr(
+                    "切换中英双语界面、明暗主题与阅读韵律，所有调整实时重算虚拟列表行高",
+                    "Switch UI language, color theme, and typography rhythm with instant relayout",
+                ),
             ),
             1 => (
-                "存储与缓存",
-                "管理远程图片本地磁盘缓存池、未保存草稿图片落盘目录与本机配置文件",
+                self.tr("存储、自动保存与缓存", "Storage, Auto-Save & Cache"),
+                self.tr(
+                    "管理防抖自动保存、远程图片本地磁盘缓存池与本机配置文件",
+                    "Configure debounced auto-save, remote image disk cache, and local settings path",
+                ),
             ),
             _ => (
-                "云端图床服务",
-                "粘贴、拖入或插入图片时后台静默上传并替换为公网链接，失败自动回退本地",
+                self.tr("云端图床服务", "Cloud Image Hosting"),
+                self.tr(
+                    "粘贴、拖入或插入图片时后台静默上传并替换为公网链接，失败自动回退本地",
+                    "Auto-upload pasted/dropped images in background with automatic local fallback",
+                ),
             ),
         };
 
@@ -1579,11 +1588,128 @@ impl EditorView {
                         .child(right)
                 };
 
+                let is_zh = self.lang() == crate::settings::UiLang::ZhCn;
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
+                    // 区块零：界面语言切换（实时双语热切，无需重启）
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(rgb(t.border_hairline))
+                            .bg(rgb(t.bg_elevated))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_primary))
+                                            .child(self.tr(
+                                                "界面语言 / Interface Language",
+                                                "Interface Language / 界面语言",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_muted))
+                                            .child(self.tr(
+                                                "切换后立即热更新菜单、工具栏、面板与设置，无需重启",
+                                                "Switches menus, toolbar, command palette & settings live without restart",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p(px(2.5))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(t.bg_frame))
+                                    .border_1()
+                                    .border_color(rgb(t.border_hairline))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .id("settings-lang-zh")
+                                            .px(px(12.0))
+                                            .py(px(4.5))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(if is_zh { t.accent } else { t.bg_frame }))
+                                            .text_size(px(11.0))
+                                            .font_weight(if is_zh {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if is_zh {
+                                                0xFFFF_FFFF
+                                            } else {
+                                                t.text_secondary
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(rgb(if is_zh { t.accent } else { t.bg_hover }))
+                                            })
+                                            .on_click(cx.listener(
+                                                |this, _ev: &ClickEvent, _window, cx| {
+                                                    this.set_language(
+                                                        crate::settings::UiLang::ZhCn,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child("简体中文"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-lang-en")
+                                            .px(px(12.0))
+                                            .py(px(4.5))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(if !is_zh { t.accent } else { t.bg_frame }))
+                                            .text_size(px(11.0))
+                                            .font_weight(if !is_zh {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if !is_zh {
+                                                0xFFFF_FFFF
+                                            } else {
+                                                t.text_secondary
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(rgb(if !is_zh { t.accent } else { t.bg_hover }))
+                                            })
+                                            .on_click(cx.listener(
+                                                |this, _ev: &ClickEvent, _window, cx| {
+                                                    this.set_language(
+                                                        crate::settings::UiLang::EnUs,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child("English"),
+                                    ),
+                            ),
+                    )
                     // 区块一：界面主题卡片
                     .child(
                         div()
@@ -1602,13 +1728,16 @@ impl EditorView {
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(t.text_secondary))
-                                            .child("界面主题"),
+                                            .child(self.tr("界面主题", "Color Theme")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(rgb(t.text_muted))
-                                            .child("快捷键 Ctrl+Shift+L 快速切换"),
+                                            .child(self.tr(
+                                                "快捷键 Ctrl+Shift+L 快速切换",
+                                                "Toggle quickly with Ctrl+Shift+L",
+                                            )),
                                     ),
                             )
                             .child(
@@ -1619,15 +1748,21 @@ impl EditorView {
                                     .gap(px(12.0))
                                     .child(self.settings_theme_card(
                                         true,
-                                        "暗黑极客 · Dark Geek",
-                                        "深邃蓝灰护眼画布与 Indigo 焦点光晕",
+                                        self.tr("暗黑极客 · Dark Geek", "Dark Geek"),
+                                        self.tr(
+                                            "深邃蓝灰护眼画布与 Indigo 焦点光晕",
+                                            "Deep slate canvas with indigo focus glow",
+                                        ),
                                         t,
                                         cx,
                                     ))
                                     .child(self.settings_theme_card(
                                         false,
-                                        "暖白纸感 · Warm Paper",
-                                        "温润象牙白纸面质感，适合日间长文创作",
+                                        self.tr("暖白纸感 · Warm Paper", "Warm Paper"),
+                                        self.tr(
+                                            "温润象牙白纸面质感，适合日间长文创作",
+                                            "Warm ivory paper palette for daytime writing",
+                                        ),
                                         t,
                                         cx,
                                     )),
@@ -3011,7 +3146,7 @@ impl EditorView {
                                                             .text_size(px(13.5))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(rgb(t.text_primary))
-                                                            .child("偏好设置"),
+                                                            .child(self.tr("偏好设置", "Preferences")),
                                                     )
                                                     .child(
                                                         div()
@@ -3036,28 +3171,28 @@ impl EditorView {
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(t.text_muted))
-                                            .child("配置分类"),
+                                            .child(self.tr("配置分类", "Categories")),
                                     )
                                     .child(self.settings_nav_item(
                                         0,
                                         IconName::Palette,
-                                        "外观与排版",
-                                        "主题 · 字体 · 阅读韵律",
+                                        self.tr("外观与排版", "Appearance"),
+                                        self.tr("语言 · 主题 · 字体", "Language · Theme · Font"),
                                         t,
                                         cx,
                                     ))
                                     .child(self.settings_nav_item(
                                         1,
                                         IconName::HardDrive,
-                                        "存储与缓存",
-                                        "临时目录 · 磁盘缓存",
+                                        self.tr("存储与缓存", "Storage"),
+                                        self.tr("自动保存 · 缓存目录", "Auto-save · Cache"),
                                         t,
                                         cx,
                                     ))
                                     .child(self.settings_nav_item(
                                         2,
                                         IconName::Globe,
-                                        "云端图床",
+                                        self.tr("云端图床", "Image Host"),
                                         "GitHub · COS · OSS · Web",
                                         t,
                                         cx,
@@ -3235,7 +3370,10 @@ impl EditorView {
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(rgb(t.text_muted))
-                                                    .child("所有修改实时生效并自动持久化至本机配置"),
+                                                    .child(self.tr(
+                                                        "所有修改实时生效并自动持久化至本机配置",
+                                                        "All changes apply live and persist automatically",
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -3272,7 +3410,7 @@ impl EditorView {
                                                             .xsmall()
                                                             .text_color(rgb(t.text_secondary)),
                                                     )
-                                                    .child("保存配置"),
+                                                    .child(self.tr("保存配置", "Save")),
                                             )
                                             .child(
                                                 div()
@@ -3292,7 +3430,7 @@ impl EditorView {
                                                             this.close_settings(window, cx);
                                                         },
                                                     ))
-                                                    .child("完成 (Esc)"),
+                                                    .child(self.tr("完成 (Esc)", "Done (Esc)")),
                                             ),
                                     ),
                             ),

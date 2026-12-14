@@ -163,7 +163,10 @@ impl EditorView {
                         div()
                             .text_size(px(13.5))
                             .text_color(rgb(t.text_secondary))
-                            .child("Rust构建的高性能流式Markdown创作工作台"),
+                            .child(self.tr(
+                                "Rust构建的高性能流式Markdown创作工作台",
+                                "High-Performance Native Rust Markdown Studio",
+                            )),
                     )
                     .child(
                         div()
@@ -171,9 +174,21 @@ impl EditorView {
                             .flex_row()
                             .gap(px(8.0))
                             .mt(px(2.0))
-                            .child(pill_badge("50MB 秒开 < 100ms", t.emerald, t.emerald_soft_bg))
-                            .child(pill_badge("120Hz 虚拟滚动", t.accent_bar, t.accent_soft_bg))
-                            .child(pill_badge("BGRA8 2x Typst 公式", t.amber, t.amber_soft_bg)),
+                            .child(pill_badge(
+                                self.tr("50MB 秒开 < 100ms", "50MB Open < 100ms"),
+                                t.emerald,
+                                t.emerald_soft_bg,
+                            ))
+                            .child(pill_badge(
+                                self.tr("120Hz 虚拟滚动", "120Hz Virtual Scroll"),
+                                t.accent_bar,
+                                t.accent_soft_bg,
+                            ))
+                            .child(pill_badge(
+                                self.tr("BGRA8 2x Typst 公式", "BGRA8 2x Typst Math"),
+                                t.amber,
+                                t.amber_soft_bg,
+                            )),
                     )
                     .child(
                         div()
@@ -185,8 +200,11 @@ impl EditorView {
                             .gap(px(12.0))
                             .child(self.welcome_card(
                                 "CTRL+O",
-                                "打开 Markdown 文稿",
-                                "零拷贝 mmap 加载本地 .md / .txt",
+                                self.tr("打开 Markdown 文稿", "Open Markdown File"),
+                                self.tr(
+                                    "零拷贝 mmap 加载本地 .md / .txt",
+                                    "Zero-copy mmap load for .md / .txt",
+                                ),
                                 true,
                                 WelcomeAction::Open,
                                 t,
@@ -194,8 +212,11 @@ impl EditorView {
                             ))
                             .child(self.welcome_card(
                                 "CTRL+SHIFT+O",
-                                "打开工作区文件夹",
-                                "在左侧文件树浏览并切换多篇文稿",
+                                self.tr("打开工作区文件夹", "Open Workspace Folder"),
+                                self.tr(
+                                    "在左侧文件树浏览并切换多篇文稿",
+                                    "Browse & search documents in sidebar",
+                                ),
                                 false,
                                 WelcomeAction::OpenFolder,
                                 t,
@@ -203,8 +224,11 @@ impl EditorView {
                             ))
                             .child(self.welcome_card(
                                 "CTRL+N",
-                                "新建空白文稿",
-                                "立即聚焦编辑块，支持实时公式",
+                                self.tr("新建空白文稿", "New Blank Document"),
+                                self.tr(
+                                    "立即聚焦编辑块，支持实时公式",
+                                    "Start writing with live math & Mermaid",
+                                ),
                                 false,
                                 WelcomeAction::New,
                                 t,
@@ -212,8 +236,11 @@ impl EditorView {
                             ))
                             .child(self.welcome_card(
                                 "SHOWCASE",
-                                "打开交互演示文稿",
-                                "体验表格、任务框、分栏与 2x 公式",
+                                self.tr("打开交互演示文稿", "Interactive Showcase"),
+                                self.tr(
+                                    "体验表格、任务框、分栏与 2x 公式",
+                                    "Try tables, tasks, split view & 2x math",
+                                ),
                                 false,
                                 WelcomeAction::Showcase,
                                 t,
@@ -221,8 +248,11 @@ impl EditorView {
                             ))
                             .child(self.welcome_card(
                                 "BENCHMARK",
-                                "50MB 极限压测",
-                                "生成 50 万段 + 5000 矩阵 + 5MB Base64",
+                                self.tr("50MB 极限压测", "50MB Stress Benchmark"),
+                                self.tr(
+                                    "生成 50 万段 + 5000 矩阵 + 5MB Base64",
+                                    "500k blocks + 5k matrices + 5MB Base64",
+                                ),
                                 false,
                                 WelcomeAction::Stress,
                                 t,
@@ -245,12 +275,12 @@ impl EditorView {
                             .gap(px(16.0))
                             .text_size(px(11.0))
                             .text_color(rgb(t.text_muted))
-                            .child("Alt+F → 文件菜单")
-                            .child("单击段落 → 源码卡片")
-                            .child("Ctrl+Shift+D → 分栏对照")
-                            .child("双击公式 → 2x Retina 放大")
-                            .child("Ctrl+P → 印刷级打印/PDF")
-                            .child("Ctrl+H → 查找与替换"),
+                            .child(self.tr("Ctrl+K → 命令面板", "Ctrl+K → Command Palette"))
+                            .child(self.tr("单击段落 → 流式编辑", "Click Block → Inline Edit"))
+                            .child(self.tr("Ctrl+Shift+D → 分栏对照", "Ctrl+Shift+D → Split View"))
+                            .child(self.tr("双击公式 → 2x Retina 放大", "Double-click Math → 2x Zoom"))
+                            .child(self.tr("矢量 PDF → Typst 原生直出", "Vector PDF → Native Typst"))
+                            .child(self.tr("Ctrl+Shift+F → 跨文件搜索", "Ctrl+Shift+F → Global Search")),
                     ),
             )
     }
@@ -503,19 +533,25 @@ impl EditorView {
             );
         }
 
-        // 标准桌面一级菜单栏（顶部菜单栏左侧不重复显示 Logo 与软件名，直接从「文件(F)」开始）
+        // 标准桌面一级菜单栏（顶部菜单栏左侧不重复显示 Logo 与软件名，直接从「文件(F)」/「File」开始）
         bar = bar.child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .child(self.top_menu_trigger(MenuId::File, "文件(F)", 0, t, cx))
-                .child(self.top_menu_trigger(MenuId::Edit, "编辑(E)", 1, t, cx))
-                .child(self.top_menu_trigger(MenuId::Paragraph, "段落(P)", 2, t, cx))
-                .child(self.top_menu_trigger(MenuId::Format, "格式(O)", 3, t, cx))
-                .child(self.top_menu_trigger(MenuId::View, "视图(V)", 4, t, cx))
-                .child(self.top_menu_trigger(MenuId::Help, "帮助(H)", 5, t, cx)),
+                .child(self.top_menu_trigger(MenuId::File, self.tr("文件(F)", "File"), 0, t, cx))
+                .child(self.top_menu_trigger(MenuId::Edit, self.tr("编辑(E)", "Edit"), 1, t, cx))
+                .child(self.top_menu_trigger(
+                    MenuId::Paragraph,
+                    self.tr("段落(P)", "Block"),
+                    2,
+                    t,
+                    cx,
+                ))
+                .child(self.top_menu_trigger(MenuId::Format, self.tr("格式(O)", "Format"), 3, t, cx))
+                .child(self.top_menu_trigger(MenuId::View, self.tr("视图(V)", "View"), 4, t, cx))
+                .child(self.top_menu_trigger(MenuId::Help, self.tr("帮助(H)", "Help"), 5, t, cx)),
         );
 
         if !self.welcome {
@@ -753,7 +789,7 @@ impl EditorView {
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.amber))
-                                .child("● 未保存")
+                                .child(self.tr("● 未保存", "● Unsaved"))
                         } else {
                             div()
                         }),
@@ -804,7 +840,7 @@ impl EditorView {
             );
         }
 
-        // 设置与主题一键切换
+        // 语言、设置与主题一键切换
         let theme_icon = if self.dark {
             IconName::Sun
         } else {
@@ -812,6 +848,37 @@ impl EditorView {
         };
         let settings_active = self.settings_open;
         bar.child(
+            div()
+                .id("hdr-lang-toggle")
+                .h(px(26.0))
+                .px(px(7.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(rgb(t.border_hairline))
+                .bg(rgb(t.bg_elevated))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.text_secondary))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.bg_hover)).text_color(rgb(t.text_primary)))
+                .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                    let hint = this.tr(
+                        "切换界面语言：简体中文 / English",
+                        "Switch UI language: English / 简体中文",
+                    );
+                    this.hovered_hint = if *hovered { Some(hint) } else { None };
+                    cx.notify();
+                }))
+                .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                    this.open_menu = None;
+                    this.toggle_language(cx);
+                }))
+                .child(self.lang().short_code()),
+        )
+        .child(
             div()
                 .id("hdr-settings")
                 .h(px(26.0))
@@ -1018,7 +1085,7 @@ impl EditorView {
                 panel = panel
                     .child(self.menu_item_row(
                         101,
-                        "新建文稿".to_owned(),
+                        self.tr("新建文稿", "New Document").to_owned(),
                         "Ctrl+N",
                         false,
                         false,
@@ -1028,7 +1095,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         102,
-                        "新建窗口".to_owned(),
+                        self.tr("新建窗口", "New Window").to_owned(),
                         "Ctrl+Shift+N",
                         false,
                         false,
@@ -1039,7 +1106,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         103,
-                        "打开...".to_owned(),
+                        self.tr("打开...", "Open...").to_owned(),
                         "Ctrl+O",
                         false,
                         false,
@@ -1049,7 +1116,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         104,
-                        "打开文件夹...".to_owned(),
+                        self.tr("打开文件夹...", "Open Folder...").to_owned(),
                         "Ctrl+Shift+O",
                         false,
                         false,
@@ -1059,12 +1126,12 @@ impl EditorView {
                     ));
 
                 if !self.recent_files.is_empty() {
-                    panel = panel.child(self.menu_section_header("最近打开", t));
+                    panel = panel.child(self.menu_section_header(self.tr("最近打开", "Recent"), t));
                     for (ri, path) in self.recent_files.iter().take(5).enumerate() {
                         let name = path
                             .file_name()
                             .and_then(|s| s.to_str())
-                            .unwrap_or("文档")
+                            .unwrap_or("Document")
                             .to_owned();
                         let target = path.clone();
                         panel = panel.child(self.menu_item_row(
@@ -1086,14 +1153,15 @@ impl EditorView {
                     }
                     panel = panel.child(self.menu_item_row(
                         149,
-                        "清空最近打开记录".to_owned(),
+                        self.tr("清空最近打开记录", "Clear Recent Files").to_owned(),
                         "",
                         false,
                         false,
                         t,
                         |this, _, _window, cx| {
                             file_io::clear_recent_files(&mut this.recent_files);
-                            this.show_toast("已清空最近打开记录", false);
+                            let msg = this.tr("已清空最近打开记录", "Cleared recent files");
+                            this.show_toast(msg, false);
                             cx.notify();
                         },
                         cx,
@@ -1104,7 +1172,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         105,
-                        "保存".to_owned(),
+                        self.tr("保存", "Save").to_owned(),
                         "Ctrl+S",
                         false,
                         no_doc,
@@ -1116,7 +1184,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         106,
-                        "另存为...".to_owned(),
+                        self.tr("另存为...", "Save As...").to_owned(),
                         "Ctrl+Shift+S",
                         false,
                         no_doc,
@@ -1129,7 +1197,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         107,
-                        "导入 (HTML / CSV / LaTeX / 代码)...".to_owned(),
+                        self.tr("导入 (HTML / CSV / LaTeX / 代码)...", "Import (HTML / CSV / LaTeX / Code)...").to_owned(),
                         "",
                         false,
                         false,
@@ -1139,10 +1207,10 @@ impl EditorView {
                         },
                         cx,
                     ))
-                    .child(self.menu_section_header("导出", t))
+                    .child(self.menu_section_header(self.tr("导出", "Export"), t))
                     .child(self.menu_item_row(
                         119,
-                        "导出为矢量 PDF (.pdf)...".to_owned(),
+                        self.tr("导出为矢量 PDF (.pdf)...", "Export Vector PDF (.pdf)...").to_owned(),
                         "Typst",
                         false,
                         no_doc,
@@ -1152,7 +1220,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         108,
-                        "导出为 HTML (.html)...".to_owned(),
+                        self.tr("导出为 HTML (.html)...", "Export HTML (.html)...").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1162,7 +1230,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         109,
-                        "导出为 Typst 源码 (.typ)...".to_owned(),
+                        self.tr("导出为 Typst 源码 (.typ)...", "Export Typst Source (.typ)...").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1172,7 +1240,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         110,
-                        "导出为纯文本 (.txt)...".to_owned(),
+                        self.tr("导出为纯文本 (.txt)...", "Export Plain Text (.txt)...").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1183,7 +1251,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         111,
-                        "打印 / 另存为 PDF...".to_owned(),
+                        self.tr("打印 / 浏览器 PDF...", "Print / Browser PDF...").to_owned(),
                         "Ctrl+P",
                         false,
                         no_doc,
@@ -1194,7 +1262,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         114,
-                        "设置（字体 / 临时目录 / 图床）...".to_owned(),
+                        self.tr("设置（语言 / 字体 / 缓存 / 图床）...", "Preferences (Language / Font / Cloud)...").to_owned(),
                         "Ctrl+,",
                         false,
                         false,
@@ -1205,7 +1273,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         112,
-                        "关闭当前文稿".to_owned(),
+                        self.tr("关闭当前文稿", "Close Document").to_owned(),
                         "Ctrl+W",
                         false,
                         no_doc,
@@ -1217,7 +1285,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         113,
-                        "退出 Velo-MD".to_owned(),
+                        self.tr("退出 Velo-MD", "Quit Velo-MD").to_owned(),
                         "Ctrl+Q",
                         false,
                         false,
@@ -1234,7 +1302,7 @@ impl EditorView {
                 panel = panel
                     .child(self.menu_item_row(
                         201,
-                        "撤销".to_owned(),
+                        self.tr("撤销", "Undo").to_owned(),
                         "Ctrl+Z",
                         false,
                         !can_undo,
@@ -1246,7 +1314,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         202,
-                        "重做".to_owned(),
+                        self.tr("重做", "Redo").to_owned(),
                         "Ctrl+Y",
                         false,
                         !can_redo,
@@ -1259,7 +1327,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         208,
-                        "粘贴 / 粘贴剪贴板图片".to_owned(),
+                        self.tr("粘贴 / 粘贴剪贴板图片", "Paste Text / Clipboard Image").to_owned(),
                         "Ctrl+V",
                         false,
                         false,
@@ -1269,7 +1337,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         203,
-                        "复制全文 Markdown".to_owned(),
+                        self.tr("复制全文 Markdown", "Copy Full Markdown").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1278,14 +1346,15 @@ impl EditorView {
                             this.commit_active_block(Some(window), cx);
                             let full = this.doc.full_text();
                             cx.write_to_clipboard(ClipboardItem::new_string(full));
-                            this.show_toast("✓ 已复制全文 Markdown 到剪贴板", false);
+                            let msg = this.tr("✓ 已复制全文 Markdown 到剪贴板", "✓ Copied full Markdown");
+                            this.show_toast(msg, false);
                             cx.notify();
                         },
                         cx,
                     ))
                     .child(self.menu_item_row(
                         210,
-                        "在上方插入新段落".to_owned(),
+                        self.tr("在上方插入新段落", "Insert Block Above").to_owned(),
                         "Ctrl+Shift+Enter",
                         false,
                         no_doc,
@@ -1298,7 +1367,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         204,
-                        "在下方插入新段落".to_owned(),
+                        self.tr("在下方插入新段落", "Insert Block Below").to_owned(),
                         "Ctrl+Enter",
                         false,
                         no_doc,
@@ -1311,7 +1380,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         205,
-                        "删除当前段落块".to_owned(),
+                        self.tr("删除当前段落块", "Delete Current Block").to_owned(),
                         "",
                         false,
                         no_doc || (self.active_block.is_none() && self.selected_block.is_none()),
@@ -1329,7 +1398,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         206,
-                        "查找...".to_owned(),
+                        self.tr("查找...", "Find...").to_owned(),
                         "Ctrl+F",
                         false,
                         no_doc,
@@ -1339,7 +1408,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         207,
-                        "查找并替换...".to_owned(),
+                        self.tr("查找并替换...", "Find & Replace...").to_owned(),
                         "Ctrl+H",
                         false,
                         no_doc,
@@ -1350,7 +1419,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         209,
-                        "首选项 / 设置...".to_owned(),
+                        self.tr("首选项 / 设置...", "Preferences...").to_owned(),
                         "Ctrl+,",
                         false,
                         false,
@@ -1363,7 +1432,7 @@ impl EditorView {
                 panel = panel
                     .child(self.menu_item_row(
                         301,
-                        "一级标题 (H1)".to_owned(),
+                        self.tr("一级标题 (H1)", "Heading 1 (H1)").to_owned(),
                         "Ctrl+1",
                         false,
                         no_doc,
@@ -1373,7 +1442,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         302,
-                        "二级标题 (H2)".to_owned(),
+                        self.tr("二级标题 (H2)", "Heading 2 (H2)").to_owned(),
                         "Ctrl+2",
                         false,
                         no_doc,
@@ -1383,7 +1452,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         303,
-                        "三级标题 (H3)".to_owned(),
+                        self.tr("三级标题 (H3)", "Heading 3 (H3)").to_owned(),
                         "Ctrl+3",
                         false,
                         no_doc,
@@ -1393,7 +1462,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         304,
-                        "四级标题 (H4)".to_owned(),
+                        self.tr("四级标题 (H4)", "Heading 4 (H4)").to_owned(),
                         "Ctrl+4",
                         false,
                         no_doc,
@@ -1403,7 +1472,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         305,
-                        "正文段落".to_owned(),
+                        self.tr("正文段落", "Paragraph").to_owned(),
                         "Ctrl+0",
                         false,
                         no_doc,
@@ -1414,7 +1483,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         306,
-                        "围栏代码块".to_owned(),
+                        self.tr("围栏代码块", "Code Block").to_owned(),
                         "Ctrl+Shift+K",
                         false,
                         no_doc,
@@ -1424,7 +1493,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         307,
-                        "独立公式块 ($$)".to_owned(),
+                        self.tr("独立公式块 ($$)", "Display Math ($$)").to_owned(),
                         "Ctrl+Shift+M",
                         false,
                         no_doc,
@@ -1434,7 +1503,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         308,
-                        "引用块 (>)".to_owned(),
+                        self.tr("引用块 (>)", "Blockquote (>)").to_owned(),
                         "Ctrl+Shift+Q",
                         false,
                         no_doc,
@@ -1445,7 +1514,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         309,
-                        "无序列表 (-)".to_owned(),
+                        self.tr("无序列表 (-)", "Bullet List (-)").to_owned(),
                         "Ctrl+Shift+U",
                         false,
                         no_doc,
@@ -1455,7 +1524,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         310,
-                        "有序列表 (1.)".to_owned(),
+                        self.tr("有序列表 (1.)", "Ordered List (1.)").to_owned(),
                         "Ctrl+Shift+7",
                         false,
                         no_doc,
@@ -1465,7 +1534,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         311,
-                        "任务清单 (- [ ])".to_owned(),
+                        self.tr("任务清单 (- [ ])", "Task List (- [ ])").to_owned(),
                         "Ctrl+Shift+X",
                         false,
                         no_doc,
@@ -1475,7 +1544,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         312,
-                        "插入 GFM 表格".to_owned(),
+                        self.tr("插入 GFM 表格", "Insert GFM Table").to_owned(),
                         "Ctrl+Shift+T",
                         false,
                         no_doc,
@@ -1485,7 +1554,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         313,
-                        "水平分割线 (---)".to_owned(),
+                        self.tr("水平分割线 (---)", "Horizontal Rule (---)").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1500,7 +1569,7 @@ impl EditorView {
                 panel = panel
                     .child(self.menu_item_row(
                         401,
-                        "加粗 (**)".to_owned(),
+                        self.tr("加粗 (**)", "Bold (**)").to_owned(),
                         "Ctrl+B",
                         false,
                         no_doc,
@@ -1510,7 +1579,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         402,
-                        "斜体 (*)".to_owned(),
+                        self.tr("斜体 (*)", "Italic (*)").to_owned(),
                         "Ctrl+I",
                         false,
                         no_doc,
@@ -1520,7 +1589,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         403,
-                        "删除线 (~~)".to_owned(),
+                        self.tr("删除线 (~~)", "Strikethrough (~~)").to_owned(),
                         "Alt+Shift+5",
                         false,
                         no_doc,
@@ -1530,7 +1599,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         404,
-                        "行内代码 (`)".to_owned(),
+                        self.tr("行内代码 (`)", "Inline Code (`)").to_owned(),
                         "Ctrl+`",
                         false,
                         no_doc,
@@ -1540,7 +1609,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         405,
-                        "行内公式 ($)".to_owned(),
+                        self.tr("行内公式 ($)", "Inline Math ($)").to_owned(),
                         "Ctrl+M",
                         false,
                         no_doc,
@@ -1551,8 +1620,8 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         406,
-                        "插入超链接".to_owned(),
-                        "Ctrl+K",
+                        self.tr("插入超链接", "Insert Link").to_owned(),
+                        "Ctrl+Alt+K",
                         false,
                         no_doc,
                         t,
@@ -1561,7 +1630,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         407,
-                        "插入本地图片...".to_owned(),
+                        self.tr("插入本地图片...", "Insert Local Image...").to_owned(),
                         "Ctrl+Shift+I",
                         false,
                         no_doc,
@@ -1571,7 +1640,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         409,
-                        "从剪贴板粘贴图片".to_owned(),
+                        self.tr("从剪贴板粘贴图片", "Paste Clipboard Image").to_owned(),
                         "Ctrl+V",
                         false,
                         false,
@@ -1582,7 +1651,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         408,
-                        "清除行内格式".to_owned(),
+                        self.tr("清除行内格式", "Clear Inline Formatting").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1595,7 +1664,7 @@ impl EditorView {
                 panel = panel
                     .child(self.menu_item_row(
                         501,
-                        "流式视图模式 (所见即所得)".to_owned(),
+                        self.tr("流式视图模式 (所见即所得)", "Live Preview Mode").to_owned(),
                         "",
                         self.view_mode == ViewMode::Live,
                         no_doc,
@@ -1605,7 +1674,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         502,
-                        "分栏对照模式 (源码 + 预览)".to_owned(),
+                        self.tr("分栏对照模式 (源码 + 预览)", "Split View (Source + Preview)").to_owned(),
                         "Ctrl+Shift+D",
                         self.view_mode == ViewMode::Split,
                         no_doc,
@@ -1615,7 +1684,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         503,
-                        "纯源码模式".to_owned(),
+                        self.tr("纯源码模式", "Source Mode").to_owned(),
                         "Ctrl+/",
                         self.view_mode == ViewMode::Source,
                         no_doc,
@@ -1626,7 +1695,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         504,
-                        "显示左侧边栏".to_owned(),
+                        self.tr("显示左侧边栏", "Show Sidebar").to_owned(),
                         "Ctrl+\\",
                         self.sidebar_open && !self.zen_mode,
                         no_doc,
@@ -1640,7 +1709,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         505,
-                        "显示快捷操作工具栏".to_owned(),
+                        self.tr("显示快捷操作工具栏", "Show Quick Toolbar").to_owned(),
                         "Ctrl+Shift+B",
                         self.toolbar_open && !self.zen_mode,
                         no_doc,
@@ -1654,7 +1723,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         506,
-                        "侧边栏：文件树".to_owned(),
+                        self.tr("侧边栏：文件树", "Sidebar: Files").to_owned(),
                         "",
                         self.sidebar_tab == 0,
                         no_doc,
@@ -1669,7 +1738,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         507,
-                        "侧边栏：文档大纲".to_owned(),
+                        self.tr("侧边栏：文档大纲", "Sidebar: Outline").to_owned(),
                         "",
                         self.sidebar_tab == 1,
                         no_doc,
@@ -1684,7 +1753,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         508,
-                        "侧边栏：跳行与指标".to_owned(),
+                        self.tr("侧边栏：跳行与指标", "Sidebar: Metrics").to_owned(),
                         "",
                         self.sidebar_tab == 2,
                         no_doc,
@@ -1700,7 +1769,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         509,
-                        "专注模式 (Zen Mode)".to_owned(),
+                        self.tr("专注模式 (Zen Mode)", "Zen Mode").to_owned(),
                         "Ctrl+Shift+E",
                         self.zen_mode,
                         no_doc,
@@ -1714,9 +1783,9 @@ impl EditorView {
                     .child(self.menu_item_row(
                         510,
                         if self.dark {
-                            "切换暖白纸感主题".to_owned()
+                            self.tr("切换暖白纸感主题", "Switch to Warm Paper Light").to_owned()
                         } else {
-                            "切换暗黑极客主题".to_owned()
+                            self.tr("切换暗黑极客主题", "Switch to Dark Geek").to_owned()
                         },
                         "Ctrl+Shift+L",
                         false,
@@ -1726,13 +1795,25 @@ impl EditorView {
                             this.set_dark_mode(!this.dark, cx);
                         },
                         cx,
+                    ))
+                    .child(self.menu_item_row(
+                        511,
+                        self.tr("切换界面语言 → English", "Switch UI Language → 简体中文").to_owned(),
+                        self.lang().short_code(),
+                        false,
+                        false,
+                        t,
+                        |this, _, _window, cx| {
+                            this.toggle_language(cx);
+                        },
+                        cx,
                     ));
             }
             MenuId::Help => {
                 panel = panel
                     .child(self.menu_item_row(
                         601,
-                        "快捷键与交互指南".to_owned(),
+                        self.tr("快捷键与交互指南", "Keyboard Shortcuts & Guide").to_owned(),
                         "F1",
                         self.help_open,
                         false,
@@ -1747,7 +1828,7 @@ impl EditorView {
                     .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         602,
-                        "打开交互演示文稿 (Showcase)".to_owned(),
+                        self.tr("打开交互演示文稿 (Showcase)", "Open Interactive Showcase").to_owned(),
                         "",
                         false,
                         false,
@@ -1757,7 +1838,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         603,
-                        "生成 50MB 极限压测文稿".to_owned(),
+                        self.tr("生成 50MB 极限压测文稿", "Generate 50MB Stress Document").to_owned(),
                         "",
                         false,
                         false,
@@ -1767,7 +1848,7 @@ impl EditorView {
                     ))
                     .child(self.menu_item_row(
                         604,
-                        "返回欢迎启动台".to_owned(),
+                        self.tr("返回欢迎启动台", "Back to Welcome Screen").to_owned(),
                         "",
                         false,
                         no_doc,
@@ -1781,9 +1862,9 @@ impl EditorView {
                     .child(self.menu_item_row(
                         605,
                         if self.update_state.available_version().is_some() {
-                            "关于 Velo-MD  ● 有新版本".to_owned()
+                            self.tr("关于 Velo-MD  ● 有新版本", "About Velo-MD  ● Update Available").to_owned()
                         } else {
-                            "关于 Velo-MD".to_owned()
+                            self.tr("关于 Velo-MD", "About Velo-MD").to_owned()
                         },
                         "",
                         self.about_open,
@@ -1887,9 +1968,18 @@ impl EditorView {
         let save_color = if dirty { t.accent_bar } else { fg };
 
         let right_hint = self.hovered_hint.unwrap_or(match self.view_mode {
-            ViewMode::Live => "流式视图 · 单击段落切源码，↑/↓ 跨段游走，Esc 写回",
-            ViewMode::Split => "分栏对照 · 左源码实时同步右预览，↑/↓ 跨段游走",
-            ViewMode::Source => "纯源码模式 · 原样直编 · ↑/↓ 跨段游走",
+            ViewMode::Live => self.tr(
+                "流式视图 · 单击段落切源码，↑/↓ 跨段游走，Esc 写回",
+                "Live View · Click any block to edit, ↑/↓ cross blocks, Esc commit",
+            ),
+            ViewMode::Split => self.tr(
+                "分栏对照 · 左源码实时同步右预览，↑/↓ 跨段游走",
+                "Split View · Source synced live with preview",
+            ),
+            ViewMode::Source => self.tr(
+                "纯源码模式 · 原样直编 · ↑/↓ 跨段游走",
+                "Source Mode · Direct raw editing · ↑/↓ cross blocks",
+            ),
         });
 
         div()

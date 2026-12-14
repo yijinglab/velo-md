@@ -13,6 +13,7 @@ mod document;
 mod editor_view;
 mod file_io;
 mod formatting;
+mod i18n;
 mod image_engine;
 mod markdown;
 mod mermaid;

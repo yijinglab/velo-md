@@ -58,6 +58,7 @@ pub(super) enum PaletteCommandId {
     ViewSplit,
     ViewSource,
     ToggleDark,
+    SwitchLanguage,
     ToggleZen,
     ToggleSidebar,
     ToggleToolbar,
@@ -118,6 +119,7 @@ const PALETTE_COMMANDS: &[(PaletteCommandId, &str, &str, &str)] = &[
     (PaletteCommandId::ViewSplit, "视图：左右分栏对照", "Split side-by-side mode", "Ctrl+Shift+D"),
     (PaletteCommandId::ViewSource, "视图：无框纯源码直编", "Source code mode", "Ctrl+/"),
     (PaletteCommandId::ToggleDark, "切换暗黑极客 / 暖白纸感主题", "Toggle dark/light theme", "Ctrl+Shift+L"),
+    (PaletteCommandId::SwitchLanguage, "切换界面语言（简体中文 / English）", "Switch UI language (ZH / EN)", ""),
     (PaletteCommandId::ToggleZen, "切换专注模式 (Zen Mode)", "Toggle Zen mode", "Ctrl+Shift+E"),
     (PaletteCommandId::ToggleSidebar, "折叠 / 展开左侧栏", "Toggle sidebar", "Ctrl+\\"),
     (PaletteCommandId::ToggleToolbar, "显示 / 隐藏快捷工具栏", "Toggle quick toolbar", "Ctrl+Shift+B"),
@@ -286,16 +288,19 @@ impl EditorView {
         let mut scored: Vec<(i32, PaletteItem)> = Vec::with_capacity(64);
         let q = query.trim();
 
-        // 1. 内置命令
+        let lang = self.lang();
+        let is_en = lang == crate::settings::UiLang::EnUs;
+
+        // 1. 内置命令（中英双语均可模糊检索）
         for &(id, title, sub, shortcut) in PALETTE_COMMANDS {
             let hay = format!("{title} {sub} {shortcut}");
             if let Some(score) = workspace_search::fuzzy_score(q, &hay) {
                 scored.push((
                     score + 20,
                     PaletteItem {
-                        title: title.to_owned(),
-                        subtitle: sub.to_owned(),
-                        badge: "命令",
+                        title: if is_en { sub.to_owned() } else { title.to_owned() },
+                        subtitle: if is_en { title.to_owned() } else { sub.to_owned() },
+                        badge: if is_en { "Cmd" } else { "命令" },
                         shortcut,
                         action: PaletteAction::Command(id),
                     },
@@ -314,8 +319,12 @@ impl EditorView {
                             score + 10,
                             PaletteItem {
                                 title: format!("{prefix} {}", h.title),
-                                subtitle: format!("跳转至第 #{} 块", format_commas(h.block)),
-                                badge: "大纲",
+                                subtitle: crate::i18n::tr_owned(
+                                    lang,
+                                    format!("跳转至第 #{} 块", format_commas(h.block)),
+                                    format!("Jump to block #{}", format_commas(h.block)),
+                                ),
+                                badge: if is_en { "Heading" } else { "大纲" },
                                 shortcut: "",
                                 action: PaletteAction::JumpHeading(h.block),
                             },
@@ -344,7 +353,7 @@ impl EditorView {
                         PaletteItem {
                             title: entry.name.clone(),
                             subtitle: rel,
-                            badge: "工作区",
+                            badge: if is_en { "File" } else { "工作区" },
                             shortcut: "",
                             action: PaletteAction::OpenFile(entry.path.clone()),
                         },
@@ -360,7 +369,7 @@ impl EditorView {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("文档")
+                .unwrap_or("Document")
                 .to_owned();
             let full = path.to_string_lossy().into_owned();
             let hay = format!("{name} {full}");
@@ -370,7 +379,7 @@ impl EditorView {
                     PaletteItem {
                         title: name,
                         subtitle: truncate(&full, 62),
-                        badge: "最近",
+                        badge: if is_en { "Recent" } else { "最近" },
                         shortcut: "",
                         action: PaletteAction::OpenFile(path.clone()),
                     },
@@ -566,6 +575,7 @@ impl EditorView {
                 }
             }
             PaletteCommandId::ToggleDark => self.set_dark_mode(!self.dark, cx),
+            PaletteCommandId::SwitchLanguage => self.toggle_language(cx),
             PaletteCommandId::ToggleZen => {
                 if !self.welcome {
                     self.zen_mode = !self.zen_mode;
@@ -637,30 +647,52 @@ impl EditorView {
         };
         let win_end = (win_start + VISIBLE_ROWS).min(total);
 
+        let lang = self.lang();
         let status_line = if is_ws {
             if self.ws_search_loading {
-                "正在多线程扫描工作区文件…".to_owned()
+                self.tr("正在多线程扫描工作区文件…", "Scanning workspace files in parallel…")
+                    .to_owned()
             } else if self.palette_last_query.trim().is_empty() {
                 if let Some(dir) = self.workspace_folder.as_ref() {
-                    format!(
-                        "输入关键词搜索工作区「{}」与已打开文档（支持中英文与忽略大小写）",
-                        dir.file_name().and_then(|s| s.to_str()).unwrap_or("目录")
+                    let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("Folder");
+                    crate::i18n::tr_owned(
+                        lang,
+                        format!("输入关键词搜索工作区「{dir_name}」与已打开文档（支持中英文与忽略大小写）"),
+                        format!("Type to search workspace \"{dir_name}\" & open tabs (case-insensitive)"),
                     )
                 } else {
-                    "输入关键词搜索已打开标签页与最近文档（Ctrl+Shift+O 可打开工作区文件夹）".to_owned()
+                    self.tr(
+                        "输入关键词搜索已打开标签页与最近文档（Ctrl+Shift+O 可打开工作区文件夹）",
+                        "Type to search open tabs & recent files (Ctrl+Shift+O to open workspace folder)",
+                    )
+                    .to_owned()
                 }
             } else {
                 let r = &self.ws_search_result;
-                format!(
-                    "命中 {} 处（扫描 {} 个文件 · {:.1} ms{}）",
-                    format_commas(r.total_hits),
-                    r.files_scanned,
-                    r.elapsed_ms,
-                    if r.truncated { " · 已截断前 120 条" } else { "" }
+                crate::i18n::tr_owned(
+                    lang,
+                    format!(
+                        "命中 {} 处（扫描 {} 个文件 · {:.1} ms{}）",
+                        format_commas(r.total_hits),
+                        r.files_scanned,
+                        r.elapsed_ms,
+                        if r.truncated { " · 已截断前 120 条" } else { "" }
+                    ),
+                    format!(
+                        "{} matches ({} files · {:.1} ms{})",
+                        format_commas(r.total_hits),
+                        r.files_scanned,
+                        r.elapsed_ms,
+                        if r.truncated { " · top 120 shown" } else { "" }
+                    ),
                 )
             }
         } else {
-            format!("共 {total} 条匹配 · ↑/↓ 选择 · Enter 执行 · Tab 切换跨文件搜索 · Esc 关闭")
+            crate::i18n::tr_owned(
+                lang,
+                format!("共 {total} 条匹配 · ↑/↓ 选择 · Enter 执行 · Tab 切换跨文件搜索 · Esc 关闭"),
+                format!("{total} results · ↑/↓ Select · Enter Run · Tab Workspace Search · Esc Close"),
+            )
         };
 
         let mut list = div()
@@ -682,14 +714,14 @@ impl EditorView {
                     .text_color(rgb(t.text_muted))
                     .child(if is_ws {
                         if self.palette_last_query.trim().is_empty() {
-                            "输入关键词开始跨文件全文搜索"
+                            self.tr("输入关键词开始跨文件全文搜索", "Type a keyword to search across workspace files")
                         } else if self.ws_search_loading {
-                            "检索中…"
+                            self.tr("检索中…", "Searching…")
                         } else {
-                            "未找到匹配内容"
+                            self.tr("未找到匹配内容", "No matching content found")
                         }
                     } else {
-                        "无匹配命令、大纲或文件"
+                        self.tr("无匹配命令、大纲或文件", "No matching commands, headings, or files")
                     }),
             );
         } else {
@@ -698,9 +730,9 @@ impl EditorView {
                 let is_sel = idx == sel;
                 let item_click = item.clone();
                 let (badge_fg, badge_bg) = match item.badge {
-                    "命令" => (t.accent_bar, t.accent_soft_bg),
-                    "大纲" => (t.emerald, t.emerald_soft_bg),
-                    "命中" => (t.amber, t.amber_soft_bg),
+                    "命令" | "Cmd" => (t.accent_bar, t.accent_soft_bg),
+                    "大纲" | "Heading" => (t.emerald, t.emerald_soft_bg),
+                    "命中" | "Match" => (t.amber, t.amber_soft_bg),
                     _ => (t.text_secondary, t.bg_frame),
                 };
 
@@ -884,7 +916,7 @@ impl EditorView {
                                                     );
                                                 },
                                             ))
-                                            .child("⌘K 命令 / 大纲 / 文件"),
+                                            .child(self.tr("⌘K 命令 / 大纲 / 文件", "⌘K Commands / Outline / Files")),
                                     )
                                     .child(
                                         div()
@@ -918,7 +950,7 @@ impl EditorView {
                                                     );
                                                 },
                                             ))
-                                            .child("⇧⌘F 工作区跨文件搜索"),
+                                            .child(self.tr("⇧⌘F 工作区跨文件搜索", "⇧⌘F Workspace Search")),
                                     ),
                             )
                             .child(

@@ -625,18 +625,28 @@ impl EditorView {
                                                 .text_size(px(14.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(t.text_primary))
-                                                .child("可视化表格编辑器"),
+                                                .child(self.tr("可视化表格编辑器", "Visual Table Editor")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(10.5))
                                                 .text_color(rgb(t.text_muted))
-                                                .child(format!(
-                                                    "{} 行 × {} 列 · 当前选中 R{} C{}",
-                                                    ed.grid.total_rows(),
-                                                    cols,
-                                                    sel_r,
-                                                    sel_c + 1
+                                                .child(crate::i18n::tr_owned(
+                                                    self.lang(),
+                                                    format!(
+                                                        "{} 行 × {} 列 · 当前选中 R{} C{}",
+                                                        ed.grid.total_rows(),
+                                                        cols,
+                                                        sel_r,
+                                                        sel_c + 1
+                                                    ),
+                                                    format!(
+                                                        "{} rows × {} cols · Selected R{} C{}",
+                                                        ed.grid.total_rows(),
+                                                        cols,
+                                                        sel_r,
+                                                        sel_c + 1
+                                                    ),
                                                 )),
                                         ),
                                 )
@@ -646,7 +656,7 @@ impl EditorView {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(action_btn("tbl-add-row", "+ 行", false).on_click(
+                                        .child(action_btn("tbl-add-row", self.tr("+ 行", "+ Row"), false).on_click(
                                             cx.listener(|this, _ev: &ClickEvent, window, cx| {
                                                 let cur = this
                                                     .table_cell_input
@@ -663,7 +673,7 @@ impl EditorView {
                                                 }
                                             }),
                                         ))
-                                        .child(action_btn("tbl-del-row", "- 行", true).on_click(
+                                        .child(action_btn("tbl-del-row", self.tr("- 行", "- Row"), true).on_click(
                                             cx.listener(|this, _ev: &ClickEvent, window, cx| {
                                                 let target = this.table_editor.as_mut().map(|ed| {
                                                     let new_r = ed.grid.delete_row(ed.sel_row);
@@ -674,7 +684,7 @@ impl EditorView {
                                                 }
                                             }),
                                         ))
-                                        .child(action_btn("tbl-add-col", "+ 列", false).on_click(
+                                        .child(action_btn("tbl-add-col", self.tr("+ 列", "+ Col"), false).on_click(
                                             cx.listener(|this, _ev: &ClickEvent, window, cx| {
                                                 let cur = this
                                                     .table_cell_input
@@ -691,7 +701,7 @@ impl EditorView {
                                                 }
                                             }),
                                         ))
-                                        .child(action_btn("tbl-del-col", "- 列", true).on_click(
+                                        .child(action_btn("tbl-del-col", self.tr("- 列", "- Col"), true).on_click(
                                             cx.listener(|this, _ev: &ClickEvent, window, cx| {
                                                 let target = this.table_editor.as_mut().map(|ed| {
                                                     let new_c = ed.grid.delete_col(ed.sel_col);
@@ -777,7 +787,10 @@ impl EditorView {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(rgb(t.text_muted))
-                                        .child("点击任意单元格切换编辑 · Enter 自动跳下一行 · Esc 取消"),
+                                        .child(self.tr(
+                                            "点击任意单元格切换编辑 · Enter 自动跳下一行 · Esc 取消",
+                                            "Click any cell to edit · Enter moves down · Esc cancels",
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -804,7 +817,7 @@ impl EditorView {
                                                         this.close_table_editor(window, cx);
                                                     },
                                                 ))
-                                                .child("取消"),
+                                                .child(self.tr("取消", "Cancel")),
                                         )
                                         .child(
                                             div()
@@ -824,7 +837,7 @@ impl EditorView {
                                                         this.commit_table_editor(window, cx);
                                                     },
                                                 ))
-                                                .child("应用并写回表格"),
+                                                .child(self.tr("应用并写回表格", "Apply Table")),
                                         ),
                                 ),
                         ),

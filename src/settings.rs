@@ -373,9 +373,56 @@ impl ChinaMirrorId {
     }
 }
 
+/// 界面显示语言（轻量零依赖双语国际化：简体中文 / English）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiLang {
+    #[default]
+    ZhCn,
+    EnUs,
+}
+
+impl UiLang {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "en_us" | "english" => Self::EnUs,
+            _ => Self::ZhCn,
+        }
+    }
+
+    pub fn short_code(&self) -> &'static str {
+        match self {
+            Self::ZhCn => "中文",
+            Self::EnUs => "EN",
+        }
+    }
+
+    pub fn native_name(&self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::ZhCn => Self::EnUs,
+            Self::EnUs => Self::ZhCn,
+        }
+    }
+}
+
 /// Velo-MD 完整持久化设置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
+    /// 界面显示语言（`zh-CN` / `en-US`）。
+    pub language: UiLang,
     /// 全局界面主题：true 为暗黑极客，false 为暖白纸感。
     pub dark_mode: bool,
     /// 自定义正文字体族名称；空串表示跟随操作系统默认 UI 字体。
@@ -413,6 +460,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: UiLang::ZhCn,
             dark_mode: true,
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -554,6 +602,7 @@ impl AppSettings {
     pub fn to_json_string(&self) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str("{\n");
+        push_kv_str(&mut out, "  ", "language", self.language.as_str(), true);
         out.push_str(&format!(
             "  \"dark_mode\": {},\n",
             if self.dark_mode { "true" } else { "false" }
@@ -774,6 +823,9 @@ impl AppSettings {
             return settings;
         };
 
+        if let Some(s) = obj_str(&root, "language") {
+            settings.language = UiLang::from_str(s);
+        }
         if let Some(b) = obj_bool(&root, "dark_mode") {
             settings.dark_mode = b;
         }
@@ -1264,6 +1316,7 @@ mod tests {
     #[test]
     fn settings_json_roundtrip_with_windows_paths_cjk_and_quotes() {
         let mut orig = AppSettings::default();
+        orig.language = UiLang::EnUs;
         orig.dark_mode = false;
         orig.font_family = "LXGW WenKai \"Lite\"".to_owned();
         orig.font_size = 18.5;
@@ -1322,6 +1375,7 @@ mod tests {
         assert_eq!(parsed.paragraph_gap, 0.0);
         assert_eq!(parsed.image_bed_provider, ImageBedProvider::AliyunOss);
         assert_eq!(parsed.github.branch, "main");
+        assert_eq!(parsed.language, UiLang::ZhCn);
         assert!(parsed.dark_mode);
         assert!(parsed.auto_check_updates);
         assert_eq!(parsed.update_channel, UpdateChannelMode::Auto);

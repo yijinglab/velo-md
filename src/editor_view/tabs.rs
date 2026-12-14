@@ -689,11 +689,8 @@ impl EditorView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(t.bg_hover)).text_color(rgb(t.text_primary)))
                 .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                    this.hovered_hint = if *hovered {
-                        Some("新建标签页 (Ctrl+T)")
-                    } else {
-                        None
-                    };
+                    let hint = this.tr("新建标签页 (Ctrl+T)", "New Tab (Ctrl+T)");
+                    this.hovered_hint = if *hovered { Some(hint) } else { None };
                     cx.notify();
                 }))
                 .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
@@ -711,7 +708,15 @@ impl EditorView {
                     .text_size(px(10.0))
                     .text_color(rgb(t.text_muted))
                     .px(px(6.0))
-                    .child(format!("{tab_count} 个标签")),
+                    .child(crate::i18n::tr_owned(
+                        self.lang(),
+                        format!("{tab_count} 个标签"),
+                        if tab_count == 1 {
+                            "1 tab".to_owned()
+                        } else {
+                            format!("{tab_count} tabs")
+                        },
+                    )),
             )
             .child(
                 div()
@@ -733,7 +738,7 @@ impl EditorView {
                     .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
                         this.open_palette(PaletteMode::All, window, cx);
                     }))
-                    .child("命令 / 跨文件搜索")
+                    .child(self.tr("命令 / 跨文件搜索", "Commands & Search"))
                     .child(
                         div()
                             .px(px(4.0))
@@ -789,14 +794,16 @@ impl EditorView {
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0x111318))
-                                .child("外部变更"),
+                                .child(self.tr("外部变更", "External Change")),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(t.text_primary))
-                                .child(format!(
-                                    "「{name}」已被外部程序修改，已自动暂停自动保存以防止覆盖。"
+                                .child(crate::i18n::tr_owned(
+                                    self.lang(),
+                                    format!("「{name}」已被外部程序修改，已自动暂停自动保存以防止覆盖。"),
+                                    format!("\"{name}\" changed on disk. Auto-save paused to prevent overwrite."),
                                 )),
                         ),
                 )
@@ -822,7 +829,7 @@ impl EditorView {
                                 .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
                                     this.reload_active_from_disk(window, cx);
                                 }))
-                                .child("重新加载磁盘版本"),
+                                .child(self.tr("重新加载磁盘版本", "Reload from Disk")),
                         )
                         .child(
                             div()
@@ -843,7 +850,7 @@ impl EditorView {
                                     this.external_change_detected = false;
                                     this.save(window, cx);
                                 }))
-                                .child("保留当前并覆盖保存"),
+                                .child(self.tr("保留当前并覆盖保存", "Keep Mine & Save")),
                         )
                         .child(
                             div()
@@ -861,7 +868,7 @@ impl EditorView {
                                     this.refresh_disk_stamp_from_active();
                                     cx.notify();
                                 }))
-                                .child("忽略"),
+                                .child(self.tr("忽略", "Dismiss")),
                         ),
                 )
                 .into_any_element(),

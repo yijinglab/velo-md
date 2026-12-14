@@ -1170,7 +1170,7 @@ impl EditorView {
                                                             this.insert_and_edit_before(Some(ix), window, cx);
                                                         },
                                                     ))
-                                                    .child("+上"),
+                                                    .child(self.tr("+上", "+Up")),
                                             )
                                             .child(
                                                 div()
@@ -1195,7 +1195,7 @@ impl EditorView {
                                                             this.insert_and_edit_after(Some(ix), window, cx);
                                                         },
                                                     ))
-                                                    .child("+下"),
+                                                    .child(self.tr("+下", "+Down")),
                                             )
                                             .child(
                                                 div()
@@ -1219,7 +1219,7 @@ impl EditorView {
                                                             this.delete_active_block(window, cx);
                                                         },
                                                     ))
-                                                    .child("删"),
+                                                    .child(self.tr("删", "Del")),
                                             )
                                             .child(
                                                 div()
@@ -1244,7 +1244,7 @@ impl EditorView {
                                                             this.commit_active_block(Some(window), cx);
                                                         },
                                                     ))
-                                                    .child("完成 (Esc)"),
+                                                    .child(self.tr("完成 (Esc)", "Done (Esc)")),
                                             ),
                                     )
                                     .child(
@@ -1306,7 +1306,7 @@ impl EditorView {
                                             .text_size(px(9.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(t.accent_bar))
-                                            .child("Σ 实时公式预览"),
+                                            .child(self.tr("Σ 实时公式预览", "Σ Live Math Preview")),
                                     )
                                     .child(
                                         div()
@@ -1331,7 +1331,11 @@ impl EditorView {
                                     .bg(rgb(t.danger_bg))
                                     .text_size(px(10.0))
                                     .text_color(rgb(t.danger))
-                                    .child(format!("Σ 公式语法提示：{err}")),
+                                    .child(crate::i18n::tr_owned(
+                                        self.lang(),
+                                        format!("Σ 公式语法提示：{err}"),
+                                        format!("Σ Math syntax hint: {err}"),
+                                    )),
                             );
                         }
 

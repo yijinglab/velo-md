@@ -224,7 +224,7 @@ impl EditorView {
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
                 .map(|s| truncate(s, 12))
-                .unwrap_or_else(|| "未打开文件夹".to_owned());
+                .unwrap_or_else(|| self.tr("未打开文件夹", "No Folder Open").to_owned());
 
             content = content.child(
                 div()
@@ -629,7 +629,7 @@ impl EditorView {
                                 this.refresh_headings();
                                 cx.notify();
                             }))
-                            .child("刷新"),
+                            .child(self.tr("刷新", "Refresh")),
                     ),
             );
             if display_headings.is_empty() {
@@ -646,7 +646,10 @@ impl EditorView {
                         .text_size(px(11.0))
                         .line_height(px(16.5))
                         .text_color(rgb(t.text_muted))
-                        .child("当前文档暂无 # 或 Setext 标题，可在「指标」页签中按比例快速定位。"),
+                        .child(self.tr(
+                            "当前文档暂无 # 或 Setext 标题，可在「指标」页签中按比例快速定位。",
+                            "No # or Setext headings yet. Use the Metrics tab for instant percentage seek.",
+                        )),
                 );
             } else {
                 let mut toc_col = div()
@@ -759,8 +762,8 @@ impl EditorView {
                 )
                 .child(self.jump_card(
                     0,
-                    "文档头部 · 0%".to_owned(),
-                    "秒达首块概览区",
+                    self.tr("文档头部 · 0%", "Document Top · 0%").to_owned(),
+                    self.tr("秒达首块概览区", "Jump to opening block"),
                     0,
                     t.accent_bar,
                     t,
@@ -768,8 +771,8 @@ impl EditorView {
                 ))
                 .child(self.jump_card(
                     1,
-                    "四分之一 · 25%".to_owned(),
-                    "快速跳至前中段",
+                    self.tr("四分之一 · 25%", "Quarter · 25%").to_owned(),
+                    self.tr("快速跳至前中段", "Seek to first quarter"),
                     last / 4,
                     t.emerald,
                     t,
@@ -777,8 +780,8 @@ impl EditorView {
                 ))
                 .child(self.jump_card(
                     2,
-                    "文档中段 · 50%".to_owned(),
-                    "检验大文档中段零卡顿编辑",
+                    self.tr("文档中段 · 50%", "Midpoint · 50%").to_owned(),
+                    self.tr("检验大文档中段零卡顿编辑", "Test zero-jank midpoint editing"),
                     last / 2,
                     t.accent_bar,
                     t,
@@ -786,8 +789,8 @@ impl EditorView {
                 ))
                 .child(self.jump_card(
                     3,
-                    "文档尾部 · 100%".to_owned(),
-                    "零延迟触底",
+                    self.tr("文档尾部 · 100%", "Document End · 100%").to_owned(),
+                    self.tr("零延迟触底", "Instant seek to bottom"),
                     last,
                     t.emerald,
                     t,
@@ -797,8 +800,8 @@ impl EditorView {
             if let Some(first_hard) = self.doc.first_hard_split_block() {
                 content = content.child(self.jump_card(
                     4,
-                    "⚡ 4096B 硬切区".to_owned(),
-                    "直达首个超长无换行切块",
+                    self.tr("⚡ 4096B 硬切区", "⚡ 4096B Hard Cap").to_owned(),
+                    self.tr("直达首个超长无换行切块", "Jump to first unbroken hard split"),
                     first_hard,
                     t.amber,
                     t,
@@ -827,15 +830,18 @@ impl EditorView {
                 format!("{:.1} KiB", stats.file_bytes as f64 / 1024.0)
             };
             for (k, v) in [
-                ("文件大小", size_str),
-                ("段落块数", format_commas(block_count)),
-                ("4096B 硬切", format_commas(hard)),
-                ("大纲标题", format_commas(self.headings.len())),
-                ("读取 / 索引", format!("{:.1} / {:.1} ms", stats.mmap_ms, stats.index_ms)),
-                ("Rope 构建", format!("{:.1} ms", stats.rope_ms)),
-                ("总加载耗时", format!("{:.1} ms", stats.total_ms)),
+                (self.tr("文件大小", "File Size"), size_str),
+                (self.tr("段落块数", "Blocks"), format_commas(block_count)),
+                (self.tr("4096B 硬切", "4096B Caps"), format_commas(hard)),
+                (self.tr("大纲标题", "Headings"), format_commas(self.headings.len())),
                 (
-                    "公式 LRU 池",
+                    self.tr("读取 / 索引", "Read / Index"),
+                    format!("{:.1} / {:.1} ms", stats.mmap_ms, stats.index_ms),
+                ),
+                (self.tr("Rope 构建", "Rope Build"), format!("{:.1} ms", stats.rope_ms)),
+                (self.tr("总加载耗时", "Total Open"), format!("{:.1} ms", stats.total_ms)),
+                (
+                    self.tr("公式 LRU 池", "Math LRU"),
                     format!("{} / 1024", typst_engine::cached_count()),
                 ),
             ] {
@@ -905,9 +911,9 @@ impl EditorView {
                     .border_1()
                     .border_color(rgb(t.border_hairline))
                     .bg(rgb(t.bg_frame))
-                    .child(self.tab_button("文件", 0, t, cx))
-                    .child(self.tab_button("大纲", 1, t, cx))
-                    .child(self.tab_button("指标", 2, t, cx)),
+                    .child(self.tab_button(self.tr("文件", "Files"), 0, t, cx))
+                    .child(self.tab_button(self.tr("大纲", "Outline"), 1, t, cx))
+                    .child(self.tab_button(self.tr("指标", "Metrics"), 2, t, cx)),
             )
             .child(sb_body)
             .child(div().flex_shrink_0().h(px(1.0)).w_full().bg(rgb(t.border_hairline)))

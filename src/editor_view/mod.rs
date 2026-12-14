@@ -589,6 +589,46 @@ pub struct EditorView {
 
 
 impl EditorView {
+    #[inline]
+    pub(super) fn lang(&self) -> crate::settings::UiLang {
+        self.settings.language
+    }
+
+    #[inline]
+    pub(super) fn tr(&self, zh: &'static str, en: &'static str) -> &'static str {
+        crate::i18n::tr(self.settings.language, zh, en)
+    }
+
+    pub(super) fn set_language(
+        &mut self,
+        lang: crate::settings::UiLang,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.language == lang {
+            return;
+        }
+        self.settings.language = lang;
+        let _ = self.settings.save();
+        if self.palette_open && self.palette_mode == PaletteMode::All {
+            let q = self.palette_last_query.clone();
+            self.rebuild_palette_items(&q);
+        }
+        self.show_toast(
+            crate::i18n::tr(
+                lang,
+                "✓ 界面语言已切换为简体中文",
+                "✓ Interface language switched to English",
+            ),
+            false,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn toggle_language(&mut self, cx: &mut Context<Self>) {
+        let next = self.settings.language.toggle();
+        self.set_language(next, cx);
+    }
+
     // ---------------------------------------------------------------- 状态栏
 
     pub(super) fn statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -691,7 +731,31 @@ impl EditorView {
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(t.text_muted))
-                    .child(format!("撤销 {}", self.total_undo_depth(cx))),
+                    .child(format!(
+                        "{} {}",
+                        self.tr("撤销", "Undo"),
+                        self.total_undo_depth(cx)
+                    )),
+            )
+            .child(div().w(px(1.0)).h(px(11.0)).bg(rgb(t.border_subtle)))
+            .child(
+                div()
+                    .id("statusbar-lang-toggle")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(t.bg_elevated))
+                    .border_1()
+                    .border_color(rgb(t.border_hairline))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text_secondary))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.bg_hover)).text_color(rgb(t.text_primary)))
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                        this.toggle_language(cx);
+                    }))
+                    .child(self.lang().short_code()),
             )
             .child(div().w(px(1.0)).h(px(11.0)).bg(rgb(t.border_subtle)))
             .child(
@@ -706,22 +770,22 @@ impl EditorView {
                         t.emerald
                     }))
                     .child(if self.external_change_detected {
-                        "外部已修改"
+                        self.tr("外部已修改", "Modified Externally")
                     } else if is_dirty {
                         if self.settings.auto_save_enabled && self.doc.path().is_some() {
-                            "未保存 · 自动保存中"
+                            self.tr("未保存 · 自动保存中", "Unsaved · Autosaving")
                         } else {
-                            "未保存"
+                            self.tr("未保存", "Unsaved")
                         }
                     } else if self
                         .last_autosave_at
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(6))
                     {
-                        "✓ 已自动保存"
+                        self.tr("✓ 已自动保存", "✓ Auto-saved")
                     } else if self.settings.auto_save_enabled {
-                        "已保存 · 自动保存开"
+                        self.tr("已保存 · 自动保存开", "Saved · Auto-save ON")
                     } else {
-                        "已保存"
+                        self.tr("已保存", "Saved")
                     }),
             )
     }
