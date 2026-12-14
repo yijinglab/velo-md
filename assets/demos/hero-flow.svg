@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 460" width="920" height="460" role="img" aria-label="Velo-MD 50MB Instant Open, Inline Editing, Live Typst Math &amp; Native Mermaid Demo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1017"/>
+      <stop offset="100%" stop-color="#131826"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes pulseBadge { 0%, 100% { opacity: 0.88; } 50% { opacity: 1; } }
+      @keyframes scrollThumb { 0%, 15% { transform: translateY(0px); } 50%, 65% { transform: translateY(155px); } 100% { transform: translateY(0px); } }
+      @keyframes dashFlow { to { stroke-dashoffset: -28; } }
+      @keyframes mathGlow { 0%, 100% { stroke: #334155; } 50% { stroke: #6366F1; } }
+      .caret { animation: blink 1.05s steps(1, end) infinite; }
+      .thumb { animation: scrollThumb 7.5s ease-in-out infinite; }
+      .edge { stroke-dasharray: 7 7; animation: dashFlow 1.6s linear infinite; }
+      .mathbox { animation: mathGlow 3.2s ease-in-out infinite; }
+      .hud-pulse { animation: pulseBadge 2.4s ease-in-out infinite; }
+    </style>
+  </defs>
+
+  <!-- Outer Window Frame -->
+  <rect x="6" y="6" width="908" height="448" rx="14" fill="url(#bg)" stroke="#2A3142" stroke-width="1.5"/>
+
+  <!-- Top Menubar + Telemetry HUD -->
+  <rect x="6" y="6" width="908" height="38" rx="14" fill="#161B26"/>
+  <rect x="6" y="30" width="908" height="14" fill="#161B26"/>
+  <line x1="6" y1="44" x2="914" y2="44" stroke="#252C3D" stroke-width="1"/>
+
+  <!-- Traffic Lights -->
+  <circle cx="28" cy="25" r="5.5" fill="#EF4444"/>
+  <circle cx="46" cy="25" r="5.5" fill="#F59E0B"/>
+  <circle cx="64" cy="25" r="5.5" fill="#10B981"/>
+
+  <!-- Menu labels -->
+  <g class="sans" font-size="11.5" fill="#CBD5E1">
+    <text x="88" y="29">File</text>
+    <text x="122" y="29">Edit</text>
+    <text x="158" y="29">Block</text>
+    <text x="202" y="29">Format</text>
+    <text x="254" y="29">View</text>
+    <text x="294" y="29">Help</text>
+  </g>
+
+  <!-- 120Hz Telemetry Pill -->
+  <g class="hud-pulse">
+    <rect x="572" y="13" width="246" height="24" rx="12" fill="#0F131D" stroke="#2B3448"/>
+    <circle cx="586" cy="25" r="3.5" fill="#10B981"/>
+    <text x="596" y="29" class="mono" font-size="10.5" fill="#10B981" font-weight="600">48.3ms</text>
+    <line x1="642" y1="18" x2="642" y2="32" stroke="#2B3448"/>
+    <text x="650" y="29" class="mono" font-size="10" fill="#94A3B8">p99</text>
+    <text x="673" y="29" class="mono" font-size="10.5" fill="#E2E8F0" font-weight="600">1.42ms</text>
+    <rect x="719" y="17" width="38" height="16" rx="4" fill="#064E3B"/>
+    <text x="725" y="28.5" class="mono" font-size="9.5" fill="#34D399" font-weight="700">120Hz</text>
+    <text x="765" y="29" class="mono" font-size="10" fill="#818CF8">0.002ms</text>
+  </g>
+
+  <!-- Language + Theme Pills -->
+  <rect x="828" y="14" width="34" height="22" rx="5" fill="#1E2536" stroke="#334155"/>
+  <text x="836" y="29" class="sans" font-size="10" fill="#E2E8F0" font-weight="600">中/EN</text>
+  <rect x="870" y="14" width="32" height="22" rx="5" fill="#1E2536" stroke="#334155"/>
+  <text x="880" y="29" class="sans" font-size="11" fill="#FBBF24">☀</text>
+
+  <!-- Left Sidebar -->
+  <rect x="7" y="45" width="194" height="382" fill="#121621"/>
+  <line x1="201" y1="45" x2="201" y2="427" stroke="#252C3D"/>
+
+  <!-- Sidebar Tabs -->
+  <rect x="18" y="56" width="172" height="26" rx="6" fill="#0D1017" stroke="#252C3D"/>
+  <rect x="21" y="59" width="54" height="20" rx="4" fill="#1E2638"/>
+  <text x="34" y="72.5" class="sans" font-size="10.5" fill="#F8FAFC" font-weight="600">Files</text>
+  <text x="86" y="72.5" class="sans" font-size="10.5" fill="#94A3B8">Outline</text>
+  <text x="139" y="72.5" class="sans" font-size="10.5" fill="#94A3B8">Metrics</text>
+
+  <!-- Sidebar File Tree -->
+  <g class="sans" font-size="11">
+    <text x="20" y="102" fill="#64748B" font-size="9.5" font-weight="700">WORKSPACE · ARCHITECTURE</text>
+    <rect x="16" y="110" width="176" height="24" rx="5" fill="#1E293B"/>
+    <rect x="16" y="113" width="3" height="18" rx="1.5" fill="#6366F1"/>
+    <text x="27" y="126" fill="#F8FAFC" font-weight="600">📄 50MB_spec.md</text>
+    <text x="27" y="150" fill="#94A3B8">📄 release-notes.md</text>
+    <text x="27" y="172" fill="#94A3B8">📄 math-paper.md</text>
+    <text x="27" y="194" fill="#94A3B8">📁 diagrams/</text>
+    <text x="40" y="216" fill="#94A3B8">📄 pipeline.md</text>
+  </g>
+
+  <!-- Sidebar Engine Spec Card -->
+  <rect x="16" y="308" width="176" height="106" rx="8" fill="#0F131D" stroke="#252C3D"/>
+  <text x="26" y="328" class="mono" font-size="9.5" fill="#64748B">ENGINE SPECS</text>
+  <text x="26" y="348" class="mono" font-size="10.5" fill="#94A3B8">Chunks</text>
+  <text x="112" y="348" class="mono" font-size="10.5" fill="#F8FAFC" font-weight="600">506,281</text>
+  <text x="26" y="368" class="mono" font-size="10.5" fill="#94A3B8">Hard Cap</text>
+  <text x="112" y="368" class="mono" font-size="10.5" fill="#F59E0B" font-weight="600">4,096 B</text>
+  <text x="26" y="388" class="mono" font-size="10.5" fill="#94A3B8">FontBook</text>
+  <text x="112" y="388" class="mono" font-size="10.5" fill="#10B981" font-weight="600">OnceLock</text>
+  <text x="26" y="406" class="mono" font-size="10.5" fill="#94A3B8">Memory</text>
+  <text x="112" y="406" class="mono" font-size="10.5" fill="#818CF8" font-weight="600">76.5 MiB</text>
+
+  <!-- Main Canvas Area -->
+  <!-- Heading + GitHub Alert -->
+  <text x="232" y="76" class="sans" font-size="19" fill="#F8FAFC" font-weight="700">Typst 0.13 Vector Pipeline &amp; Native Mermaid</text>
+  <line x1="232" y1="84" x2="868" y2="84" stroke="#252C3D"/>
+
+  <!-- GitHub Alert TIP -->
+  <rect x="232" y="94" width="636" height="44" rx="6" fill="#0A2922" stroke="#10B981" stroke-opacity="0.45"/>
+  <rect x="232" y="94" width="3.5" height="44" rx="2" fill="#10B981"/>
+  <text x="248" y="112" class="sans" font-size="10.5" fill="#34D399" font-weight="700">💡 TIP · GitHub Alert</text>
+  <text x="248" y="129" class="sans" font-size="11.5" fill="#CBD5E1">Zero Chromium, zero Node.js — Markdown, LaTeX math &amp; Mermaid compile natively in Rust.</text>
+
+  <!-- Slim Inline Active Block with Live Math Preview -->
+  <rect x="232" y="150" width="636" height="122" rx="8" fill="#171C2B" stroke="#6366F1" stroke-width="1.2"/>
+  <rect x="236" y="156" width="3" height="110" rx="1.5" fill="#6366F1"/>
+
+  <!-- Mini Action Bar -->
+  <g class="sans" font-size="9.5">
+    <rect x="248" y="158" width="22" height="17" rx="3.5" fill="#222A3D"/><text x="255.5" y="170" fill="#CBD5E1">↑</text>
+    <rect x="274" y="158" width="22" height="17" rx="3.5" fill="#222A3D"/><text x="281.5" y="170" fill="#CBD5E1">↓</text>
+    <rect x="300" y="158" width="36" height="17" rx="3.5" fill="#222A3D"/><text x="307" y="170" fill="#CBD5E1">+Up</text>
+    <rect x="340" y="158" width="44" height="17" rx="3.5" fill="#222A3D"/><text x="346" y="170" fill="#CBD5E1">+Down</text>
+    <rect x="388" y="158" width="58" height="17" rx="3.5" fill="#312E81"/><text x="394" y="170" fill="#A5B4FC" font-weight="600">Done (Esc)</text>
+    <rect x="756" y="158" width="44" height="17" rx="3.5" fill="#312E81"/><text x="765" y="170" fill="#A5B4FC" font-weight="600">Math</text>
+    <text x="808" y="170" fill="#64748B">#128 · 3L</text>
+  </g>
+
+  <!-- Inline Markdown Source + Blinking Caret -->
+  <text x="248" y="196" class="mono" font-size="12" fill="#E2E8F0">$$ \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6} $$</text>
+  <rect x="655" y="184" width="2" height="15" fill="#818CF8" class="caret"/>
+
+  <!-- Live Typst Math Preview Strip -->
+  <rect x="248" y="212" width="608" height="50" rx="6" fill="#0F1422" stroke="#334155" class="mathbox"/>
+  <text x="260" y="241" class="sans" font-size="10.5" fill="#818CF8" font-weight="600">Σ Live Typst 2x Preview</text>
+  <text x="480" y="245" class="sans" font-size="20" fill="#F8FAFC" font-style="italic" filter="url(#glow)">∑ (1 / n²) = π² / 6</text>
+  <rect x="772" y="227" width="72" height="20" rx="4" fill="#064E3B"/>
+  <text x="780" y="240.5" class="mono" font-size="9.5" fill="#34D399">BGRA 2x OK</text>
+
+  <!-- Native Pure-Rust Mermaid Vector Card -->
+  <rect x="232" y="284" width="636" height="126" rx="8" fill="#131826" stroke="#2A344B"/>
+  <text x="246" y="303" class="mono" font-size="10" fill="#818CF8" font-weight="700">MERMAID · NATIVE RUST VECTOR ENGINE</text>
+  <text x="742" y="303" class="mono" font-size="9.5" fill="#64748B">flowchart LR · 1.2ms</text>
+
+  <!-- Flowchart Nodes -->
+  <rect x="256" y="326" width="136" height="56" rx="8" fill="#1E293B" stroke="#6366F1" stroke-width="1.5"/>
+  <text x="284" y="350" class="sans" font-size="12" fill="#F8FAFC" font-weight="700">Markdown</text>
+  <text x="278" y="368" class="mono" font-size="10" fill="#94A3B8">mmap + SIMD</text>
+
+  <line x1="392" y1="354" x2="462" y2="354" stroke="#6366F1" stroke-width="2" class="edge"/>
+  <polygon points="462,349 472,354 462,359" fill="#6366F1"/>
+
+  <rect x="474" y="326" width="146" height="56" rx="8" fill="#1E293B" stroke="#10B981" stroke-width="1.5"/>
+  <text x="502" y="350" class="sans" font-size="12" fill="#F8FAFC" font-weight="700">Typst 0.13</text>
+  <text x="493" y="368" class="mono" font-size="10" fill="#34D399">OnceLock Fonts</text>
+
+  <line x1="620" y1="354" x2="690" y2="354" stroke="#10B981" stroke-width="2" class="edge"/>
+  <polygon points="690,349 700,354 690,359" fill="#10B981"/>
+
+  <rect x="702" y="326" width="144" height="56" rx="28" fill="#312E81" stroke="#818CF8" stroke-width="1.5"/>
+  <text x="727" y="350" class="sans" font-size="12" fill="#FFFFFF" font-weight="700">GPU + PDF</text>
+  <text x="724" y="368" class="mono" font-size="10" fill="#C7D2FE">120Hz &amp; Vector</text>
+
+  <!-- 120Hz Virtual Scrollbar -->
+  <rect x="894" y="56" width="8" height="356" rx="4" fill="#161B26"/>
+  <rect x="894" y="64" width="8" height="72" rx="4" fill="url(#accentGrad)" class="thumb"/>
+
+  <!-- Bottom Statusbar -->
+  <rect x="6" y="427" width="908" height="27" rx="12" fill="#161B26"/>
+  <rect x="6" y="427" width="908" height="10" fill="#161B26"/>
+  <line x1="6" y1="427" x2="914" y2="427" stroke="#252C3D"/>
+  <rect x="18" y="432" width="92" height="16" rx="4" fill="#312E81"/>
+  <text x="27" y="443.5" class="mono" font-size="9.5" fill="#A5B4FC" font-weight="600">EDITING · #128</text>
+  <text x="122" y="443.5" class="mono" font-size="10" fill="#94A3B8">Block #128 / 506,281 · LRU 42/1024</text>
+  <text x="760" y="443.5" class="sans" font-size="10.5" fill="#34D399" font-weight="600">✓ Auto-saved · 1.5s</text>
+</svg>

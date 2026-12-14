@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="Velo-MD Multi-Tab Workspace, Command Palette Ctrl+K &amp; Cross-File Search Demo">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1017"/>
+      <stop offset="100%" stop-color="#141927"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      @keyframes rowCycle {
+        0%, 30% { transform: translateY(0px); }
+        35%, 65% { transform: translateY(44px); }
+        70%, 95% { transform: translateY(88px); }
+        100% { transform: translateY(0px); }
+      }
+      @keyframes blink2 { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes warnPulse { 0%, 100% { opacity: 0.9; } 50% { opacity: 1; } }
+      .sel-row { animation: rowCycle 6s ease-in-out infinite; }
+      .caret2 { animation: blink2 1s steps(1, end) infinite; }
+      .banner { animation: warnPulse 3s ease-in-out infinite; }
+    </style>
+  </defs>
+
+  <rect x="6" y="6" width="908" height="408" rx="14" fill="url(#bg2)" stroke="#2A3142" stroke-width="1.5"/>
+
+  <!-- Multi-Tab Strip -->
+  <rect x="7" y="7" width="906" height="36" rx="13" fill="#141824"/>
+  <rect x="7" y="30" width="906" height="13" fill="#141824"/>
+  <line x1="7" y1="43" x2="913" y2="43" stroke="#252C3D"/>
+
+  <!-- Tab 1 (Active) -->
+  <rect x="18" y="12" width="166" height="25" rx="6" fill="#0D1017" stroke="#6366F1"/>
+  <circle cx="31" cy="24.5" r="3" fill="#10B981"/>
+  <text x="41" y="28.5" class="sans" font-size="11" fill="#F8FAFC" font-weight="600">architecture.md</text>
+  <text x="167" y="28.5" class="sans" font-size="11" fill="#64748B">×</text>
+
+  <!-- Tab 2 (Dirty) -->
+  <rect x="190" y="12" width="154" height="25" rx="6" fill="#1B2130" stroke="#2A3142"/>
+  <circle cx="203" cy="24.5" r="3" fill="#818CF8"/>
+  <text x="213" y="28.5" class="sans" font-size="11" fill="#CBD5E1">typst-spec.md</text>
+  <text x="328" y="28.5" class="sans" font-size="11" fill="#64748B">×</text>
+
+  <!-- Tab 3 (External change amber dot) -->
+  <rect x="350" y="12" width="156" height="25" rx="6" fill="#1B2130" stroke="#F59E0B" stroke-opacity="0.7"/>
+  <circle cx="363" cy="24.5" r="3" fill="#F59E0B"/>
+  <text x="373" y="28.5" class="sans" font-size="11" fill="#FDE68A">roadmap.md</text>
+  <text x="490" y="28.5" class="sans" font-size="11" fill="#64748B">×</text>
+
+  <!-- New Tab + Palette Button -->
+  <rect x="514" y="13" width="24" height="23" rx="5" fill="#1E2536"/>
+  <text x="522" y="29" class="sans" font-size="14" fill="#94A3B8">+</text>
+  <text x="720" y="28" class="sans" font-size="10.5" fill="#64748B">3 tabs</text>
+  <rect x="762" y="13" width="138" height="23" rx="5" fill="#1E2536" stroke="#334155"/>
+  <text x="772" y="28" class="sans" font-size="10" fill="#CBD5E1">Commands</text>
+  <rect x="844" y="17" width="48" height="15" rx="3" fill="#0F131D"/>
+  <text x="851" y="27.5" class="mono" font-size="9.5" fill="#818CF8">Ctrl+K</text>
+
+  <!-- External Change Conflict Guard Banner -->
+  <g class="banner">
+    <rect x="7" y="44" width="906" height="32" fill="#2E220D"/>
+    <line x1="7" y1="76" x2="913" y2="76" stroke="#F59E0B" stroke-opacity="0.4"/>
+    <rect x="20" y="51" width="98" height="18" rx="4" fill="#F59E0B"/>
+    <text x="27" y="63.5" class="sans" font-size="9.5" fill="#111318" font-weight="700">External Change</text>
+    <text x="128" y="64" class="sans" font-size="11" fill="#FEF3C7">"roadmap.md" modified on disk — Auto-save paused safely to prevent overwrite.</text>
+    <rect x="688" y="49" width="108" height="22" rx="5" fill="#6366F1"/>
+    <text x="698" y="63.5" class="sans" font-size="10" fill="#FFFFFF" font-weight="600">Reload from Disk</text>
+    <rect x="802" y="49" width="96" height="22" rx="5" fill="#1E2536" stroke="#475569"/>
+    <text x="812" y="63.5" class="sans" font-size="10" fill="#E2E8F0">Keep &amp; Save</text>
+  </g>
+
+  <!-- Dimmed Background Hint -->
+  <rect x="7" y="77" width="906" height="336" rx="12" fill="#0A0D14" fill-opacity="0.72"/>
+
+  <!-- Centered Command Palette + Workspace Search Modal -->
+  <rect x="130" y="96" width="660" height="294" rx="12" fill="#171C28" stroke="#3B4562" stroke-width="1.5"/>
+
+  <!-- Modal Mode Tabs -->
+  <rect x="131" y="97" width="658" height="38" rx="11" fill="#121621"/>
+  <rect x="144" y="105" width="188" height="23" rx="6" fill="#312E81"/>
+  <text x="155" y="120" class="sans" font-size="11" fill="#C7D2FE" font-weight="600">⌘K Commands / Outline / Files</text>
+  <rect x="340" y="105" width="166" height="23" rx="6" fill="#1B2130"/>
+  <text x="352" y="120" class="sans" font-size="11" fill="#94A3B8">⇧⌘F Workspace Search</text>
+  <text x="752" y="120" class="mono" font-size="10.5" fill="#64748B">Esc</text>
+
+  <!-- Search Input Bar -->
+  <rect x="131" y="136" width="658" height="42" fill="#0F131D"/>
+  <line x1="131" y1="178" x2="789" y2="178" stroke="#252C3D"/>
+  <text x="150" y="161" class="sans" font-size="13" fill="#64748B">🔍</text>
+  <text x="174" y="161" class="mono" font-size="13" fill="#F8FAFC">pdf typst mermaid</text>
+  <rect x="313" y="148" width="2" height="17" fill="#818CF8" class="caret2"/>
+  <text x="612" y="161" class="mono" font-size="10.5" fill="#10B981">42 files · 3.8 ms</text>
+
+  <!-- Animated Selection Highlight -->
+  <rect x="142" y="188" width="636" height="40" rx="7" fill="#252A4A" stroke="#6366F1" stroke-opacity="0.7" class="sel-row"/>
+
+  <!-- Result Row 1 -->
+  <rect x="154" y="199" width="42" height="18" rx="4" fill="#312E81"/>
+  <text x="163" y="211.5" class="sans" font-size="9.5" fill="#A5B4FC" font-weight="700">Cmd</text>
+  <text x="208" y="206" class="sans" font-size="12" fill="#F8FAFC" font-weight="600">Export Native Vector PDF (.pdf)</text>
+  <text x="208" y="221" class="sans" font-size="10" fill="#94A3B8">Typst 0.13 + MiTeX 0.2 + Vector Mermaid + Outlines</text>
+  <rect x="716" y="199" width="48" height="18" rx="4" fill="#0F131D" stroke="#334155"/>
+  <text x="724" y="211.5" class="mono" font-size="9.5" fill="#CBD5E1">Typst</text>
+
+  <!-- Result Row 2 -->
+  <rect x="154" y="243" width="42" height="18" rx="4" fill="#064E3B"/>
+  <text x="158" y="255.5" class="sans" font-size="9.5" fill="#34D399" font-weight="700">Head</text>
+  <text x="208" y="250" class="sans" font-size="12" fill="#E2E8F0" font-weight="600">## Native Mermaid Flowchart &amp; Gantt Renderer</text>
+  <text x="208" y="265" class="sans" font-size="10" fill="#94A3B8">Jump to block #412 · architecture.md</text>
+
+  <!-- Result Row 3 -->
+  <rect x="154" y="287" width="42" height="18" rx="4" fill="#451A03"/>
+  <text x="158" y="299.5" class="sans" font-size="9.5" fill="#FBBF24" font-weight="700">Match</text>
+  <text x="208" y="294" class="mono" font-size="11.5" fill="#E2E8F0">docs/spec.md : L184</text>
+  <text x="208" y="309" class="mono" font-size="10" fill="#94A3B8">...compile_typst_with_assets() embeds vector PDF &amp; Mermaid...</text>
+
+  <!-- Result Row 4 -->
+  <rect x="154" y="331" width="42" height="18" rx="4" fill="#1E293B"/>
+  <text x="163" y="343.5" class="sans" font-size="9.5" fill="#CBD5E1" font-weight="700">File</text>
+  <text x="208" y="338" class="sans" font-size="12" fill="#CBD5E1">math-paper.md</text>
+  <text x="208" y="353" class="mono" font-size="10" fill="#64748B">papers/2026/math-paper.md</text>
+
+  <!-- Footer -->
+  <line x1="131" y1="364" x2="789" y2="364" stroke="#252C3D"/>
+  <text x="148" y="381" class="sans" font-size="10" fill="#64748B">↑/↓ Navigate · Enter Execute · Tab Toggle Workspace Search · Ctrl+T New Tab · Esc Close</text>
+</svg>

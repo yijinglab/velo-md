@@ -24,7 +24,7 @@
 **Velo-MD** 是一款由 **Rust + GPUI + Ropey + Typst 0.13** 原生驱动的高性能桌面 Markdown 编辑器（零 Electron / 零 Chromium / 零 Node.js），追求「**50MB 超大文档毫秒秒开、120Hz 满帧虚拟滚动、低阻力块级流式写作、出版级原生矢量 PDF 与 Typst 数学公式、纯 Rust 原生 Mermaid 图表、多标签工作区与 Ed25519 签名差分更新**」。
 
 <p align="center">
-  <img src="docs/demos/hero-flow.svg" width="900" alt="Velo-MD 50MB 秒开、实时公式预览与原生 Mermaid 演示" />
+  <img src="assets/demos/hero-flow.svg" width="900" alt="Velo-MD 50MB 秒开、实时公式预览与原生 Mermaid 演示" />
 </p>
 
 ---
@@ -45,7 +45,7 @@
 ## 多标签工作区、命令面板与外部变更防冲突
 
 <p align="center">
-  <img src="docs/demos/workspace-palette.svg" width="900" alt="Velo-MD 多标签页、Ctrl+K 命令面板与跨文件全文搜索演示" />
+  <img src="assets/demos/workspace-palette.svg" width="900" alt="Velo-MD 多标签页、Ctrl+K 命令面板与跨文件全文搜索演示" />
 </p>
 
 ---
@@ -53,7 +53,7 @@
 ## 出版级矢量 PDF、多云图床与 Ed25519 签名差分更新
 
 <p align="center">
-  <img src="docs/demos/pdf-cloud-update.svg" width="900" alt="Velo-MD 原生 Typst 矢量 PDF、多云图床与 Ed25519 差分更新演示" />
+  <img src="assets/demos/pdf-cloud-update.svg" width="900" alt="Velo-MD 原生 Typst 矢量 PDF、多云图床与 Ed25519 差分更新演示" />
 </p>
 
 ---

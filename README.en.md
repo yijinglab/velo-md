@@ -24,7 +24,7 @@
 **Velo-MD** is a 100% native desktop Markdown studio written in **Rust + GPUI + Ropey + Typst 0.13**. No Electron, no Chromium, no Node.js — engineered for **sub-60ms 50MB file opening, 120Hz virtualized scrolling, low-friction inline editing, publication-grade vector math &amp; PDF export, native pure-Rust Mermaid diagrams, multi-tab workspace productivity, and Ed25519-signed binary delta updates**.
 
 <p align="center">
-  <img src="docs/demos/hero-flow.svg" width="900" alt="Velo-MD 50MB Instant Open, Live Typst Math &amp; Native Mermaid Demo" />
+  <img src="assets/demos/hero-flow.svg" width="900" alt="Velo-MD 50MB Instant Open, Live Typst Math &amp; Native Mermaid Demo" />
 </p>
 
 ---
@@ -45,7 +45,7 @@ Grab prebuilt zero-dependency binaries or native installers from [GitHub Release
 ## Multi-Tab Workspace, Command Palette &amp; Conflict Safety
 
 <p align="center">
-  <img src="docs/demos/workspace-palette.svg" width="900" alt="Velo-MD Multi-Tab Workspace, Command Palette Ctrl+K &amp; External Change Guard" />
+  <img src="assets/demos/workspace-palette.svg" width="900" alt="Velo-MD Multi-Tab Workspace, Command Palette Ctrl+K &amp; External Change Guard" />
 </p>
 
 ---
@@ -53,7 +53,7 @@ Grab prebuilt zero-dependency binaries or native installers from [GitHub Release
 ## Publishing, Multi-Cloud Image Hosting &amp; Signed Delta Updates
 
 <p align="center">
-  <img src="docs/demos/pdf-cloud-update.svg" width="900" alt="Velo-MD Native Vector PDF, Multi-Cloud Image Bed &amp; Ed25519 Signed Delta Updater" />
+  <img src="assets/demos/pdf-cloud-update.svg" width="900" alt="Velo-MD Native Vector PDF, Multi-Cloud Image Bed &amp; Ed25519 Signed Delta Updater" />
 </p>
 
 ---
