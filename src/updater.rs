@@ -34,6 +34,13 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 配置后，更新器将对 `update-manifest.json` + `.minisig` 执行 `verify_strict` 非对称验签。
 pub const PINNED_RELEASE_PUBKEY: Option<&str> = option_env!("VELO_RELEASE_PUBKEY");
 
+#[inline]
+fn pinned_release_pubkey() -> Option<&'static str> {
+    PINNED_RELEASE_PUBKEY
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// 官方仓库固定标识（硬编码防窜库）。
 const CANONICAL_OWNER: &str = "yijinglab";
 const CANONICAL_REPO: &str = "velo-md";
@@ -1000,7 +1007,7 @@ fn fetch_web_latest_manifest(
     ) {
         if let Ok(mut parsed) = parse_update_manifest_json(&json_txt) {
             if parsed.version == ver && !parsed.assets.is_empty() {
-                if let Some(pinned_pk) = PINNED_RELEASE_PUBKEY {
+                if let Some(pinned_pk) = pinned_release_pubkey() {
                     let sig_url = format!("{manifest_url}.minisig");
                     if let Ok((sig_txt, _)) = fetch_text_checked(
                         &sig_url,
@@ -1108,7 +1115,7 @@ fn enrich_manifest_with_signed_deltas(
     if parsed.version != manifest.version {
         return Ok(());
     }
-    if let Some(pinned_pk) = PINNED_RELEASE_PUBKEY {
+    if let Some(pinned_pk) = pinned_release_pubkey() {
         let sig_url = format!("{manifest_url}.minisig");
         if let Ok((sig_txt, _)) = fetch_text_checked(
             &sig_url,

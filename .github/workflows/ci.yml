@@ -15,6 +15,7 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: 1
   MACOSX_DEPLOYMENT_TARGET: "12.3"
+  VELO_RELEASE_PUBKEY: ${{ vars.VELO_RELEASE_PUBKEY }}
 
 jobs:
   build-and-verify:
@@ -226,7 +227,7 @@ jobs:
             grep -qE 'minos[[:space:]]+12\.3' /tmp/vtool.out
           done
 
-          rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS-*.zip
+          rm -rf AppIcon.iconset AppIcon.icns Velo-MD.app Velo-MD-macOS-*.zip Velo-MD-macOS-*.dmg dmg_stage
           mkdir -p AppIcon.iconset
           sips -z 16 16     assets/logo.png --out AppIcon.iconset/icon_16x16.png >/dev/null
           sips -z 32 32     assets/logo.png --out AppIcon.iconset/icon_16x16@2x.png >/dev/null
@@ -243,7 +244,8 @@ jobs:
           build_macos_bundle() {
             local bin_path="$1"
             local out_zip="$2"
-            rm -rf Velo-MD.app
+            local out_dmg="${out_zip%.zip}.dmg"
+            rm -rf Velo-MD.app dmg_stage "${out_zip}" "${out_dmg}"
             mkdir -p Velo-MD.app/Contents/MacOS Velo-MD.app/Contents/Resources
             cp "${bin_path}" Velo-MD.app/Contents/MacOS/velo-md
             chmod +x Velo-MD.app/Contents/MacOS/velo-md
@@ -306,6 +308,20 @@ jobs:
             codesign --force --deep --sign - Velo-MD.app
             codesign --verify --deep --strict Velo-MD.app
             ditto -c -k --sequesterRsrc --keepParent Velo-MD.app "${out_zip}"
+
+            # 原生 macOS .dmg 磁盘镜像（内置 Velo-MD.app 与 /Applications 拖拽安装软链）
+            mkdir -p dmg_stage
+            ditto Velo-MD.app dmg_stage/Velo-MD.app
+            ln -s /Applications dmg_stage/Applications
+            hdiutil create \
+              -volname "Velo-MD ${PKG_VER}" \
+              -srcfolder dmg_stage \
+              -ov \
+              -format UDZO \
+              -imagekey zlib-level=9 \
+              "${out_dmg}"
+            rm -rf dmg_stage
+            test -s "${out_dmg}"
           }
 
           build_macos_bundle target/aarch64-apple-darwin/release/velo-md Velo-MD-macOS-arm64.zip
@@ -314,7 +330,48 @@ jobs:
             build_macos_bundle target/x86_64-apple-darwin/release/velo-md Velo-MD-macOS-x86_64.zip
           fi
 
-          ls -lh AppIcon.icns Velo-MD-macOS-*.zip
+          ls -lh AppIcon.icns Velo-MD-macOS-*.zip Velo-MD-macOS-*.dmg
+
+      - name: Step 5 - Build Windows Installer (Inno Setup) & Verify Delta/Ed25519 CLI
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          mkdir -p dist-windows
+
+          # 端到端冒烟验收原生 CLI：二进制差分补丁 + Ed25519 签名与严格验签
+          printf 'MZ\x90\x00' > old.bin
+          dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\0' 'A' >> old.bin
+          printf 'MZ\x90\x00' > new.bin
+          dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\0' 'A' >> new.bin
+          printf 'VELO-DELTA-PATCH-OK' >> new.bin
+          dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\0' 'A' >> new.bin
+          ./target/release/velo-md.exe --make-delta old.bin new.bin test.vdelta
+          ./target/release/velo-md.exe --apply-delta old.bin test.vdelta rebuilt.bin
+          cmp -s new.bin rebuilt.bin
+          TEST_KEY="9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+          SIGN_OUT=$(VELO_UPDATE_SIGNING_KEY="${TEST_KEY}" ./target/release/velo-md.exe --sign-file new.bin new.bin.minisig | tr -d '\r')
+          echo "${SIGN_OUT}"
+          PUBKEY=$(echo "${SIGN_OUT}" | sed -n 's/.*pubkey=//p')
+          ./target/release/velo-md.exe --verify-file new.bin new.bin.minisig "${PUBKEY}"
+          rm -f old.bin new.bin test.vdelta rebuilt.bin new.bin.minisig
+
+          ISCC=""
+          if command -v iscc >/dev/null 2>&1; then
+            ISCC="$(command -v iscc)"
+          elif [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          elif [ -f "/c/Program Files/Inno Setup 6/ISCC.exe" ]; then
+            ISCC="/c/Program Files/Inno Setup 6/ISCC.exe"
+          else
+            choco install innosetup -y --no-progress
+            ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          fi
+          echo "Using Inno Setup compiler: ${ISCC}"
+          "${ISCC}" "/DAppVersion=${PKG_VER}" "packaging/windows/velo-md.iss"
+          test -s dist-windows/Velo-MD-Setup-x64.exe
+          ls -lh target/release/velo-md.exe dist-windows/Velo-MD-Setup-x64.exe
 
       - name: Step 5 - Package Linux Portable Tarball & Debian/Ubuntu .deb
         if: runner.os == 'Linux'
@@ -326,20 +383,24 @@ jobs:
           ldd target/release/velo-md
           bash packaging/linux/package-linux.sh target/release/velo-md "${{ matrix.linux_arch }}" "${PKG_VER}" dist-linux
 
-      - name: Upload macOS App Bundle Artifacts
+      - name: Upload macOS App Bundle & DMG Artifacts
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: Velo-MD-macOS
-          path: Velo-MD-macOS-*.zip
+          path: |
+            Velo-MD-macOS-*.zip
+            Velo-MD-macOS-*.dmg
           if-no-files-found: error
 
-      - name: Upload Windows Executable Artifact
+      - name: Upload Windows Portable & Setup Installer Artifacts
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: Velo-MD-Windows
-          path: target/release/velo-md.exe
+          path: |
+            target/release/velo-md.exe
+            dist-windows/Velo-MD-Setup-x64.exe
           if-no-files-found: error
 
       - name: Upload Linux Packages Artifact
@@ -385,25 +446,34 @@ jobs:
         with:
           path: dist
 
-      - name: Package
+      - name: Package, Generate Delta Patches & Sign Manifest
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VELO_UPDATE_SIGNING_KEY: ${{ secrets.VELO_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           mkdir -p release-out
 
-          # macOS 12.3+ (Universal2 + arm64 + x86_64)
-          for z in Velo-MD-macOS-universal.zip Velo-MD-macOS-arm64.zip Velo-MD-macOS-x86_64.zip; do
-            FOUND=$(find dist/Velo-MD-macOS -name "$z" | head -n 1 || true)
+          # macOS 12.3+ (Universal2 + arm64 + x86_64: .zip & .dmg)
+          for f in \
+            Velo-MD-macOS-universal.zip Velo-MD-macOS-arm64.zip Velo-MD-macOS-x86_64.zip \
+            Velo-MD-macOS-universal.dmg Velo-MD-macOS-arm64.dmg Velo-MD-macOS-x86_64.dmg; do
+            FOUND=$(find dist/Velo-MD-macOS -name "$f" | head -n 1 || true)
             if [ -n "${FOUND}" ] && [ -f "${FOUND}" ]; then
-              cp "${FOUND}" "release-out/${z}"
+              cp "${FOUND}" "release-out/${f}"
             fi
           done
 
-          # Windows x64
+          # Windows x64 (便携单文件 + zip + Inno Setup 安装包)
           WIN_EXE=$(find dist/Velo-MD-Windows -name "velo-md.exe" | head -n 1 || true)
           if [ -n "${WIN_EXE}" ] && [ -f "${WIN_EXE}" ]; then
             cp "${WIN_EXE}" release-out/velo-md.exe
             (cd release-out && zip -q Velo-MD-Windows.zip velo-md.exe)
+          fi
+          WIN_SETUP=$(find dist/Velo-MD-Windows -name "Velo-MD-Setup-x64.exe" | head -n 1 || true)
+          if [ -n "${WIN_SETUP}" ] && [ -f "${WIN_SETUP}" ]; then
+            cp "${WIN_SETUP}" release-out/Velo-MD-Setup-x64.exe
           fi
 
           # Linux x86_64 & ARM64 (Ubuntu/Debian .deb + portable .tar.gz for Arch/Ubuntu)
@@ -413,7 +483,42 @@ jobs:
             fi
           done
 
-          # 生成防劫持更新校验清单（SHA256SUMS.txt + update-manifest.json）供官方通道与中国大陆镜像交叉核验
+          # 提取本次构建的 Linux x86_64 二进制作为无头工具（用于生成 .vdelta 差分包与 Ed25519 签名）
+          VELO_CLI=""
+          LINUX_TAR=$(find release-out -name "Velo-MD-Linux-x86_64.tar.gz" | head -n 1 || true)
+          if [ -n "${LINUX_TAR}" ] && [ -f "${LINUX_TAR}" ]; then
+            mkdir -p /tmp/velo-cli
+            tar -xzf "${LINUX_TAR}" -C /tmp/velo-cli
+            VELO_CLI=$(find /tmp/velo-cli -type f -name "velo-md" | head -n 1 || true)
+            if [ -n "${VELO_CLI}" ]; then chmod +x "${VELO_CLI}"; fi
+          fi
+
+          # 若存在上一正式 Release 的 velo-md.exe，则自动生成二进制差分补丁 (.vdelta)
+          DELTA_META_JSON="[]"
+          if [ -n "${VELO_CLI}" ] && [ -f "release-out/velo-md.exe" ]; then
+            CUR_TAG="${GITHUB_REF_NAME}"
+            CUR_VER="${CUR_TAG#v}"
+            PREV_TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 10 --json tagName,isDraft,isPrerelease \
+              -q "[.[] | select(.isDraft == false and .isPrerelease == false and .tagName != \"${CUR_TAG}\")][0].tagName" || true)
+            if [ -n "${PREV_TAG}" ] && [ "${PREV_TAG}" != "null" ]; then
+              PREV_VER="${PREV_TAG#v}"
+              mkdir -p /tmp/prev-release
+              if gh release download "${PREV_TAG}" --repo "${GITHUB_REPOSITORY}" -p "velo-md.exe" -D /tmp/prev-release >/dev/null 2>&1; then
+                DELTA_NAME="velo-md-${PREV_VER}-to-${CUR_VER}-windows-x64.vdelta"
+                if "${VELO_CLI}" --make-delta /tmp/prev-release/velo-md.exe release-out/velo-md.exe "release-out/${DELTA_NAME}"; then
+                  BASE_SHA=$(sha256sum /tmp/prev-release/velo-md.exe | awk '{print $1}')
+                  DELTA_SHA=$(sha256sum "release-out/${DELTA_NAME}" | awk '{print $1}')
+                  DELTA_SIZE=$(stat -c%s "release-out/${DELTA_NAME}")
+                  DELTA_META_JSON=$(python3 -c 'import json,sys; print(json.dumps([{"from_version":sys.argv[1],"target_asset":"velo-md.exe","delta_name":sys.argv[2],"delta_size":int(sys.argv[3]),"delta_sha256":sys.argv[4],"base_sha256":sys.argv[5]}]))' \
+                    "${PREV_VER}" "${DELTA_NAME}" "${DELTA_SIZE}" "${DELTA_SHA}" "${BASE_SHA}")
+                  echo "Generated binary delta patch: ${DELTA_NAME} (${DELTA_SIZE} bytes)"
+                fi
+              fi
+            fi
+          fi
+          export DELTA_META_JSON
+
+          # 生成防劫持更新校验清单（SHA256SUMS.txt + update-manifest.json，含 deltas 数组）
           python3 - <<'PY'
           import datetime, hashlib, json, os, pathlib
 
@@ -422,11 +527,12 @@ jobs:
           version = tag[1:] if tag.startswith(("v", "V")) else tag
           commit = os.environ["GITHUB_SHA"]
           published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          deltas = json.loads(os.environ.get("DELTA_META_JSON", "[]"))
 
           assets = []
           sum_lines = []
           for p in sorted(out_dir.iterdir(), key=lambda x: x.name):
-              if not p.is_file() or p.name in ("SHA256SUMS.txt", "update-manifest.json"):
+              if not p.is_file() or p.name in ("SHA256SUMS.txt", "update-manifest.json") or p.name.endswith(".minisig"):
                   continue
               h = hashlib.sha256()
               with p.open("rb") as f:
@@ -445,11 +551,21 @@ jobs:
               "commit": commit,
               "published_at": published_at,
               "assets": assets,
+              "deltas": deltas,
           }
           (out_dir / "update-manifest.json").write_text(
               json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
           )
           PY
+
+          # 若配置了 secrets.VELO_UPDATE_SIGNING_KEY，则使用 Ed25519 / Minisign 自动签发 .minisig
+          if [ -n "${VELO_UPDATE_SIGNING_KEY:-}" ] && [ -n "${VELO_CLI}" ]; then
+            "${VELO_CLI}" --sign-file release-out/update-manifest.json release-out/update-manifest.json.minisig
+            "${VELO_CLI}" --sign-file release-out/SHA256SUMS.txt release-out/SHA256SUMS.txt.minisig
+            echo "Signed update-manifest.json & SHA256SUMS.txt with Ed25519 (.minisig)"
+          else
+            echo "::notice title=Ed25519 signing skipped::Configure secret VELO_UPDATE_SIGNING_KEY & variable VELO_RELEASE_PUBKEY to enable signed .minisig releases."
+          fi
 
           ls -lh release-out/
           cat release-out/SHA256SUMS.txt
