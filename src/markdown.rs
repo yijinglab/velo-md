@@ -880,7 +880,9 @@ pub fn normalize_latex_delimiters_for_cmark(text: &str) -> Cow<'_, str> {
         }
 
         if code_ticks > 0 {
-            let ch = text[i..].chars().next().unwrap();
+            let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             at_line_start = ch == '\n';
@@ -949,7 +951,9 @@ pub fn normalize_latex_delimiters_for_cmark(text: &str) -> Cow<'_, str> {
             }
         }
 
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
         at_line_start = ch == '\n';

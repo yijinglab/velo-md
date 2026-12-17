@@ -75,6 +75,12 @@ pub(super) enum PaletteCommandId {
     InsertTable,
     InsertCodeBlock,
     InsertMathBlock,
+    DuplicateLine,
+    DeleteLine,
+    SelectLine,
+    JoinLines,
+    MoveLineUp,
+    MoveLineDown,
     OpenSettings,
     CheckUpdates,
     LoadShowcase,
@@ -128,6 +134,12 @@ const PALETTE_COMMANDS: &[(PaletteCommandId, &str, &str, &str)] = &[
     (PaletteCommandId::InsertTable, "插入 Markdown 表格", "Insert GFM table", "Ctrl+Shift+T"),
     (PaletteCommandId::InsertCodeBlock, "插入代码块", "Insert fenced code block", "Ctrl+Shift+K"),
     (PaletteCommandId::InsertMathBlock, "插入块级数学公式", "Insert Typst/LaTeX math", "Ctrl+Shift+M"),
+    (PaletteCommandId::MoveLineUp, "行操作：上移当前行 / 块", "Move current line / block up", "Alt+↑"),
+    (PaletteCommandId::MoveLineDown, "行操作：下移当前行 / 块", "Move current line / block down", "Alt+↓"),
+    (PaletteCommandId::DuplicateLine, "行操作：复制当前行", "Duplicate current line", "Ctrl+D"),
+    (PaletteCommandId::DeleteLine, "行操作：删除当前行", "Delete current line", "Ctrl+Shift+Backspace"),
+    (PaletteCommandId::SelectLine, "行操作：选中当前行", "Select current line", "Ctrl+L"),
+    (PaletteCommandId::JoinLines, "行操作：合并下一行", "Join with next line", "Ctrl+J"),
     (PaletteCommandId::ExportPdf, "导出为出版级原生矢量 PDF (.pdf)", "Export native vector PDF via Typst", ""),
     (PaletteCommandId::ExportHtml, "导出为独立 HTML 网页", "Export standalone HTML", ""),
     (PaletteCommandId::ExportTypst, "导出为 Typst 排版源码 (.typ)", "Export Typst source", ""),
@@ -607,6 +619,24 @@ impl EditorView {
             }
             PaletteCommandId::InsertMathBlock => {
                 self.apply_block_action(BlockFormat::MathBlock, window, cx);
+            }
+            PaletteCommandId::DuplicateLine => {
+                self.duplicate_active_lines(false, window, cx);
+            }
+            PaletteCommandId::DeleteLine => {
+                self.delete_active_lines(window, cx);
+            }
+            PaletteCommandId::SelectLine => {
+                self.select_active_line(window, cx);
+            }
+            PaletteCommandId::JoinLines => {
+                self.join_active_lines(window, cx);
+            }
+            PaletteCommandId::MoveLineUp => {
+                self.move_lines_or_block_vertical(-1, window, cx);
+            }
+            PaletteCommandId::MoveLineDown => {
+                self.move_lines_or_block_vertical(1, window, cx);
             }
             PaletteCommandId::ExportPdf => self.export_pdf_dialog(window, cx),
             PaletteCommandId::ExportHtml => self.export_html_dialog(window, cx),

@@ -38,6 +38,38 @@ use super::*;
 
 // ---------------------------------------------------------------- 纯辅助函数
 
+/// 清洗另存为/导出对话框的建议文件名，剔除路径分隔符、控制字符与 Windows 非法文件名字符。
+pub(super) fn sanitize_dialog_file_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 若用户在另存为 Markdown 对话框中输入了无后缀裸文件名，自动补齐 `.md` 扩展名（已显式指定后缀则原样保留）。
+pub(super) fn ensure_markdown_extension(path: PathBuf) -> PathBuf {
+    if path.extension().is_some() {
+        return path;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return path;
+    };
+    if name.trim().is_empty() || name.ends_with('.') {
+        return path;
+    }
+    path.with_extension("md")
+}
+
 /// 剥离剪贴板单行路径首尾成对引号与 `file://` 前缀（兼容 Windows `file:///C:/...` 与 macOS `file:///Users/...`）。
 pub(super) fn unquote_local_image_path(raw: &str) -> &str {
     let mut s = raw.trim();
@@ -1089,14 +1121,15 @@ pub(super) fn row_bounds_probe(
                     w: row_w,
                     h: row_h,
                 };
-                let mut list = store.borrow_mut();
-                if let Some(slot) = list
-                    .iter_mut()
-                    .find(|r| r.ix == ix && r.source_pane == source_pane)
-                {
-                    *slot = entry;
-                } else {
-                    list.push(entry);
+                if let Ok(mut list) = store.try_borrow_mut() {
+                    if let Some(slot) = list
+                        .iter_mut()
+                        .find(|r| r.ix == ix && r.source_pane == source_pane)
+                    {
+                        *slot = entry;
+                    } else {
+                        list.push(entry);
+                    }
                 }
             },
         ))

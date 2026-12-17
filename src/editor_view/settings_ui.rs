@@ -115,21 +115,34 @@ impl EditorView {
     }
 
     pub(super) fn pick_custom_temp_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut dialog = rfd::FileDialog::new().set_title("选择自定义临时与缓存目录");
-        let current = settings::effective_temp_dir();
-        if current.is_dir() {
-            dialog = dialog.set_directory(current);
-        }
-        let Some(dir) = dialog.pick_folder() else {
+        if !self.begin_file_dialog(cx) {
             return;
-        };
-        let path_str = dir.to_string_lossy().into_owned();
-        self.settings.custom_temp_dir = path_str.clone();
-        self.settings_inputs
-            .temp_dir
-            .update(cx, |s, cx| s.set_value(path_str, &mut *window, cx));
-        self.save_settings_with_toast(true, cx);
-        self.refresh_settings_cache_stats();
+        }
+        let current = settings::effective_temp_dir();
+        let start_dir = current.is_dir().then_some(current);
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog =
+                rfd::AsyncFileDialog::new().set_title("选择自定义临时与缓存目录");
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.pick_folder().await.map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_dialog_open = false;
+                let Some(dir) = picked else {
+                    cx.notify();
+                    return;
+                };
+                let path_str = dir.to_string_lossy().into_owned();
+                this.settings.custom_temp_dir = path_str.clone();
+                this.settings_inputs
+                    .temp_dir
+                    .update(cx, |s, cx| s.set_value(path_str, &mut *window, cx));
+                this.save_settings_with_toast(true, cx);
+                this.refresh_settings_cache_stats();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn test_current_image_bed(&mut self, cx: &mut Context<Self>) {

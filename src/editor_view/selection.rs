@@ -539,11 +539,14 @@ impl EditorView {
     ) -> Option<CanvasSelectionPoint> {
         let boxes: Vec<RowHitBox> = self
             .visible_row_bounds
-            .borrow()
-            .iter()
-            .copied()
-            .filter(|b| b.source_pane == source_pane)
-            .collect();
+            .try_borrow()
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|b| b.source_pane == source_pane)
+                    .collect()
+            })
+            .unwrap_or_default();
         if boxes.is_empty() {
             return None;
         }
@@ -797,7 +800,7 @@ impl EditorView {
                     let needle = &plain[s..e];
                     if let Some(pos) = body.find(needle) {
                         let mut updated =
-                            String::with_capacity(body.len() - needle.len() + sep.len());
+                            String::with_capacity(body.len().saturating_sub(needle.len()) + sep.len());
                         updated.push_str(&body[..pos]);
                         updated.push_str(&body[pos + needle.len()..]);
                         if sep.is_empty() {
@@ -1348,16 +1351,17 @@ impl EditorView {
                                 let my = ev.position.y.as_f32();
                                 let hit = this
                                     .visible_row_bounds
-                                    .borrow()
-                                    .iter()
-                                    .copied()
-                                    .find(|b| {
-                                        b.source_pane
-                                            && b.ix == active_ix
-                                            && mx >= b.x
-                                            && mx <= b.x + b.w
-                                            && my >= b.y
-                                            && my <= b.y + b.h
+                                    .try_borrow()
+                                    .ok()
+                                    .and_then(|list| {
+                                        list.iter().copied().find(|b| {
+                                            b.source_pane
+                                                && b.ix == active_ix
+                                                && mx >= b.x
+                                                && mx <= b.x + b.w
+                                                && my >= b.y
+                                                && my <= b.y + b.h
+                                        })
                                     });
                                 if let Some(b) = hit {
                                     let off = this.map_pointer_to_block_offset(
@@ -1485,10 +1489,13 @@ impl EditorView {
                                 if sdrag.deferred_source_multi && !sdrag.promoted {
                                     let anchor_box = this
                                         .visible_row_bounds
-                                        .borrow()
-                                        .iter()
-                                        .copied()
-                                        .find(|b| b.source_pane && b.ix == sdrag.anchor.block_ix);
+                                        .try_borrow()
+                                        .ok()
+                                        .and_then(|list| {
+                                            list.iter().copied().find(|b| {
+                                                b.source_pane && b.ix == sdrag.anchor.block_ix
+                                            })
+                                        });
                                     let crossed = if let Some(ab) = anchor_box {
                                         my < ab.y - 2.0 || my > ab.y + ab.h + 2.0
                                     } else {

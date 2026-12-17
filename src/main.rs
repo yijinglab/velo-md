@@ -58,7 +58,43 @@ const USAGE: &str = concat!(
     "\n\nUSAGE:\n    velo-md [FILE]                                以 GUI 模式打开 FILE（缺省为内置演示文档）\n    velo-md --gen-stress [OUT]                    生成 50MB 压力测试文档（默认 50MB_stress.md）\n    velo-md --headless-bench [FILE]               云端无头验收：加载 / 索引 / 首屏 / 驻留内存\n    velo-md --make-delta <OLD> <NEW> <OUT.vdelta> 生成自校验二进制差分更新补丁\n    velo-md --apply-delta <OLD> <PATCH> <OUT>     应用二进制差分更新补丁并校验双 SHA-256\n    velo-md --sign-file <FILE> <OUT.minisig>      使用环境变量 VELO_UPDATE_SIGNING_KEY 签名\n    velo-md --verify-file <FILE> <SIG> <PUBKEY>   使用 Ed25519 / Minisign 公钥严格验签\n    velo-md --help                                显示本帮助"
 );
 
+fn install_crash_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_owned()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!(
+            "[velo-md v{}] panic at {location}\nmessage: {payload}\nbacktrace:\n{bt}\n\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        let log_path = settings::config_file_path()
+            .parent()
+            .map(|p| p.join("velo-md-crash.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("velo-md-crash.log"));
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, report.as_bytes()));
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_crash_panic_hook();
     if let Err(err) = run() {
         eprintln!("velo-md: {err:#}");
         std::process::exit(1);

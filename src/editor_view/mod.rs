@@ -510,6 +510,8 @@ pub struct EditorView {
     toast: Option<(String, bool, Instant)>,
     /// 脏文档保护：存在未保存改动时先提示保存/放弃/取消。
     pending_action: Option<PendingAction>,
+    /// 防止并发弹出多个原生文件选择/另存为对话框。
+    file_dialog_open: bool,
     /// 用户已明确确认关闭/退出（或正在执行自更新重启）时放行 `on_window_should_close`，避免二次弹窗。
     allow_close_without_prompt: bool,
     /// 上一次同步给操作系统的窗口标题，避免每帧重复调用系统接口。
@@ -649,6 +651,14 @@ impl EditorView {
             },
         };
         let focus_ix = self.active_block.or(self.selected_block).unwrap_or(0);
+        let (line_no, col_no) = if let Some(ax) = self.active_block {
+            let state = self.input.read(cx);
+            let val = state.value();
+            self.doc
+                .line_col_at_block_offset(ax, state.cursor(), Some(val.as_ref()))
+        } else {
+            self.doc.line_col_at_block_offset(focus_ix, 0, None)
+        };
         let range = self
             .doc
             .blocks
@@ -656,13 +666,13 @@ impl EditorView {
             .copied()
             .map(|b| {
                 format!(
-                    "Offset {}..{} ({}B)",
-                    format_commas(b.start),
-                    format_commas(b.end),
+                    "Ln {}, Col {} · {}B",
+                    format_commas(line_no),
+                    format_commas(col_no),
                     format_commas(b.len())
                 )
             })
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "Ln 1, Col 1".to_string());
 
         let toast_el: AnyElement = if let Some((msg, is_err)) = self.active_toast() {
             div()
@@ -845,10 +855,9 @@ impl EditorView {
             (bx, by, by + bh + 6.0)
         } else if let Some(row) = self
             .visible_row_bounds
-            .borrow()
-            .iter()
-            .copied()
-            .find(|r| r.ix == popup.block_ix)
+            .try_borrow()
+            .ok()
+            .and_then(|list| list.iter().copied().find(|r| r.ix == popup.block_ix))
         {
             (row.x + 28.0, row.y + 34.0, row.y + 62.0)
         } else {

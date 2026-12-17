@@ -153,6 +153,7 @@ impl EditorView {
             last_key_intercept_at: None,
             toast: None,
             pending_action: None,
+            file_dialog_open: false,
             allow_close_without_prompt: false,
             last_window_title: String::new(),
             welcome,
@@ -450,15 +451,46 @@ impl EditorView {
         }
     }
 
+    /// 申请原生文件对话框互斥锁，杜绝连续点击或连按快捷键叠开多个系统对话框。
+    pub(super) fn begin_file_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.file_dialog_open {
+            return false;
+        }
+        self.file_dialog_open = true;
+        cx.notify();
+        true
+    }
+
     pub(super) fn open_dialog_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = rfd::FileDialog::new()
-            .set_title("打开 Markdown 文稿")
-            .add_filter("Markdown & 文本", &["md", "markdown", "mdown", "mkd", "txt"])
-            .pick_file();
-        let Some(path) = picked else {
+        self.open_menu = None;
+        if !self.begin_file_dialog(cx) {
             return;
-        };
-        self.open_path_now(path, window, cx);
+        }
+        let start_dir = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_folder.clone().filter(|p| p.is_dir()));
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("打开 Markdown 文稿")
+                .add_filter("Markdown & 文本", &["md", "markdown", "mdown", "mkd", "txt"]);
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.pick_file().await.map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_dialog_open = false;
+                if let Some(path) = picked {
+                    this.open_path_now(path, window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_path_now(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,13 +531,26 @@ impl EditorView {
     /// 打开本地文件夹并在左侧「文件」页签展示目录树。
     pub(super) fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
-        let picked = rfd::FileDialog::new()
-            .set_title("打开工作区文件夹")
-            .pick_folder();
-        let Some(dir) = picked else {
+        if !self.begin_file_dialog(cx) {
             return;
-        };
-        self.set_workspace_folder(dir, window, cx);
+        }
+        let start_dir = self.workspace_folder.clone().filter(|p| p.is_dir());
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new().set_title("打开工作区文件夹");
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.pick_folder().await.map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_dialog_open = false;
+                if let Some(dir) = picked {
+                    this.set_workspace_folder(dir, window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn set_workspace_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -554,6 +599,29 @@ impl EditorView {
         }
     }
 
+    /// 异步刷新工作区目录树（保存/另存为/粘贴落盘后后台扫描，不阻塞 120Hz 主线程）。
+    pub(super) fn refresh_folder_tree_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_folder.clone() else {
+            return;
+        };
+        let expanded = self.expanded_dirs.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let root_for_cmp = root.clone();
+            let entries = executor
+                .spawn(async move { file_io::scan_workspace_folder(&root, &expanded, 2000) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workspace_folder.as_ref() == Some(&root_for_cmp) {
+                    this.folder_entries = entries;
+                    this.schedule_sidebar_layout_sync(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_folder_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if !self.expanded_dirs.remove(&dir) {
             self.expanded_dirs.insert(dir);
@@ -571,20 +639,33 @@ impl EditorView {
 
     /// 导入外部文件（HTML / CSV / TSV / LaTeX / 源码 / 纯文本）为未保存的 Markdown 文稿。
     pub(super) fn import_dialog_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = rfd::FileDialog::new()
-            .set_title("导入文件为 Markdown")
-            .add_filter(
-                "支持导入格式 (HTML / CSV / TSV / LaTeX / 代码 / TXT)",
-                &[
-                    "html", "htm", "csv", "tsv", "tex", "txt", "rs", "py", "js", "ts", "json",
-                    "toml", "yaml", "yml", "c", "cpp", "go", "java", "sql", "sh",
-                ],
-            )
-            .pick_file();
-        let Some(path) = picked else {
+        self.open_menu = None;
+        if !self.begin_file_dialog(cx) {
             return;
-        };
-        self.import_path_now(path, window, cx);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("导入文件为 Markdown")
+                .add_filter(
+                    "支持导入格式 (HTML / CSV / TSV / LaTeX / 代码 / TXT)",
+                    &[
+                        "html", "htm", "csv", "tsv", "tex", "txt", "rs", "py", "js", "ts", "json",
+                        "toml", "yaml", "yml", "c", "cpp", "go", "java", "sql", "sh",
+                    ],
+                )
+                .pick_file()
+                .await
+                .map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_dialog_open = false;
+                if let Some(path) = picked {
+                    this.import_path_now(path, window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn import_path_now(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -625,32 +706,55 @@ impl EditorView {
 
     pub(super) fn export_pdf_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
-        if self.welcome {
+        if self.welcome || !self.begin_file_dialog(cx) {
             return;
         }
         self.commit_active_block(Some(window), cx);
         let stem = self.export_stem();
-        let picked = rfd::FileDialog::new()
-            .set_title("导出为原生矢量 PDF (Typst 引擎)")
-            .add_filter("PDF 文档", &["pdf"])
-            .set_file_name(format!("{stem}.pdf"))
-            .save_file();
-        let Some(out_path) = picked else {
-            return;
-        };
+        let default_name = sanitize_dialog_file_name(&format!("{stem}.pdf"), "export.pdf");
+        let start_dir = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_folder.clone().filter(|p| p.is_dir()));
         let raw_bytes = self.doc.rope.to_string().into_bytes();
         let doc_path = self.doc.path().map(PathBuf::from);
         let title = stem;
-        let out_name = out_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("export.pdf")
-            .to_owned();
-        self.show_toast(format!("正在通过 Typst 引擎生成矢量 PDF：{out_name}…"), false);
-        cx.notify();
-
         let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("导出为原生矢量 PDF (Typst 引擎)")
+                .add_filter("PDF 文档", &["pdf"])
+                .set_file_name(default_name.as_str());
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let Some(out_path) = picked else {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.file_dialog_open = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let out_name = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export.pdf")
+                .to_owned();
+            let toast_name = out_name.clone();
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.file_dialog_open = false;
+                this.show_toast(
+                    format!("正在通过 Typst 引擎生成矢量 PDF：{toast_name}…"),
+                    false,
+                );
+                cx.notify();
+            });
+
             let res = executor
                 .spawn(async move {
                     let mut snap = Document::from_bytes(&raw_bytes);
@@ -659,7 +763,7 @@ impl EditorView {
                 })
                 .await;
 
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, _window, cx| {
                 match res {
                     Ok(stats) => {
                         this.show_toast(
@@ -684,86 +788,190 @@ impl EditorView {
 
     pub(super) fn export_html_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
-        if self.welcome {
+        if self.welcome || !self.begin_file_dialog(cx) {
             return;
         }
         self.commit_active_block(Some(window), cx);
         let stem = self.export_stem();
-        let picked = rfd::FileDialog::new()
-            .set_title("导出为自包含 HTML（含离线 Typst 公式）")
-            .add_filter("HTML 网页", &["html", "htm"])
-            .set_file_name(format!("{stem}.html"))
-            .save_file();
-        let Some(out_path) = picked else {
-            return;
-        };
-        match file_io::export_html(&self.doc, &out_path, &stem, false) {
-            Ok(()) => {
-                let name = out_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("export.html");
-                self.show_toast(format!("✓ 已导出 HTML 至 {name}"), false);
+        let default_name = sanitize_dialog_file_name(&format!("{stem}.html"), "export.html");
+        let start_dir = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_folder.clone().filter(|p| p.is_dir()));
+        let raw_bytes = self.doc.rope.to_string().into_bytes();
+        let doc_path = self.doc.path().map(PathBuf::from);
+        let title = stem;
+        let executor = cx.background_executor().clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("导出为自包含 HTML（含离线 Typst 公式）")
+                .add_filter("HTML 网页", &["html", "htm"])
+                .set_file_name(default_name.as_str());
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
             }
-            Err(err) => self.show_toast(format!("导出 HTML 失败: {err}"), true),
-        }
-        cx.notify();
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let Some(out_path) = picked else {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.file_dialog_open = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let name = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export.html")
+                .to_owned();
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.file_dialog_open = false;
+                this.show_toast(format!("正在导出 HTML：{name}…"), false);
+                cx.notify();
+            });
+            let res = executor
+                .spawn(async move {
+                    let mut snap = Document::from_bytes(&raw_bytes);
+                    snap.path = doc_path;
+                    file_io::export_html(&snap, &out_path, &title, false)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match res {
+                    Ok(()) => this.show_toast(format!("✓ 已导出 HTML 至 {name}"), false),
+                    Err(err) => this.show_toast(format!("导出 HTML 失败: {err}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn export_typst_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
-        if self.welcome {
+        if self.welcome || !self.begin_file_dialog(cx) {
             return;
         }
         self.commit_active_block(Some(window), cx);
         let stem = self.export_stem();
-        let picked = rfd::FileDialog::new()
-            .set_title("导出为 Typst 源码")
-            .add_filter("Typst 源码", &["typ"])
-            .set_file_name(format!("{stem}.typ"))
-            .save_file();
-        let Some(out_path) = picked else {
-            return;
-        };
-        match file_io::export_typst(&self.doc, &out_path) {
-            Ok(()) => {
-                let name = out_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("export.typ");
-                self.show_toast(format!("✓ 已导出 Typst 源码至 {name}"), false);
+        let default_name = sanitize_dialog_file_name(&format!("{stem}.typ"), "export.typ");
+        let start_dir = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_folder.clone().filter(|p| p.is_dir()));
+        let raw_bytes = self.doc.rope.to_string().into_bytes();
+        let doc_path = self.doc.path().map(PathBuf::from);
+        let executor = cx.background_executor().clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("导出为 Typst 源码")
+                .add_filter("Typst 源码", &["typ"])
+                .set_file_name(default_name.as_str());
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
             }
-            Err(err) => self.show_toast(format!("导出 Typst 失败: {err}"), true),
-        }
-        cx.notify();
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let Some(out_path) = picked else {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.file_dialog_open = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let name = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export.typ")
+                .to_owned();
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.file_dialog_open = false;
+                cx.notify();
+            });
+            let res = executor
+                .spawn(async move {
+                    let mut snap = Document::from_bytes(&raw_bytes);
+                    snap.path = doc_path;
+                    file_io::export_typst(&snap, &out_path)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match res {
+                    Ok(()) => this.show_toast(format!("✓ 已导出 Typst 源码至 {name}"), false),
+                    Err(err) => this.show_toast(format!("导出 Typst 失败: {err}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn export_txt_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
-        if self.welcome {
+        if self.welcome || !self.begin_file_dialog(cx) {
             return;
         }
         self.commit_active_block(Some(window), cx);
         let stem = self.export_stem();
-        let picked = rfd::FileDialog::new()
-            .set_title("导出为纯文本")
-            .add_filter("纯文本", &["txt"])
-            .set_file_name(format!("{stem}.txt"))
-            .save_file();
-        let Some(out_path) = picked else {
-            return;
-        };
-        match file_io::export_plain_text(&self.doc, &out_path) {
-            Ok(()) => {
-                let name = out_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("export.txt");
-                self.show_toast(format!("✓ 已导出纯文本至 {name}"), false);
+        let default_name = sanitize_dialog_file_name(&format!("{stem}.txt"), "export.txt");
+        let start_dir = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_folder.clone().filter(|p| p.is_dir()));
+        let raw_bytes = self.doc.rope.to_string().into_bytes();
+        let doc_path = self.doc.path().map(PathBuf::from);
+        let executor = cx.background_executor().clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("导出为纯文本")
+                .add_filter("纯文本", &["txt"])
+                .set_file_name(default_name.as_str());
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
             }
-            Err(err) => self.show_toast(format!("导出纯文本失败: {err}"), true),
-        }
-        cx.notify();
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let Some(out_path) = picked else {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.file_dialog_open = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let name = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export.txt")
+                .to_owned();
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.file_dialog_open = false;
+                cx.notify();
+            });
+            let res = executor
+                .spawn(async move {
+                    let mut snap = Document::from_bytes(&raw_bytes);
+                    snap.path = doc_path;
+                    file_io::export_plain_text(&snap, &out_path)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match res {
+                    Ok(()) => this.show_toast(format!("✓ 已导出纯文本至 {name}"), false),
+                    Err(err) => this.show_toast(format!("导出纯文本失败: {err}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 生成带 A4 `@media print` 样式与离线 4x Typst 公式的打印预览页并调起系统打印 / 另存为 PDF。
@@ -775,42 +983,72 @@ impl EditorView {
         self.commit_active_block(Some(window), cx);
         let title = self.export_stem();
         let preview_path = settings::effective_temp_dir().join("velo-md-print-preview.html");
-        match file_io::export_html(&self.doc, &preview_path, &title, true) {
-            Ok(()) => match file_io::launch_in_system_browser(&preview_path) {
-                Ok(()) => self.show_toast("✓ 已生成印刷级打印预览并调起系统打印（支持另存为 PDF）", false),
-                Err(err) => self.show_toast(format!("打印预览已生成，但无法自动打开浏览器: {err}"), true),
-            },
-            Err(err) => self.show_toast(format!("生成打印预览失败: {err}"), true),
-        }
+        let raw_bytes = self.doc.rope.to_string().into_bytes();
+        let doc_path = self.doc.path().map(PathBuf::from);
+        self.show_toast("正在生成印刷级打印预览…", false);
         cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = executor
+                .spawn(async move {
+                    let mut snap = Document::from_bytes(&raw_bytes);
+                    snap.path = doc_path;
+                    file_io::export_html(&snap, &preview_path, &title, true)?;
+                    file_io::launch_in_system_browser(&preview_path).map_err(|e| {
+                        std::io::Error::other(format!("打印预览已生成，但无法自动打开浏览器: {e}"))
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => this.show_toast(
+                        "✓ 已生成印刷级打印预览并调起系统打印（支持另存为 PDF）",
+                        false,
+                    ),
+                    Err(err) => this.show_toast(format!("生成打印预览失败: {err}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 选择本地图片并插入 Markdown 图片语法（优先相对路径）。
     pub(super) fn insert_image_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
-        if self.welcome {
+        if self.welcome || !self.begin_file_dialog(cx) {
             return;
         }
-        let picked = rfd::FileDialog::new()
-            .set_title("选择要插入的图片")
-            .add_filter(
-                "图片文件",
-                &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tif", "tiff"],
-            )
-            .pick_file();
-        let Some(img_path) = picked else {
-            return;
-        };
-        let (alt, url) = file_io::format_local_image_markdown_link(
-            &img_path,
-            self.doc.path(),
-            self.workspace_folder.as_deref(),
-        );
-        let uploads = vec![PendingUploadItem {
-            local_markdown_url: url.clone(),
-            local_file_path: img_path,
-        }];
-        self.insert_pasted_images(vec![(alt, url)], None, uploads, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("选择要插入的图片")
+                .add_filter(
+                    "图片文件",
+                    &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tif", "tiff"],
+                )
+                .pick_file()
+                .await
+                .map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_dialog_open = false;
+                let Some(img_path) = picked else {
+                    cx.notify();
+                    return;
+                };
+                let (alt, url) = file_io::format_local_image_markdown_link(
+                    &img_path,
+                    this.doc.path(),
+                    this.workspace_folder.as_deref(),
+                );
+                let uploads = vec![PendingUploadItem {
+                    local_markdown_url: url.clone(),
+                    local_file_path: img_path,
+                }];
+                this.insert_pasted_images(vec![(alt, url)], None, uploads, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// 从剪贴板项提取所有可粘贴的图片（优先级：位图数据 -> 复制的本地图片文件 -> Data URI -> 可选单行图片路径）。
@@ -1033,7 +1271,7 @@ impl EditorView {
         }
 
         if saved_dir_hint.is_some() {
-            self.refresh_folder_tree(cx);
+            self.refresh_folder_tree_async(cx);
         }
         self.show_toast(toast_msg, false);
         if cloud_enabled {
@@ -1047,6 +1285,7 @@ impl EditorView {
         if items.is_empty() || self.settings.image_bed_provider == ImageBedProvider::Local {
             return;
         }
+        let target_tab_id = self.tabs.get(self.active_tab).map(|t| t.id);
         let settings_snap = self.settings.clone();
         let provider_label = settings_snap.image_bed_provider.label();
         self.show_toast(
@@ -1085,17 +1324,34 @@ impl EditorView {
                 let mut last_url = String::new();
                 let mut first_err: Option<String> = None;
 
+                let is_same_active_tab = !this.welcome
+                    && (target_tab_id.is_none()
+                        || this.tabs.get(this.active_tab).map(|t| t.id) == target_tab_id);
+
+                let replace_in_doc = |doc: &mut Document, needle: &str, repl: &str| {
+                    let (hits, _, _) = doc.search_blocks(needle, 256);
+                    for &b_ix in hits.iter().rev() {
+                        let raw = doc.block_text(b_ix);
+                        let updated = raw.replace(needle, repl);
+                        if updated != raw {
+                            let _ = doc.replace_block(b_ix, &updated);
+                        }
+                    }
+                };
+
                 for (local_url, res) in outcomes {
                     match res {
                         Ok(remote_url) => {
                             let needle = format!("]({local_url})");
                             let repl = format!("]({remote_url})");
-                            let (hits, _, _) = this.doc.search_blocks(&needle, 256);
-                            for &b_ix in hits.iter().rev() {
-                                let raw = this.doc.block_text(b_ix);
-                                let updated = raw.replace(&needle, &repl);
-                                if updated != raw {
-                                    let _ = this.doc.replace_block(b_ix, &updated);
+                            if is_same_active_tab {
+                                replace_in_doc(&mut this.doc, &needle, &repl);
+                            } else if let Some(tid) = target_tab_id {
+                                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tid) {
+                                    if let Some(stashed) = tab.doc.as_mut() {
+                                        replace_in_doc(stashed, &needle, &repl);
+                                        tab.dirty_cached = stashed.is_dirty();
+                                    }
                                 }
                             }
                             ok_count += 1;
@@ -1109,7 +1365,11 @@ impl EditorView {
                     }
                 }
 
-                if ok_count > 0 {
+                if ok_count > 0 && is_same_active_tab {
+                    if this.active_block.is_some_and(|ix| ix >= this.doc.block_count()) {
+                        this.active_block = None;
+                        this.active_history = None;
+                    }
                     this.parsed_cache.clear();
                     this.rebuild_all_heights();
                 }
@@ -1478,7 +1738,9 @@ impl EditorView {
         self.active_history = None;
         self.fence_popup = None;
         self.dismissed_fence_key = None;
-        self.visible_row_bounds.borrow_mut().clear();
+        if let Ok(mut bounds) = self.visible_row_bounds.try_borrow_mut() {
+            bounds.clear();
+        }
         self.parsed_cache.clear();
         self.formulas.clear();
         self.formula_errors.clear();
@@ -1556,17 +1818,28 @@ impl EditorView {
         }
     }
 
-    /// 保存：有路径直接原子写回，没有路径走另存为。返回是否成功落盘。
-    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 保存：有路径直接原子写回，没有路径异步调起「另存为」对话框。
+    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_with_continuation(None, window, cx);
+    }
+
+    /// 保存并在成功落盘后可选执行后续待确认动作（如关闭标签页 / 关闭窗口 / 退出应用）。
+    pub(super) fn save_with_continuation(
+        &mut self,
+        after_save: Option<PendingAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_menu = None;
-        let resume_source = if self.view_mode == ViewMode::Source {
+        let resume_source = if after_save.is_none() && self.view_mode == ViewMode::Source {
             self.active_block.map(|_| self.input.read(cx).cursor())
         } else {
             None
         };
         self.commit_active_block(Some(window), cx);
         if self.doc.path().is_none() {
-            return self.save_as(window, cx);
+            self.save_as_with_continuation(after_save, window, cx);
+            return;
         }
         match self.doc.save() {
             Ok(()) => {
@@ -1590,22 +1863,45 @@ impl EditorView {
                     }
                 }
                 self.show_toast(format!("✓ 已原子保存至 {name}"), false);
-                cx.notify();
-                true
+                if let Some(action) = after_save {
+                    self.execute_action(action, window, cx);
+                } else {
+                    cx.notify();
+                }
             }
             Err(err) => {
                 self.show_toast(format!("保存失败: {err}"), true);
                 cx.notify();
-                false
             }
         }
     }
 
-    /// 另存为。返回是否成功落盘。
-    pub(super) fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 异步另存为：彻底避免同步阻塞对话框在 GPUI 回调栈上重入主窗口消息循环导致 `RefCell` 崩溃。
+    pub(super) fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as_with_continuation(None, window, cx);
+    }
+
+    pub(super) fn save_as_with_continuation(
+        &mut self,
+        after_save: Option<PendingAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_menu = None;
+        if self.welcome || !self.begin_file_dialog(cx) {
+            return;
+        }
+        // 关闭脏文档确认弹窗，避免原生另存为期间界面被遮罩锁定。
+        if after_save.is_some() {
+            self.pending_action = None;
+        }
+        let resume_source = if after_save.is_none() && self.view_mode == ViewMode::Source {
+            self.active_block.map(|_| self.input.read(cx).cursor())
+        } else {
+            None
+        };
         self.commit_active_block(Some(window), cx);
-        let default_name = self
+        let raw_default = self
             .doc
             .path()
             .and_then(|p| p.file_name())
@@ -1613,47 +1909,85 @@ impl EditorView {
             .map(str::to_owned)
             .or_else(|| self.suggested_save_name.clone())
             .unwrap_or_else(|| "untitled.md".to_owned());
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("另存为 Markdown")
-            .add_filter("Markdown", &["md", "markdown"])
-            .set_file_name(&default_name);
-        if let Some(dir) = self
+        let default_name = sanitize_dialog_file_name(&raw_default, "untitled.md");
+        let start_dir = self
             .doc
             .path()
             .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| p.is_dir())
             .map(PathBuf::from)
-            .or_else(|| self.workspace_folder.clone())
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        let picked = dialog.save_file();
-        let Some(path) = picked else {
-            return false;
-        };
-        match self.doc.save_as(&path) {
-            Ok(()) => {
-                self.refresh_disk_stamp_from_active();
-                self.last_autosave_at = None;
-                file_io::push_recent_file(&mut self.recent_files, &path);
-                self.suggested_save_name = None;
-                self.sync_active_tab_meta(cx);
-                self.refresh_folder_tree(cx);
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("文档")
-                    .to_owned();
-                self.show_toast(format!("✓ 已另存为 {name}"), false);
-                cx.notify();
-                true
+            .or_else(|| self.workspace_folder.clone().filter(|p| p.is_dir()));
+        let expected_tab_id = self.tabs.get(self.active_tab).map(|t| t.id);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("另存为 Markdown")
+                .add_filter("Markdown", &["md", "markdown"])
+                .add_filter("纯文本", &["txt"])
+                .set_file_name(default_name.as_str());
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
             }
-            Err(err) => {
-                self.show_toast(format!("另存为失败: {err}"), true);
-                cx.notify();
-                false
-            }
-        }
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_dialog_open = false;
+                let Some(raw_path) = picked else {
+                    cx.notify();
+                    return;
+                };
+                let path = ensure_markdown_extension(raw_path);
+                // 若用户在另存为期间切换了标签页，先切回原标签页确保保存的是同一份文稿。
+                if let Some(tid) = expected_tab_id {
+                    if this.tabs.get(this.active_tab).map(|t| t.id) != Some(tid) {
+                        if let Some(orig_idx) = this.tabs.iter().position(|t| t.id == tid) {
+                            this.switch_to_tab(orig_idx, window, cx);
+                        }
+                    }
+                }
+                this.commit_active_block(Some(window), cx);
+                match this.doc.save_as(&path) {
+                    Ok(()) => {
+                        this.refresh_disk_stamp_from_active();
+                        this.last_autosave_at = None;
+                        file_io::push_recent_file_in_memory(&mut this.recent_files, &path);
+                        let recent_snapshot = this.recent_files.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                file_io::persist_recent_files(&recent_snapshot);
+                            })
+                            .detach();
+                        this.suggested_save_name = None;
+                        this.sync_active_tab_meta(cx);
+                        this.refresh_folder_tree_async(cx);
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("文档")
+                            .to_owned();
+                        if let Some(cur) = resume_source {
+                            if this.doc.block_count() > 0 {
+                                let target = this
+                                    .selected_block
+                                    .unwrap_or(0)
+                                    .min(this.doc.block_count() - 1);
+                                this.activate_block_with_cursor(target, Some(cur), window, cx);
+                            }
+                        }
+                        this.show_toast(format!("✓ 已另存为 {name}"), false);
+                        if let Some(action) = after_save {
+                            this.execute_action(action, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(format!("另存为失败: {err}"), true);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// 切换三态视图模式（源码 / 分栏 / 流式）并按需提交草稿、重算行高与自动进入源码直编。

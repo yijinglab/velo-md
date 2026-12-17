@@ -53,11 +53,12 @@ impl EditorView {
             .min_w_0()
             .h_full()
             .overflow_hidden()
+            .cursor_text()
             .on_scroll(cx.listener(|_this, _ev, _window, cx| {
                 // 滚轮滚动时通知视图重绘，保证右侧滚动条滑块 120Hz 实时跟随。
                 cx.notify();
             }))
-            .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                 if this.should_suppress_click_activate() {
                     return;
                 }
@@ -66,21 +67,9 @@ impl EditorView {
                     cx.notify();
                     return;
                 }
-                if this.view_mode == ViewMode::Source {
-                    if this.active_block.is_some() {
-                        let handle = this.input.read(cx).focus_handle(cx);
-                        handle.focus(window, cx);
-                    } else if this.doc.block_count() > 0 {
-                        let last = this.doc.block_count() - 1;
-                        let end = this.doc.edit_text(last).len();
-                        this.activate_block_with_cursor(last, Some(end), window, cx);
-                    }
-                    return;
-                }
-                // 点击 780px 栏宽之外的画布留白区 -> 立即提交当前激活块。
-                if this.active_block.is_some() {
-                    this.commit_active_block(Some(window), cx);
-                }
+                // 鼠标点击画布任意位置（行旁留白、块间缝隙或文末下方空白区）立即落光标输入，无需先建立区块。
+                let pos = ev.position();
+                this.click_canvas_anywhere_to_type(pos.x.as_f32(), pos.y.as_f32(), window, cx);
             }))
             .child(
                 v_virtual_list(
@@ -102,7 +91,9 @@ impl EditorView {
                         this.last_source_content_w = source_w;
                         this.visible_window.0.store(range.start, Ordering::Relaxed);
                         this.visible_window.1.store(range.end, Ordering::Relaxed);
-                        this.visible_row_bounds.borrow_mut().clear();
+                        if let Ok(mut bounds) = this.visible_row_bounds.try_borrow_mut() {
+                            bounds.clear();
+                        }
 
                         let current_match_block = this.matches.get(this.match_cursor).copied();
                         let view_mode = this.view_mode;
@@ -376,7 +367,8 @@ impl EditorView {
                         let vlines = Self::source_visual_lines(&text, sw, fp);
                         let row_idx = ((local_y / lh.max(1.0)).floor() as usize)
                             .min(vlines.len().saturating_sub(1));
-                        Self::byte_offset_at_visual_x(&text, vlines[row_idx].clone(), local_x, fp)
+                        let row_range = vlines.get(row_idx).cloned().unwrap_or(0..text.len());
+                        Self::byte_offset_at_visual_x(&text, row_range, local_x, fp)
                     } else {
                         text.len()
                     };
@@ -569,14 +561,50 @@ impl EditorView {
                     {
                         cx.stop_propagation();
                         return;
-                    }
-                }
-                if m.alt && !cmd && !m.shift {
-                    if key == "up" && this.move_block_vertical(-1, window, cx) {
+                    } else if !m.shift && key == "d" && this.duplicate_active_lines(false, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift && key == "l" && this.select_active_line(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift && key == "j" && this.join_active_lines(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    } else if m.shift && key == "backspace" && this.delete_active_lines(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift
+                        && key == "c"
+                        && this.try_copy_or_cut_current_line(false, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift
+                        && key == "x"
+                        && this.try_copy_or_cut_current_line(true, window, cx)
+                    {
                         cx.stop_propagation();
                         return;
                     }
-                    if key == "down" && this.move_block_vertical(1, window, cx) {
+                }
+                if m.alt && !cmd {
+                    if !m.shift && key == "up" && this.move_lines_or_block_vertical(-1, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !m.shift && key == "down" && this.move_lines_or_block_vertical(1, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if m.shift && key == "up" && this.duplicate_active_lines(true, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if m.shift && key == "down" && this.duplicate_active_lines(false, window, cx) {
                         cx.stop_propagation();
                         return;
                     }
@@ -586,7 +614,17 @@ impl EditorView {
                         cx.stop_propagation();
                         return;
                     }
-                    if !m.shift && key == "backspace" && this.try_handle_active_smart_backspace(window, cx) {
+                    if !m.shift
+                        && key == "backspace"
+                        && this.try_handle_active_smart_backspace(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !m.shift
+                        && key == "delete"
+                        && this.try_handle_active_delete(window, cx)
+                    {
                         cx.stop_propagation();
                         return;
                     }
@@ -692,10 +730,13 @@ impl EditorView {
                     let my = ev.position.y.as_f32();
                     let hit = this
                         .visible_row_bounds
-                        .borrow()
-                        .iter()
-                        .copied()
-                        .find(|b| b.source_pane && b.ix == ix);
+                        .try_borrow()
+                        .ok()
+                        .and_then(|list| {
+                            list.iter()
+                                .copied()
+                                .find(|b| b.source_pane && b.ix == ix)
+                        });
                     let off = if let Some(b) = hit {
                         this.map_pointer_to_block_offset(ix, true, mx, my, b.x, b.y, b.w, b.h)
                     } else {
@@ -738,13 +779,31 @@ impl EditorView {
                     this.start_drag_select(pt, true, mx, my, false);
                 }),
             )
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if this.should_suppress_click_activate() {
                     return;
                 }
                 this.clear_canvas_selection();
-                this.activate_block(ix, window, cx);
+                let pos = ev.position();
+                let hit = this
+                    .visible_row_bounds
+                    .try_borrow()
+                    .ok()
+                    .and_then(|list| list.iter().copied().find(|b| b.source_pane && b.ix == ix));
+                let click_off = hit.map(|b| {
+                    this.map_click_to_source_offset(
+                        ix,
+                        true,
+                        pos.x.as_f32(),
+                        pos.y.as_f32(),
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                    )
+                });
+                this.activate_block_with_cursor(ix, click_off, window, cx);
             }))
             .child(
                 div()
@@ -982,14 +1041,50 @@ impl EditorView {
                     {
                         cx.stop_propagation();
                         return;
-                    }
-                }
-                if m.alt && !cmd && !m.shift {
-                    if key == "up" && this.move_block_vertical(-1, window, cx) {
+                    } else if !m.shift && key == "d" && this.duplicate_active_lines(false, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift && key == "l" && this.select_active_line(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift && key == "j" && this.join_active_lines(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    } else if m.shift && key == "backspace" && this.delete_active_lines(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift
+                        && key == "c"
+                        && this.try_copy_or_cut_current_line(false, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    } else if !m.shift
+                        && key == "x"
+                        && this.try_copy_or_cut_current_line(true, window, cx)
+                    {
                         cx.stop_propagation();
                         return;
                     }
-                    if key == "down" && this.move_block_vertical(1, window, cx) {
+                }
+                if m.alt && !cmd {
+                    if !m.shift && key == "up" && this.move_lines_or_block_vertical(-1, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !m.shift && key == "down" && this.move_lines_or_block_vertical(1, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if m.shift && key == "up" && this.duplicate_active_lines(true, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if m.shift && key == "down" && this.duplicate_active_lines(false, window, cx) {
                         cx.stop_propagation();
                         return;
                     }
@@ -999,7 +1094,17 @@ impl EditorView {
                         cx.stop_propagation();
                         return;
                     }
-                    if !m.shift && key == "backspace" && this.try_handle_active_smart_backspace(window, cx) {
+                    if !m.shift
+                        && key == "backspace"
+                        && this.try_handle_active_smart_backspace(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !m.shift
+                        && key == "delete"
+                        && this.try_handle_active_delete(window, cx)
+                    {
                         cx.stop_propagation();
                         return;
                     }
@@ -1436,10 +1541,13 @@ impl EditorView {
                     let my = ev.position.y.as_f32();
                     let hit = this
                         .visible_row_bounds
-                        .borrow()
-                        .iter()
-                        .copied()
-                        .find(|b| !b.source_pane && b.ix == ix);
+                        .try_borrow()
+                        .ok()
+                        .and_then(|list| {
+                            list.iter()
+                                .copied()
+                                .find(|b| !b.source_pane && b.ix == ix)
+                        });
                     let off = if let Some(b) = hit {
                         this.map_pointer_to_block_offset(ix, false, mx, my, b.x, b.y, b.w, b.h)
                     } else {
@@ -1482,13 +1590,31 @@ impl EditorView {
                     this.start_drag_select(pt, false, mx, my, false);
                 }),
             )
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if this.should_suppress_click_activate() {
                     return;
                 }
                 this.clear_canvas_selection();
-                this.activate_block(ix, window, cx);
+                let pos = ev.position();
+                let hit = this
+                    .visible_row_bounds
+                    .try_borrow()
+                    .ok()
+                    .and_then(|list| list.iter().copied().find(|b| !b.source_pane && b.ix == ix));
+                let click_off = hit.map(|b| {
+                    this.map_click_to_source_offset(
+                        ix,
+                        false,
+                        pos.x.as_f32(),
+                        pos.y.as_f32(),
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                    )
+                });
+                this.activate_block_with_cursor(ix, click_off, window, cx);
             }));
         if !self.settings.font_family.trim().is_empty() {
             container = container.font_family(SharedString::from(

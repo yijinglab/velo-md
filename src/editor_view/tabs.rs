@@ -410,17 +410,18 @@ impl EditorView {
         cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(2200)).await;
-                let probe = this
-                    .update(cx, |this, _cx| {
-                        if this.welcome || this.external_change_detected {
-                            return None;
-                        }
-                        let path = this.doc.path()?.to_path_buf();
-                        let stamp = this.doc_disk_stamp?;
-                        Some((path, stamp))
-                    })
-                    .ok()
-                    .flatten();
+                let probe = match this.update(cx, |this, _cx| {
+                    if this.welcome || this.external_change_detected || this.file_dialog_open {
+                        return None;
+                    }
+                    let path = this.doc.path()?.to_path_buf();
+                    let stamp = this.doc_disk_stamp?;
+                    Some((path, stamp))
+                }) {
+                    Ok(v) => v,
+                    // 窗口与视图实体已销毁：立即退出后台循环，杜绝定时器泄漏。
+                    Err(_) => break,
+                };
                 let Some((path, stamp)) = probe else {
                     continue;
                 };
@@ -475,9 +476,10 @@ impl EditorView {
         }
     }
 
-    /// 在 `render` 中低开销观察文档修订号变化并触发防抖自动保存。
+    /// 在 `render` 中低开销观察文档修订号变化并触发防抖自动保存（后台原子落盘，零阻塞 120Hz 主线程）。
     pub(super) fn tick_autosave_if_needed(&mut self, cx: &mut Context<Self>) {
         if self.welcome
+            || self.file_dialog_open
             || !self.settings.auto_save_enabled
             || self.external_change_detected
             || self.doc.path().is_none()
@@ -498,32 +500,75 @@ impl EditorView {
 
         cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(delay_ms)).await;
-            let _ = this.update(cx, |this, cx| {
+            let snapshot = match this.update(cx, |this, _cx| {
                 if this.autosave_gen != my_gen
                     || this.welcome
+                    || this.file_dialog_open
                     || !this.settings.auto_save_enabled
                     || this.external_change_detected
                     || !this.doc.is_dirty()
                     || this.doc.byte_len() > AUTO_SAVE_MAX_BYTES
                 {
-                    return;
+                    return None;
                 }
                 if this.doc.path().map(PathBuf::from) != expected_path {
+                    return None;
+                }
+                let path = this.doc.path()?.to_path_buf();
+                let stamp = this.doc_disk_stamp;
+                let rev = this.doc.revision;
+                let bytes = this.doc.rope.to_string().into_bytes();
+                Some((path, stamp, rev, bytes))
+            }) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let Some((path, stamp, rev, bytes)) = snapshot else {
+                return;
+            };
+
+            let write_path = path.clone();
+            enum AutosaveOutcome {
+                ExternalConflict,
+                Saved(Option<DiskStamp>),
+                Failed,
+            }
+            let outcome = executor
+                .spawn(async move {
+                    // 落盘前在后台复核磁盘指纹：若防抖窗口内已被外部编辑器修改，立即中止自动保存防覆盖！
+                    if let Some(st) = stamp {
+                        if st.differs_from_disk(&write_path) {
+                            return AutosaveOutcome::ExternalConflict;
+                        }
+                    }
+                    match crate::document::write_bytes_atomically(&write_path, &bytes) {
+                        Ok(()) => AutosaveOutcome::Saved(DiskStamp::capture(&write_path)),
+                        Err(_) => AutosaveOutcome::Failed,
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.welcome || this.doc.path().map(PathBuf::from) != Some(path) {
                     return;
                 }
-                // 落盘前再复核一次磁盘指纹：若防抖窗口内已被外部编辑器修改，立即中止自动保存防覆盖！
-                if let (Some(path), Some(stamp)) = (this.doc.path(), this.doc_disk_stamp) {
-                    if stamp.differs_from_disk(path) {
+                match outcome {
+                    AutosaveOutcome::ExternalConflict => {
                         this.external_change_detected = true;
                         cx.notify();
-                        return;
                     }
-                }
-                if this.doc.save().is_ok() {
-                    this.doc_disk_stamp = this.doc.path().and_then(DiskStamp::capture);
-                    this.last_autosave_at = Some(Instant::now());
-                    this.sync_active_tab_meta(cx);
-                    cx.notify();
+                    AutosaveOutcome::Saved(new_stamp) => {
+                        if let Some(st) = new_stamp {
+                            this.doc_disk_stamp = Some(st);
+                        }
+                        if this.doc.revision == rev {
+                            this.doc.saved_revision = rev;
+                        }
+                        this.last_autosave_at = Some(Instant::now());
+                        this.sync_active_tab_meta(cx);
+                        cx.notify();
+                    }
+                    AutosaveOutcome::Failed => {}
                 }
             });
         })

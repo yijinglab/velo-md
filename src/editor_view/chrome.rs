@@ -1178,7 +1178,7 @@ impl EditorView {
                         no_doc,
                         t,
                         |this, _, window, cx| {
-                            let _ = this.save(window, cx);
+                            this.save(window, cx);
                         },
                         cx,
                     ))
@@ -1190,7 +1190,7 @@ impl EditorView {
                         no_doc,
                         t,
                         |this, _, window, cx| {
-                            let _ = this.save_as(window, cx);
+                            this.save_as(window, cx);
                         },
                         cx,
                     ))
@@ -1352,6 +1352,79 @@ impl EditorView {
                         },
                         cx,
                     ))
+                    .child(self.menu_item_row(
+                        211,
+                        self.tr("上移当前行 / 块", "Move Line / Block Up").to_owned(),
+                        "Alt+↑",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.move_lines_or_block_vertical(-1, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        212,
+                        self.tr("下移当前行 / 块", "Move Line / Block Down").to_owned(),
+                        "Alt+↓",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.move_lines_or_block_vertical(1, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        213,
+                        self.tr("向下复制当前行", "Duplicate Line Down").to_owned(),
+                        "Ctrl+D",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.duplicate_active_lines(false, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        214,
+                        self.tr("选中当前行", "Select Current Line").to_owned(),
+                        "Ctrl+L",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.select_active_line(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        215,
+                        self.tr("合并下一行", "Join Next Line").to_owned(),
+                        "Ctrl+J",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.join_active_lines(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item_row(
+                        216,
+                        self.tr("删除当前行", "Delete Current Line").to_owned(),
+                        "Ctrl+Shift+Backspace",
+                        false,
+                        no_doc,
+                        t,
+                        |this, _, window, cx| {
+                            this.delete_active_lines(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(t))
                     .child(self.menu_item_row(
                         210,
                         self.tr("在上方插入新段落", "Insert Block Above").to_owned(),
@@ -2033,7 +2106,7 @@ impl EditorView {
                 icon_save_disk(save_color, dirty, t.amber),
                 t,
                 |this, _, window, cx| {
-                    let _ = this.save(window, cx);
+                    this.save(window, cx);
                 },
                 cx,
             ))
@@ -2491,13 +2564,11 @@ impl EditorView {
                                     .on_click(cx.listener(
                                         move |this, _ev: &ClickEvent, window, cx| {
                                             cx.stop_propagation();
-                                            if this.save(window, cx) {
-                                                this.execute_action(
-                                                    action_save.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
+                                            this.save_with_continuation(
+                                                Some(action_save.clone()),
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     ))
                                     .child(save_label),

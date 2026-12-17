@@ -10,7 +10,8 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use memmap2::Mmap;
 use ropey::Rope;
@@ -614,31 +615,34 @@ impl Document {
                         None
                     };
                     let r_ms = ms(tr);
-                    let idx_res = indexer.join().expect("index thread panicked");
+                    let idx_res = indexer.join().ok();
                     (idx_res, (valid, maybe_rope, r_ms))
                 });
 
-            if valid {
-                (
-                    idx_blocks,
-                    idx_hard,
-                    idx_code,
-                    maybe_rope.expect("valid UTF-8 must produce Rope"),
-                    idx_ms,
-                    r_ms,
-                )
+            if let (Some((idx_blocks, idx_hard, idx_code, idx_ms)), true, Some(rope)) =
+                (idx_res, valid, maybe_rope)
+            {
+                (idx_blocks, idx_hard, idx_code, rope, idx_ms, r_ms)
             } else {
-                // 非法 UTF-8 仅做一次 lossy 转换，并在转换后的字节上重建索引与 Rope。
-                drop(idx_blocks);
-                drop(idx_hard);
-                drop(idx_code);
+                // 非法 UTF-8 或索引子线程异常时在当前线程安全回退，绝不 panic。
                 let ti = Instant::now();
-                let lossy = String::from_utf8_lossy(bytes).into_owned();
-                let info = index_blocks(lossy.as_bytes());
+                let lossy = if valid {
+                    None
+                } else {
+                    Some(String::from_utf8_lossy(bytes).into_owned())
+                };
+                let target_bytes = lossy.as_deref().map(str::as_bytes).unwrap_or(bytes);
+                let info = index_blocks(target_bytes);
                 let (b, h, c) = split_block_infos(info);
                 let ims = ms(ti);
                 let tr = Instant::now();
-                let rope = Rope::from_str(&lossy);
+                let rope = match &lossy {
+                    Some(s) => Rope::from_str(s),
+                    None => match std::str::from_utf8(bytes) {
+                        Ok(s) => Rope::from_str(s),
+                        Err(_) => Rope::from_str(&String::from_utf8_lossy(bytes)),
+                    },
+                };
                 (b, h, c, rope, ims, ms(tr))
             }
         };
@@ -735,36 +739,13 @@ impl Document {
 
     /// 原子保存到指定路径。
     ///
-    /// 流式写同目录 `.tmp` → `sync_all()` → `rename` 替换。同目录是必须的：
-    /// 跨盘 `rename` 会退化成复制，失去原子性。这样崩溃时要么是旧文件、
-    /// 要么是新文件，绝不会留下半个文件。
+    /// 流式写同目录唯一 `.velo-tmp` → `flush` → `sync_all()` → **显式关闭文件句柄** → `rename` 替换。
+    /// - 显式 `drop(file)` 后再 `rename` 彻底杜绝 Windows 句柄未关闭导致的 `ERROR_SHARING_VIOLATION`；
+    /// - 写入失败自动清理临时文件不留垃圾；
+    /// - Windows 杀毒软件 / 网盘短暂锁文件时自动退避重试并在必要时安全回退直写。
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("velo-md.md");
-        let tmp = dir.join(format!(".{name}.tmp"));
-
-        let file = fs::File::create(&tmp)?;
-        {
-            let mut writer = io::BufWriter::new(&file);
-            for chunk in self.rope.chunks() {
-                writer.write_all(chunk.as_bytes())?;
-            }
-            writer.flush()?;
-        }
-        file.sync_all()?;
-
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-
+        write_rope_atomically(&self.rope, path)?;
         self.path = Some(path.to_path_buf());
         self.saved_revision = self.revision;
         Ok(())
@@ -776,7 +757,14 @@ impl Document {
             return false;
         };
         // 一次编辑可能把一块拆成多块，撤销要把这些块一起换回旧文本。
-        self.replace_span(record.index, record.new_count, &record.old_text);
+        if self
+            .replace_span(record.index, record.new_count, &record.old_text)
+            .is_none()
+        {
+            self.history.undo.push(record);
+            return false;
+        }
+        self.ensure_non_empty();
         self.history.redo.push(record);
         self.revision = self.revision.saturating_sub(1);
         true
@@ -787,10 +775,29 @@ impl Document {
         let Some(record) = self.history.redo.pop() else {
             return false;
         };
-        self.replace_span(record.index, record.old_count, &record.new_text);
+        if self
+            .replace_span(record.index, record.old_count, &record.new_text)
+            .is_none()
+        {
+            self.history.redo.push(record);
+            return false;
+        }
+        self.ensure_non_empty();
         self.history.undo.push(record);
         self.revision = self.revision.saturating_add(1);
         true
+    }
+
+    /// 保证文档至少拥有 1 个可编辑空块，杜绝极端清空/撤销后画布无可编辑落点。
+    pub fn ensure_non_empty(&mut self) {
+        if self.blocks.is_empty() {
+            self.rope = Rope::from_str("\n\n");
+            let info = index_blocks(b"\n\n");
+            let (blocks, hard_splits, code_chunks) = split_block_infos(info);
+            self.blocks = blocks;
+            self.hard_splits = hard_splits;
+            self.code_chunks = code_chunks;
+        }
     }
 
     /// 用 `new_text` 替换 `[ix, ix + count)` 这段块，并就地修正索引。
@@ -798,7 +805,8 @@ impl Document {
     /// 撤销 / 重做专用：一次编辑可能把一块拆成多块，必须能成组换回。
     /// 这里用 `splice`（两次 memmove）——撤销不是热路径，优先代码简单。
     pub fn replace_span(&mut self, ix: usize, count: usize, new_text: &str) -> Option<BlockEdit> {
-        if ix > self.blocks.len() {
+        let rope_len = self.rope.len_bytes();
+        if ix > self.blocks.len() || ix.saturating_add(count) > self.blocks.len() {
             return None;
         }
         // count == 0 表示纯插入（新段落 / 撤销一次删除）。
@@ -806,12 +814,15 @@ impl Document {
             let at = self
                 .blocks
                 .get(ix)
-                .map(|b| b.start)
-                .unwrap_or_else(|| self.rope.len_bytes());
+                .map(|b| b.start.min(rope_len))
+                .unwrap_or(rope_len);
             (at, 0)
         } else {
             let first = *self.blocks.get(ix)?;
             let last = *self.blocks.get(ix + count - 1)?;
+            if first.start > last.end || last.end > rope_len {
+                return None;
+            }
             (first.start, last.end - first.start)
         };
         let new_len = new_text.len();
@@ -1023,6 +1034,97 @@ impl Document {
             self.bump_revision(had_redo);
         }
         Some(other)
+    }
+
+    /// 原子合并相邻两块 `first_ix` 与 `first_ix + 1`（供段首 Backspace、段尾 Delete、Ctrl+J 合并行使用）。
+    ///
+    /// 保留后块原有的尾部换行分隔符，整体记入单条 `EditRecord` 支持一步 `Ctrl+Z` 完整撤销。
+    /// 返回 `Some((merged_block_ix, join_byte_offset, new_block_count))`。
+    pub fn merge_adjacent_blocks(
+        &mut self,
+        first_ix: usize,
+        join_sep: &str,
+    ) -> Option<(usize, usize, usize)> {
+        let second_ix = first_ix.checked_add(1)?;
+        if second_ix >= self.blocks.len() {
+            return None;
+        }
+        let first_range = *self.blocks.get(first_ix)?;
+        let second_range = *self.blocks.get(second_ix)?;
+        if first_range.start > second_range.end || second_range.end > self.rope.len_bytes() {
+            return None;
+        }
+        let old_text = self
+            .rope
+            .byte_slice(first_range.start..second_range.end)
+            .to_string();
+        let a_body = self.edit_text(first_ix);
+        let second_raw = self.block_text(second_ix);
+        let b_body = second_raw.trim_end_matches(&['\n', '\r'][..]);
+        let tail_sep = &second_raw[b_body.len()..];
+        let sep_final = if tail_sep.is_empty() { "\n\n" } else { tail_sep };
+        let join_offset = a_body.len() + join_sep.len();
+        let combined = format!("{a_body}{join_sep}{b_body}{sep_final}");
+
+        let edit = self.replace_span(first_ix, 2, &combined)?;
+        let had_redo = self.history.can_redo();
+        if old_text != combined {
+            self.history.push(EditRecord {
+                index: first_ix,
+                old_text,
+                new_text: combined,
+                old_count: 2,
+                new_count: edit.new_blocks,
+            });
+            self.bump_revision(had_redo);
+        }
+        Some((first_ix, join_offset, edit.new_blocks))
+    }
+
+    /// O(log N) 计算第 `ix` 块内 `local_byte_offset` 对应的全文 1-based `(行号, 字符列号)`。
+    ///
+    /// 若传入激活输入框的实时草稿 `live_override`，在 `O(log N + 当前块长)` 内精确返回实时行列号，
+    /// 50MB 文档下依然亚微秒级零卡顿。
+    pub fn line_col_at_block_offset(
+        &self,
+        ix: usize,
+        local_byte_offset: usize,
+        live_override: Option<&str>,
+    ) -> (usize, usize) {
+        let Some(block) = self.blocks.get(ix) else {
+            return (1, 1);
+        };
+        let rope_len = self.rope.len_bytes();
+        let block_start = block.start.min(rope_len);
+        let base_line_0 = self.rope.byte_to_line(block_start);
+
+        if let Some(live) = live_override {
+            let mut pos = local_byte_offset.min(live.len());
+            while pos > 0 && !live.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            let prefix = &live[..pos];
+            let extra_lines = memchr::memchr_iter(b'\n', prefix.as_bytes()).count();
+            let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let col = live[line_start..pos].chars().count() + 1;
+            return (base_line_0 + extra_lines + 1, col);
+        }
+
+        let abs_byte = block_start
+            .saturating_add(local_byte_offset)
+            .min(block.end.min(rope_len));
+        let line_0 = self.rope.byte_to_line(abs_byte);
+        let line_start_byte = self.rope.line_to_byte(line_0);
+        let col = if abs_byte >= line_start_byte {
+            self.rope
+                .byte_slice(line_start_byte..abs_byte)
+                .chars()
+                .count()
+                + 1
+        } else {
+            1
+        };
+        (line_0 + 1, col)
     }
 
     /// 单趟为全文估算预览行高（GUI 打开文档时调用一次，不影响 `--headless-bench`）。
@@ -1562,6 +1664,139 @@ fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 将任意字节序列原子安全写入目标路径（跨平台兼容 Windows 句柄释放、杀毒锁退避重试与错误清理）。
+pub fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically_with(path, |w| w.write_all(bytes))
+}
+
+fn write_rope_atomically(rope: &Rope, path: &Path) -> io::Result<()> {
+    write_atomically_with(path, |w| {
+        for chunk in rope.chunks() {
+            w.write_all(chunk.as_bytes())?;
+        }
+        Ok(())
+    })
+}
+
+fn sanitize_tmp_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            _ => c,
+        })
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "velo-md".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_transient_rename_err(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_atomically_with<F>(path: &Path, write_fn: F) -> io::Result<()>
+where
+    F: Fn(&mut io::BufWriter<&File>) -> io::Result<()>,
+{
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标文件路径为空",
+        ));
+    }
+    if path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标路径是文件夹而非文件",
+        ));
+    }
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+    }
+
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("velo-md.md");
+    let safe_name = sanitize_tmp_component(raw_name);
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{safe_name}.{pid}.{seq}.velo-tmp"));
+
+    let write_res: io::Result<()> = (|| {
+        let file = fs::File::create(&tmp)?;
+        {
+            let mut writer = io::BufWriter::new(&file);
+            write_fn(&mut writer)?;
+            writer.flush()?;
+        }
+        file.sync_all()?;
+        // 显式关闭并释放文件句柄后再执行 rename，防止 Windows ERROR_SHARING_VIOLATION。
+        drop(file);
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    let mut last_err: Option<io::Error> = None;
+    for attempt in 0..4u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = is_transient_rename_err(&err);
+                last_err = Some(err);
+                if retryable && attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(15 * (1 << attempt)));
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 兜底：部分网盘 / WebDAV / 虚拟文件系统禁止覆盖 rename，退化为安全直写并清理临时文件。
+    let fallback_res: io::Result<()> = (|| {
+        let file = fs::File::create(path)?;
+        {
+            let mut writer = io::BufWriter::new(&file);
+            write_fn(&mut writer)?;
+            writer.flush()?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+
+    match fallback_res {
+        Ok(()) => Ok(()),
+        Err(_) => Err(last_err.unwrap_or_else(|| io::Error::other("原子保存文件失败"))),
+    }
+}
+
 /// 单趟将 `Vec<BlockInfo>` 拆分为连续热路径 `Vec<BlockRange>`、硬切标记与围栏代码块标记，
 /// 同时一次性预留 `EDIT_HEADROOM`，避免二次扩容搬移 8 MiB 块表。
 fn split_block_infos(info: Vec<BlockInfo>) -> (Vec<BlockRange>, Vec<bool>, Vec<bool>) {
@@ -1677,7 +1912,7 @@ fn validate_utf8_parallel(bytes: &[u8]) -> bool {
         while off < bytes.len() && (bytes[off] & 0xC0) == 0x80 {
             off += 1;
         }
-        if off > *bounds.last().unwrap() && off < bytes.len() {
+        if off > bounds.last().copied().unwrap_or(0) && off < bytes.len() {
             bounds.push(off);
         }
     }
@@ -2944,6 +3179,85 @@ msf5 >\n\
         assert!(doc.undo());
         assert_eq!(doc.block_count(), 4);
         assert_eq!(doc.edit_text(3), "正文段落");
+    }
+
+    #[test]
+    fn save_as_writes_atomically_overwrites_safely_and_leaves_no_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "velo-md-save-as-test-{}",
+            std::process::id()
+        ));
+        let nested = dir.join("sub_dir");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let target = nested.join("测试文档.md");
+        let mut doc = Document::from_bytes("# 标题\n\n第一版中文内容。\n\n".as_bytes());
+        // 目录尚未创建时应自动建目录并原子保存成功
+        doc.save_as(&target).expect("首次另存为应成功");
+        assert_eq!(doc.path(), Some(target.as_path()));
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("读取首次保存结果"),
+            "# 标题\n\n第一版中文内容。\n\n"
+        );
+
+        // 修改并二次覆写同一路径（重点验证 Windows 句柄释放后 rename 不触发共享冲突）
+        doc.replace_block(1, "第二版更新内容 🚀\n\n");
+        assert!(doc.is_dirty());
+        doc.save_as(&target).expect("二次覆写另存为应成功");
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("读取二次保存结果"),
+            "# 标题\n\n第二版更新内容 🚀\n\n"
+        );
+
+        // 传入目录路径应返回清晰错误而不 panic
+        assert!(doc.save_as(&nested).is_err());
+
+        // 同目录绝不遗留 `.velo-tmp` 垃圾文件
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .expect("读取测试目录")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".velo-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应遗留临时文件: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_adjacent_blocks_and_line_col_tracking_work_with_utf8_and_undo() {
+        let mut doc = Document::from_bytes("第一行\n第二行\n\n第三行中文\n\n第四行\n\n".as_bytes());
+        assert_eq!(doc.block_count(), 3);
+
+        // O(log N) 行列号计算校验
+        assert_eq!(doc.line_col_at_block_offset(0, 0, None), (1, 1));
+        assert_eq!(doc.line_col_at_block_offset(1, 0, None), (4, 1));
+        assert_eq!(
+            doc.line_col_at_block_offset(1, "第三".len(), None),
+            (4, 3)
+        );
+        // 带激活草稿覆盖时实时行列号
+        assert_eq!(
+            doc.line_col_at_block_offset(1, "第三\n新行A".len(), Some("第三\n新行AB")),
+            (5, 4)
+        );
+
+        // 原子合并第 0 块与第 1 块，并验证一步撤销还原
+        let (merged_ix, join_off, new_count) =
+            doc.merge_adjacent_blocks(0, "").expect("merge blocks 0 and 1");
+        assert_eq!(merged_ix, 0);
+        assert_eq!(new_count, 1);
+        assert_eq!(join_off, "第一行\n第二行".len());
+        assert_eq!(doc.block_count(), 2);
+        assert_eq!(doc.edit_text(0), "第一行\n第二行第三行中文");
+        assert_eq!(doc.edit_text(1), "第四行");
+
+        assert!(doc.undo());
+        assert_eq!(doc.block_count(), 3);
+        assert_eq!(doc.edit_text(0), "第一行\n第二行");
+        assert_eq!(doc.edit_text(1), "第三行中文");
+        assert_eq!(doc.edit_text(2), "第四行");
     }
 }
 

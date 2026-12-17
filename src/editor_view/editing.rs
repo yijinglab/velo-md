@@ -137,6 +137,14 @@ impl EditorView {
         let hist = self.active_history.take();
         self.fence_popup = None;
         self.dismissed_fence_key = None;
+        if ix >= self.doc.block_count() {
+            self.selected_block = self.doc.block_count().checked_sub(1);
+            if let Some(w) = window {
+                self.focus_handle.focus(w, cx);
+            }
+            cx.notify();
+            return None;
+        }
 
         let raw_value = self.input.read(cx).value().to_string();
         let raw = self.doc.block_text(ix);
@@ -286,8 +294,9 @@ impl EditorView {
             let len = val.len();
             let cursor = formatting::clamp_char_boundary(&val, sel.start.min(len));
             let vlines = Self::source_visual_lines(&val, avail_w, font_px);
-            let row_idx = Self::visual_row_for_cursor(&vlines, cursor);
-            let row_end = vlines[row_idx].end;
+            let row_idx = Self::visual_row_for_cursor(&vlines, cursor)
+                .min(vlines.len().saturating_sub(1));
+            let row_end = vlines.get(row_idx).map(|r| r.end).unwrap_or(len);
             let row_at_end = cursor >= row_end;
             let has_blank_split = val.contains("\n\n") || val.contains("\r\n\r\n");
 
@@ -315,7 +324,14 @@ impl EditorView {
                 } else {
                     row_idx + 1 >= vlines.len()
                 };
-                let row_start = vlines[row_idx].start.min(cursor);
+                let row_start = formatting::clamp_char_boundary(
+                    &val,
+                    vlines
+                        .get(row_idx)
+                        .map(|r| r.start)
+                        .unwrap_or(0)
+                        .min(cursor),
+                );
                 let cx_px = Self::visual_width_of_slice(&val[row_start..cursor], font_px);
                 (boundary, cx_px, row_at_end, has_blank_split)
             }
@@ -592,7 +608,8 @@ impl EditorView {
         };
         let now = Instant::now();
         match self.active_history.as_mut() {
-            Some(h) if h.block_ix == ix => {
+            Some(h) if h.block_ix == ix && !h.steps.is_empty() => {
+                h.cursor_idx = h.cursor_idx.min(h.steps.len() - 1);
                 if h.steps[h.cursor_idx].text == text {
                     h.steps[h.cursor_idx].cursor = cursor;
                     return;
@@ -634,7 +651,8 @@ impl EditorView {
             return;
         }
         let now = Instant::now();
-        let needs_init = !matches!(self.active_history.as_ref(), Some(h) if h.block_ix == ix);
+        let needs_init =
+            !matches!(self.active_history.as_ref(), Some(h) if h.block_ix == ix && !h.steps.is_empty());
         if needs_init {
             let saved = self.doc.edit_text(ix);
             self.reset_active_history(ix, saved, 0);
@@ -642,6 +660,10 @@ impl EditorView {
         let Some(h) = self.active_history.as_mut() else {
             return;
         };
+        if h.steps.is_empty() {
+            return;
+        }
+        h.cursor_idx = h.cursor_idx.min(h.steps.len() - 1);
         if h.steps[h.cursor_idx].text == live_text {
             h.steps[h.cursor_idx].cursor = cursor;
             return;
@@ -705,11 +727,16 @@ impl EditorView {
         let Some(ix) = self.active_block else {
             return 0;
         };
-        let Some(h) = self.active_history.as_ref().filter(|h| h.block_ix == ix) else {
+        let Some(h) = self
+            .active_history
+            .as_ref()
+            .filter(|h| h.block_ix == ix && !h.steps.is_empty())
+        else {
             return 0;
         };
-        let extra = usize::from(self.input.read(cx).value().as_ref() != h.steps[h.cursor_idx].text);
-        h.cursor_idx + extra
+        let cur_idx = h.cursor_idx.min(h.steps.len() - 1);
+        let extra = usize::from(self.input.read(cx).value().as_ref() != h.steps[cur_idx].text);
+        cur_idx + extra
     }
 
     pub(super) fn can_undo_any(&self, cx: &App) -> bool {
@@ -1126,31 +1153,64 @@ impl EditorView {
             .and_then(|p| p.candidates.get(p.selected_idx))
             .map(|o| o.id);
 
-        let Some((next_text, next_cursor)) =
+        if let Some((next_text, next_cursor)) =
             compute_auto_close_on_enter(&text, sel.start, override_lang)
                 .or_else(|| compute_smart_enter_edit(&text, sel.start))
-        else {
-            return false;
-        };
-        if self.dedup_active_key_intercept() {
+        {
+            if self.dedup_active_key_intercept() {
+                return true;
+            }
+            self.fence_popup = None;
+            self.dismissed_fence_key = None;
+            if let Some(h) = self.active_history.as_mut().filter(|h| h.block_ix == ix) {
+                h.edited_fence_line = None;
+            }
+            self.input.update(cx, |state, cx| {
+                state.set_value(next_text.clone(), &mut *window, cx);
+                state.set_selected_range(next_cursor..next_cursor, cx);
+            });
+            self.record_active_discrete_step(next_text.clone(), next_cursor);
+            self.update_active_row_height_for_text(ix, &next_text);
+            let handle = self.input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            cx.notify();
             return true;
         }
 
-        self.fence_popup = None;
-        self.dismissed_fence_key = None;
-        if let Some(h) = self.active_history.as_mut().filter(|h| h.block_ix == ix) {
-            h.edited_fence_line = None;
+        // 流式行级无感分段：标题行/分割线按 Enter 或段落空行双击 Enter，立即渲染上段并把光标落入下方新行。
+        if self.view_mode != ViewMode::Source {
+            if let Some((upper, lower)) = compute_enter_split_paragraph(&text, sel.start) {
+                if self.dedup_active_key_intercept() {
+                    return true;
+                }
+                self.fence_popup = None;
+                self.dismissed_fence_key = None;
+                self.input.update(cx, |state, cx| {
+                    state.set_value(upper.clone(), &mut *window, cx);
+                });
+                let upper_end = upper.len();
+                self.record_active_discrete_step(upper, upper_end);
+                let anchor = self
+                    .commit_active_block_with_span(None, cx)
+                    .map(|(cix, count)| {
+                        if count == 0 {
+                            cix.checked_sub(1)
+                        } else {
+                            Some(cix + count - 1)
+                        }
+                    })
+                    .unwrap_or(Some(ix));
+                let new_ix = self.doc.insert_block_after(anchor, &lower);
+                self.splice_heights(new_ix, 0, 1);
+                self.parsed_cache.clear();
+                self.refresh_headings_after_edit(new_ix, 0, 1, text_may_contain_heading(&lower));
+                self.ensure_block_visible_for_nav(new_ix, true);
+                self.activate_block_with_cursor(new_ix, Some(0), window, cx);
+                return true;
+            }
         }
-        self.input.update(cx, |state, cx| {
-            state.set_value(next_text.clone(), &mut *window, cx);
-            state.set_selected_range(next_cursor..next_cursor, cx);
-        });
-        self.record_active_discrete_step(next_text.clone(), next_cursor);
-        self.update_active_row_height_for_text(ix, &next_text);
-        let handle = self.input.read(cx).focus_handle(cx);
-        handle.focus(window, cx);
-        cx.notify();
-        true
+
+        false
     }
 
     /// `Tab` / `Shift+Tab`：优先确认代码语言补全浮层，否则对列表/任务行执行 2 空格缩进/反缩进。
@@ -1248,7 +1308,7 @@ impl EditorView {
         true
     }
 
-    /// 空自动配对内按 `Backspace` 一键成对删除。
+    /// 空自动配对内按 `Backspace` 一键成对删除；位于块首（偏移 0）按 `Backspace` 自动删除空行或与上一段落无缝合并。
     pub(super) fn try_handle_active_smart_backspace(
         &mut self,
         window: &mut Window,
@@ -1268,21 +1328,685 @@ impl EditorView {
         if composing || sel.start != sel.end {
             return false;
         }
-        let Some((next_text, next_cursor)) = compute_smart_backspace_pair(&text, sel.start) else {
+        if let Some((next_text, next_cursor)) = compute_smart_backspace_pair(&text, sel.start) {
+            if self.dedup_active_key_intercept() {
+                return true;
+            }
+            self.sync_active_draft_history(cx);
+            self.input.update(cx, |state, cx| {
+                state.set_value(next_text.clone(), &mut *window, cx);
+                state.set_selected_range(next_cursor..next_cursor, cx);
+            });
+            self.record_active_discrete_step(next_text.clone(), next_cursor);
+            self.update_active_row_height_for_text(ix, &next_text);
+            cx.notify();
+            return true;
+        }
+
+        // 行首 / 块首 Backspace：跨块无缝退格（删除空块或与上一块原子合并，一步 Ctrl+Z 可撤销）。
+        if sel.start == 0 && ix > 0 {
+            if self.dedup_active_key_intercept() {
+                return true;
+            }
+            if text.is_empty() {
+                self.active_block = None;
+                self.active_history = None;
+                self.fence_popup = None;
+                self.dismissed_fence_key = None;
+                let before_count = self.doc.block_count();
+                if let Some(edit) = self.doc.delete_block(ix) {
+                    let del_ix = if before_count <= 1 { 0 } else { ix };
+                    self.splice_heights(del_ix, 1, edit.new_blocks);
+                    self.parsed_cache.clear();
+                    self.refresh_headings_after_edit(del_ix, 1, edit.new_blocks, false);
+                }
+                let prev_ix = ix.saturating_sub(1).min(self.doc.block_count().saturating_sub(1));
+                let prev_end = self.doc.edit_text(prev_ix).len();
+                self.ensure_block_visible_for_nav(prev_ix, false);
+                self.activate_block_with_cursor(prev_ix, Some(prev_end), window, cx);
+                return true;
+            }
+
+            let Some((committed_ix, _)) = self.commit_active_block_with_span(None, cx) else {
+                return false;
+            };
+            if committed_ix == 0 || committed_ix >= self.doc.block_count() {
+                return false;
+            }
+            let prev_ix = committed_ix - 1;
+            let prev_body = self.doc.edit_text(prev_ix);
+            if prev_body.trim().is_empty() {
+                // 上一块为空块 -> 删除上方空块，将当前块上移并保持光标在行首
+                if let Some(edit) = self.doc.delete_block(prev_ix) {
+                    self.splice_heights(prev_ix, 1, edit.new_blocks);
+                    self.parsed_cache.clear();
+                    self.refresh_headings_after_edit(prev_ix, 1, edit.new_blocks, false);
+                }
+                let target = prev_ix.min(self.doc.block_count().saturating_sub(1));
+                self.ensure_block_visible_for_nav(target, false);
+                self.activate_block_with_cursor(target, Some(0), window, cx);
+                return true;
+            }
+
+            let prev_is_atomic = is_non_mergeable_atomic_block(
+                &prev_body,
+                self.doc.hard_splits.get(prev_ix).copied().unwrap_or(false),
+                self.doc.code_chunks.get(prev_ix).copied().unwrap_or(false),
+            );
+            let cur_body = self.doc.edit_text(committed_ix);
+            let cur_is_atomic = is_non_mergeable_atomic_block(
+                &cur_body,
+                self.doc.hard_splits.get(committed_ix).copied().unwrap_or(false),
+                self.doc.code_chunks.get(committed_ix).copied().unwrap_or(false),
+            );
+
+            if !prev_is_atomic && !cur_is_atomic {
+                let maybe_h = text_may_contain_heading(&prev_body)
+                    || text_may_contain_heading(&cur_body);
+                if let Some((merged_ix, join_off, new_count)) =
+                    self.doc.merge_adjacent_blocks(prev_ix, "")
+                {
+                    self.splice_heights(prev_ix, 2, new_count);
+                    self.parsed_cache.clear();
+                    self.refresh_headings_after_edit(prev_ix, 2, new_count, maybe_h);
+                    self.ensure_block_visible_for_nav(merged_ix, false);
+                    self.activate_block_with_cursor(merged_ix, Some(join_off), window, cx);
+                    return true;
+                }
+            }
+
+            // 不可直接文本拼接的结构化块（代码/公式/表格/分割线）：平滑跳至上一块末尾，绝不破坏语法。
+            let prev_end = self.doc.edit_text(prev_ix).len();
+            self.ensure_block_visible_for_nav(prev_ix, false);
+            self.activate_block_with_cursor(prev_ix, Some(prev_end), window, cx);
+            return true;
+        }
+        false
+    }
+
+    /// 块尾按 `Delete`：跨块无缝前向删除空块或将下一段落向上合并到当前光标处（一步 Ctrl+Z 可撤销）。
+    pub(super) fn try_handle_active_delete(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self.active_block else {
             return false;
         };
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing || sel.start != sel.end || sel.start < text.len() {
+            return false;
+        }
+        if ix + 1 >= self.doc.block_count() {
+            return false;
+        }
         if self.dedup_active_key_intercept() {
             return true;
         }
-        self.sync_active_draft_history(cx);
+
+        if text.is_empty() {
+            self.active_block = None;
+            self.active_history = None;
+            self.fence_popup = None;
+            self.dismissed_fence_key = None;
+            if let Some(edit) = self.doc.delete_block(ix) {
+                self.splice_heights(ix, 1, edit.new_blocks);
+                self.parsed_cache.clear();
+                self.refresh_headings_after_edit(ix, 1, edit.new_blocks, false);
+            }
+            let target = ix.min(self.doc.block_count().saturating_sub(1));
+            self.activate_block_with_cursor(target, Some(0), window, cx);
+            return true;
+        }
+
+        let Some((committed_ix, new_blocks)) = self.commit_active_block_with_span(None, cx) else {
+            return false;
+        };
+        let cur_ix = if new_blocks == 0 {
+            committed_ix.saturating_sub(1)
+        } else {
+            committed_ix + new_blocks - 1
+        };
+        let next_ix = cur_ix + 1;
+        if next_ix >= self.doc.block_count() {
+            return false;
+        }
+
+        let cur_body = self.doc.edit_text(cur_ix);
+        let next_body = self.doc.edit_text(next_ix);
+        if next_body.trim().is_empty() {
+            if let Some(edit) = self.doc.delete_block(next_ix) {
+                self.splice_heights(next_ix, 1, edit.new_blocks);
+                self.parsed_cache.clear();
+                self.refresh_headings_after_edit(next_ix, 1, edit.new_blocks, false);
+            }
+            let end = self.doc.edit_text(cur_ix).len();
+            self.activate_block_with_cursor(cur_ix, Some(end), window, cx);
+            return true;
+        }
+
+        let cur_is_atomic = is_non_mergeable_atomic_block(
+            &cur_body,
+            self.doc.hard_splits.get(cur_ix).copied().unwrap_or(false),
+            self.doc.code_chunks.get(cur_ix).copied().unwrap_or(false),
+        );
+        let next_is_atomic = is_non_mergeable_atomic_block(
+            &next_body,
+            self.doc.hard_splits.get(next_ix).copied().unwrap_or(false),
+            self.doc.code_chunks.get(next_ix).copied().unwrap_or(false),
+        );
+        if !cur_is_atomic && !next_is_atomic {
+            let maybe_h =
+                text_may_contain_heading(&cur_body) || text_may_contain_heading(&next_body);
+            if let Some((merged_ix, join_off, count)) = self.doc.merge_adjacent_blocks(cur_ix, "") {
+                self.splice_heights(cur_ix, 2, count);
+                self.parsed_cache.clear();
+                self.refresh_headings_after_edit(cur_ix, 2, count, maybe_h);
+                self.activate_block_with_cursor(merged_ix, Some(join_off), window, cx);
+                return true;
+            }
+        }
+        let end = self.doc.edit_text(cur_ix).len();
+        self.activate_block_with_cursor(cur_ix, Some(end), window, cx);
+        true
+    }
+
+    /// `Alt + Up` / `Alt + Down` 行级优先移动：多行块内先精确上下移动当前行/选中行；到达块首/块尾或单行块时无缝衔接跨块移动。
+    pub(super) fn move_lines_or_block_vertical(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(ix) = self.active_block {
+            let (text, sel, composing) = {
+                let state = self.input.read(cx);
+                (
+                    state.value().to_string(),
+                    state.selected_range(),
+                    state.is_composing(),
+                )
+            };
+            if composing {
+                return false;
+            }
+            if let Some((next_text, next_sel)) = compute_move_lines_edit(&text, sel, delta) {
+                if self.dedup_active_key_intercept() {
+                    return true;
+                }
+                self.sync_active_draft_history(cx);
+                self.input.update(cx, |state, cx| {
+                    state.set_value(next_text.clone(), &mut *window, cx);
+                    state.set_selected_range(next_sel.clone(), cx);
+                });
+                self.record_active_discrete_step(next_text.clone(), next_sel.end);
+                self.update_active_row_height_for_text(ix, &next_text);
+                cx.notify();
+                return true;
+            }
+        }
+        self.move_block_vertical(delta, window, cx)
+    }
+
+    /// `Ctrl/Cmd + D` / `Alt + Shift + Up/Down` 行级复制（预览态下自动复制当前选中段落块）。
+    pub(super) fn duplicate_active_lines(
+        &mut self,
+        upward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.welcome {
+            return false;
+        }
+        if let Some(ix) = self.active_block {
+            let (text, sel, composing) = {
+                let state = self.input.read(cx);
+                (
+                    state.value().to_string(),
+                    state.selected_range(),
+                    state.is_composing(),
+                )
+            };
+            if composing {
+                return false;
+            }
+            if self.dedup_active_key_intercept() {
+                return true;
+            }
+            self.sync_active_draft_history(cx);
+            let (next_text, next_sel) = compute_duplicate_lines_edit(&text, sel, upward);
+            self.input.update(cx, |state, cx| {
+                state.set_value(next_text.clone(), &mut *window, cx);
+                state.set_selected_range(next_sel.clone(), cx);
+            });
+            self.record_active_discrete_step(next_text.clone(), next_sel.end);
+            self.update_active_row_height_for_text(ix, &next_text);
+            cx.notify();
+            return true;
+        }
+        if let Some(ix) = self.selected_block {
+            if ix < self.doc.block_count() {
+                let body = self.doc.edit_text(ix);
+                let new_ix = if upward {
+                    self.doc.insert_block_before(ix, &body)
+                } else {
+                    self.doc.insert_block_after(Some(ix), &body)
+                };
+                self.splice_heights(new_ix, 0, 1);
+                self.parsed_cache.clear();
+                self.refresh_headings_after_edit(new_ix, 0, 1, text_may_contain_heading(&body));
+                self.selected_block = Some(new_ix);
+                self.ensure_block_visible_for_nav(new_ix, !upward);
+                self.show_toast("✓ 已复制当前行/段落（Ctrl+Z 可撤销）", false);
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `Ctrl/Cmd + Shift + Backspace` 删除当前行（多行块内精准删行；单行块直接删除并把光标自然落到相邻行）。
+    pub(super) fn delete_active_lines(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.welcome {
+            return false;
+        }
+        if let Some(ix) = self.active_block {
+            let (text, sel, composing) = {
+                let state = self.input.read(cx);
+                (
+                    state.value().to_string(),
+                    state.selected_range(),
+                    state.is_composing(),
+                )
+            };
+            if composing {
+                return false;
+            }
+            if self.dedup_active_key_intercept() {
+                return true;
+            }
+            if let Some((next_text, next_cur)) = compute_delete_lines_edit(&text, sel) {
+                self.sync_active_draft_history(cx);
+                self.input.update(cx, |state, cx| {
+                    state.set_value(next_text.clone(), &mut *window, cx);
+                    state.set_selected_range(next_cur..next_cur, cx);
+                });
+                self.record_active_discrete_step(next_text.clone(), next_cur);
+                self.update_active_row_height_for_text(ix, &next_text);
+                cx.notify();
+                return true;
+            }
+            // 删除覆盖整块 -> 删掉当前块并无缝聚焦到相邻行继续编辑
+            self.delete_active_block(window, cx);
+            if self.doc.block_count() > 0 {
+                let next_target = ix.min(self.doc.block_count() - 1);
+                self.activate_block_with_cursor(next_target, Some(0), window, cx);
+            }
+            return true;
+        }
+        if let Some(ix) = self.selected_block {
+            if ix < self.doc.block_count() {
+                self.active_block = Some(ix);
+                self.delete_active_block(window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `Ctrl/Cmd + L` 选中当前整行（连续按依次向下扩展一行）。
+    pub(super) fn select_active_line(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.welcome || self.doc.block_count() == 0 {
+            return false;
+        }
+        if self.active_block.is_none() {
+            let target = self
+                .selected_block
+                .unwrap_or(0)
+                .min(self.doc.block_count() - 1);
+            self.activate_block_with_cursor(target, Some(0), window, cx);
+        }
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing {
+            return false;
+        }
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        let next_sel = compute_select_line_edit(&text, sel);
         self.input.update(cx, |state, cx| {
-            state.set_value(next_text.clone(), &mut *window, cx);
-            state.set_selected_range(next_cursor..next_cursor, cx);
+            state.set_selected_range(next_sel, cx);
         });
-        self.record_active_discrete_step(next_text.clone(), next_cursor);
-        self.update_active_row_height_for_text(ix, &next_text);
         cx.notify();
         true
+    }
+
+    /// `Ctrl/Cmd + J` 合并当前行与下一行（已在块末行时自动与下一段落块合并）。
+    pub(super) fn join_active_lines(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.welcome || self.doc.block_count() == 0 {
+            return false;
+        }
+        if let Some(ix) = self.active_block {
+            let (text, sel, composing) = {
+                let state = self.input.read(cx);
+                (
+                    state.value().to_string(),
+                    state.selected_range(),
+                    state.is_composing(),
+                )
+            };
+            if composing {
+                return false;
+            }
+            if self.dedup_active_key_intercept() {
+                return true;
+            }
+            if let Some((next_text, next_cur)) = compute_join_lines_edit(&text, sel) {
+                self.sync_active_draft_history(cx);
+                self.input.update(cx, |state, cx| {
+                    state.set_value(next_text.clone(), &mut *window, cx);
+                    state.set_selected_range(next_cur..next_cur, cx);
+                });
+                self.record_active_discrete_step(next_text.clone(), next_cur);
+                self.update_active_row_height_for_text(ix, &next_text);
+                cx.notify();
+                return true;
+            }
+            // 块内已到末行 -> 与下一块用空格无缝合并
+            let Some((cix, count)) = self.commit_active_block_with_span(None, cx) else {
+                return false;
+            };
+            let cur_ix = if count == 0 {
+                cix.saturating_sub(1)
+            } else {
+                cix + count - 1
+            };
+            if cur_ix + 1 < self.doc.block_count() {
+                if let Some((merged_ix, join_off, new_count)) =
+                    self.doc.merge_adjacent_blocks(cur_ix, " ")
+                {
+                    self.splice_heights(cur_ix, 2, new_count);
+                    self.parsed_cache.clear();
+                    self.refresh_headings_after_edit(cur_ix, 2, new_count, true);
+                    self.activate_block_with_cursor(merged_ix, Some(join_off), window, cx);
+                    return true;
+                }
+            }
+            let end = self.doc.edit_text(cur_ix).len();
+            self.activate_block_with_cursor(cur_ix, Some(end), window, cx);
+            return true;
+        }
+        if let Some(ix) = self.selected_block {
+            if ix + 1 < self.doc.block_count() {
+                if let Some((merged_ix, join_off, new_count)) =
+                    self.doc.merge_adjacent_blocks(ix, " ")
+                {
+                    self.splice_heights(ix, 2, new_count);
+                    self.parsed_cache.clear();
+                    self.refresh_headings_after_edit(ix, 2, new_count, true);
+                    self.activate_block_with_cursor(merged_ix, Some(join_off), window, cx);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 无选区时按 `Ctrl/Cmd + C` 复制整行、按 `Ctrl/Cmd + X` 剪切整行（有选区时放行原生选区复制/剪切）。
+    pub(super) fn try_copy_or_cut_current_line(
+        &mut self,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self.active_block else {
+            return false;
+        };
+        let (text, sel, composing) = {
+            let state = self.input.read(cx);
+            (
+                state.value().to_string(),
+                state.selected_range(),
+                state.is_composing(),
+            )
+        };
+        if composing || sel.start != sel.end {
+            return false;
+        }
+        if self.dedup_active_key_intercept() {
+            return true;
+        }
+        let line = compute_current_line_text(&text, sel.start);
+        cx.write_to_clipboard(ClipboardItem::new_string(format!("{line}\n")));
+        if cut {
+            if let Some((next_text, next_cur)) = compute_delete_lines_edit(&text, sel) {
+                self.sync_active_draft_history(cx);
+                self.input.update(cx, |state, cx| {
+                    state.set_value(next_text.clone(), &mut *window, cx);
+                    state.set_selected_range(next_cur..next_cur, cx);
+                });
+                self.record_active_discrete_step(next_text.clone(), next_cur);
+                self.update_active_row_height_for_text(ix, &next_text);
+            } else {
+                self.delete_active_block(window, cx);
+                if self.doc.block_count() > 0 {
+                    let target = ix.min(self.doc.block_count() - 1);
+                    self.activate_block_with_cursor(target, Some(0), window, cx);
+                }
+            }
+            self.show_toast("✓ 已剪切当前行", false);
+        } else {
+            self.show_toast("✓ 已复制当前行", false);
+        }
+        cx.notify();
+        true
+    }
+
+    /// 画布任意位置点击即写：
+    /// - 点击某行左右留白 -> 激活对应块并落到该行行首/行尾；
+    /// - 点击已有内容下方任意空白区域 -> 自动复用末空块或在文末无缝新建可输入行并立即聚焦，彻底无需先点「+ 插块」；
+    /// - 点击块间缝隙或顶部留白 -> 吸附到最近行边缘直接进入编辑态。
+    pub(super) fn click_canvas_anywhere_to_type(
+        &mut self,
+        mx: f32,
+        my: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.vertical_goal_x = None;
+        if self.doc.block_count() == 0 {
+            self.doc.ensure_non_empty();
+            self.rebuild_all_heights();
+            self.activate_block_with_cursor(0, Some(0), window, cx);
+            return;
+        }
+
+        let prefer_source = match self.view_mode {
+            ViewMode::Source => true,
+            ViewMode::Live => false,
+            ViewMode::Split => {
+                let (backdrop_left, left_w, _, _, _) = self.split_pane_metrics(window);
+                mx <= backdrop_left + 14.0 + left_w + 6.0
+            }
+        };
+
+        let boxes: Vec<RowHitBox> = self
+            .visible_row_bounds
+            .try_borrow()
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|b| b.source_pane == prefer_source)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 1) 纵坐标落在某个可见行带内（例如点击了短行右侧或栏外左右留白）：直接定位到该块对应行首/行尾。
+        if let Some(hit) = boxes.iter().copied().find(|b| my >= b.y && my <= b.y + b.h) {
+            let clamped_mx = if mx < hit.x {
+                hit.x + 1.0
+            } else if mx > hit.x + hit.w {
+                hit.x + hit.w - 1.0
+            } else {
+                mx
+            };
+            let source_off = self.map_click_to_source_offset(
+                hit.ix,
+                hit.source_pane,
+                clamped_mx,
+                my,
+                hit.x,
+                hit.y,
+                hit.w,
+                hit.h,
+            );
+            self.activate_block_with_cursor(hit.ix, Some(source_off), window, cx);
+            return;
+        }
+
+        // 2) 点击在所有可见内容下方空白区域：直接复用末尾空行，或在文末自动新开一行立即输入！
+        let bottom_box = boxes
+            .iter()
+            .copied()
+            .max_by(|a, b| (a.y + a.h).total_cmp(&(b.y + b.h)));
+        let top_box = boxes
+            .iter()
+            .copied()
+            .min_by(|a, b| a.y.total_cmp(&b.y));
+
+        if let Some(bot) = bottom_box {
+            if my > bot.y + bot.h {
+                // 若当前视口底行并非文档末块，直接激活视口底行末尾，不误跳文末追加空块。
+                if bot.ix + 1 < self.doc.block_count() {
+                    let end = self.doc.edit_text(bot.ix).len();
+                    self.activate_block_with_cursor(bot.ix, Some(end), window, cx);
+                    return;
+                }
+                // 如果正在编辑最后一块且尚未输入任何文字，直接保持聚焦继续输入，不重复生空块。
+                if let Some(active_ix) = self.active_block {
+                    if active_ix + 1 == self.doc.block_count()
+                        && self.input.read(cx).value().trim().is_empty()
+                    {
+                        let handle = self.input.read(cx).focus_handle(cx);
+                        handle.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    self.commit_active_block(None, cx);
+                }
+                let count = self.doc.block_count();
+                if count == 0 {
+                    self.doc.ensure_non_empty();
+                    self.rebuild_all_heights();
+                    self.activate_block_with_cursor(0, Some(0), window, cx);
+                    return;
+                }
+                let last_ix = count - 1;
+                if self.doc.edit_text(last_ix).trim().is_empty() {
+                    self.activate_block_with_cursor(last_ix, Some(0), window, cx);
+                } else {
+                    let new_ix = self.doc.insert_block_after(Some(last_ix), "");
+                    self.splice_heights(new_ix, 0, 1);
+                    self.parsed_cache.clear();
+                    self.refresh_headings_after_edit(new_ix, 0, 1, false);
+                    self.activate_block_with_cursor(new_ix, Some(0), window, cx);
+                    self.scroll_handle
+                        .scroll_to_item(new_ix, ScrollStrategy::Bottom);
+                }
+                return;
+            }
+        }
+
+        // 3) 点击在最顶部可见块上方：聚焦首行开头
+        if let Some(top) = top_box {
+            if my < top.y {
+                self.activate_block_with_cursor(top.ix, Some(0), window, cx);
+                return;
+            }
+        }
+
+        // 4) 点击在相邻行间缝隙：吸附至距离最近的块边界
+        if let Some(nearest) = boxes.iter().copied().min_by(|a, b| {
+            let da = if my < a.y {
+                a.y - my
+            } else {
+                (my - (a.y + a.h)).max(0.0)
+            };
+            let db = if my < b.y {
+                b.y - my
+            } else {
+                (my - (b.y + b.h)).max(0.0)
+            };
+            da.total_cmp(&db)
+        }) {
+            let off = if my > nearest.y + nearest.h * 0.5 {
+                self.doc.edit_text(nearest.ix).len()
+            } else {
+                0
+            };
+            self.activate_block_with_cursor(nearest.ix, Some(off), window, cx);
+            return;
+        }
+
+        // 5) 兜底：无命中盒（例如首帧）时直接激活最后一块末尾
+        let last = self.doc.block_count().saturating_sub(1);
+        let end = self.doc.edit_text(last).len();
+        self.activate_block_with_cursor(last, Some(end), window, cx);
+    }
+
+    /// 将屏幕点击坐标 `(mx, my)` 精确映射为第 `ix` 块原始 Markdown 源码中的合法 UTF-8 字节偏移。
+    pub(super) fn map_click_to_source_offset(
+        &mut self,
+        ix: usize,
+        source_pane: bool,
+        mx: f32,
+        my: f32,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+    ) -> usize {
+        if ix >= self.doc.block_count() {
+            return 0;
+        }
+        let raw = self.doc.edit_text(ix);
+        if raw.is_empty() {
+            return 0;
+        }
+        if source_pane {
+            return self.map_pointer_to_block_offset(ix, true, mx, my, box_x, box_y, box_w, box_h);
+        }
+        let plain_off =
+            self.map_pointer_to_block_offset(ix, false, mx, my, box_x, box_y, box_w, box_h);
+        let plain = self.block_plain_text_for_selection(ix, false);
+        map_preview_offset_to_source_offset(&raw, &plain, plain_off)
     }
 
     /// `Alt + Up` / `Alt + Down` 上下整块移动（支持预览态与编辑态，带完整原子撤销）。
@@ -1351,7 +2075,9 @@ impl EditorView {
         let len = self.matches.len() as isize;
         let next = ((self.match_cursor as isize + delta) % len + len) % len;
         self.match_cursor = next as usize;
-        let block = self.matches[self.match_cursor];
+        let Some(&block) = self.matches.get(self.match_cursor) else {
+            return;
+        };
         self.selected_block = Some(block);
         self.scroll_handle
             .scroll_to_item(block, ScrollStrategy::Center);
@@ -1532,9 +2258,7 @@ impl EditorView {
         // 未保存确认弹窗处于前景时，按 Enter 快速执行「保存并继续 / 保存并退出」。
         if let Some(action) = self.pending_action.clone() {
             if !cmd && !m.alt && !m.shift && key == "enter" {
-                if self.save(window, cx) {
-                    self.execute_action(action, window, cx);
-                }
+                self.save_with_continuation(Some(action), window, cx);
                 return;
             }
         }
@@ -1547,14 +2271,22 @@ impl EditorView {
             return;
         }
 
-        // Alt + Up / Down 上下移动当前块；Alt + 助记字母快速展开一级菜单。
+        // Alt + Up / Down 行级移动（到达边界无缝跨块）；Alt + Shift + Up / Down 向上/下复制当前行；Alt + 助记字母展开菜单。
         if m.alt && !cmd {
             if !m.shift && key == "up" {
-                if self.move_block_vertical(-1, window, cx) {
+                if self.move_lines_or_block_vertical(-1, window, cx) {
                     return;
                 }
             } else if !m.shift && key == "down" {
-                if self.move_block_vertical(1, window, cx) {
+                if self.move_lines_or_block_vertical(1, window, cx) {
+                    return;
+                }
+            } else if m.shift && key == "up" {
+                if self.duplicate_active_lines(true, window, cx) {
+                    return;
+                }
+            } else if m.shift && key == "down" {
+                if self.duplicate_active_lines(false, window, cx) {
                     return;
                 }
             }
@@ -1676,6 +2408,26 @@ impl EditorView {
                         self.set_view_mode(next, window, cx);
                     }
                 }
+                ("d", false) => {
+                    if !self.welcome && !self.search_open && !self.settings_open {
+                        self.duplicate_active_lines(false, window, cx);
+                    }
+                }
+                ("l", false) => {
+                    if !self.welcome && !self.search_open && !self.settings_open {
+                        self.select_active_line(window, cx);
+                    }
+                }
+                ("j", false) => {
+                    if !self.welcome && !self.search_open && !self.settings_open {
+                        self.join_active_lines(window, cx);
+                    }
+                }
+                ("backspace", true) => {
+                    if !self.welcome && !self.search_open && !self.settings_open {
+                        self.delete_active_lines(window, cx);
+                    }
+                }
                 ("d", true) => {
                     if !self.welcome {
                         let next = if self.view_mode == ViewMode::Split {
@@ -1794,10 +2546,14 @@ impl EditorView {
             return;
         }
 
-        // 3) 预览态方向键 / 翻页键导航 + Enter 快速编辑。
+        // 3) 预览态方向键 / 翻页键导航 + Enter 快速编辑 + 直接敲字进入编辑。
         if !self.welcome
             && self.active_block.is_none()
             && !self.search_open
+            && !self.settings_open
+            && !self.palette_open
+            && self.table_editor.is_none()
+            && self.pending_action.is_none()
             && self.open_menu.is_none()
             && self.formula_modal.is_none()
             && self.image_modal.is_none()
@@ -1856,9 +2612,54 @@ impl EditorView {
                         self.delete_canvas_selection(window, cx);
                     }
                 }
-                _ => {}
+                _ => {
+                    // 预览态直接键入任何可打印字符 -> 自动激活当前行/文末行并落字，无需先点「建立区块」。
+                    if !cmd && !m.alt {
+                        if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
+                            let printable = !ch_str.trim().is_empty()
+                                && ch_str.chars().all(|c| !c.is_control());
+                            if printable {
+                                self.clear_canvas_selection();
+                                let target = self
+                                    .selected_block
+                                    .unwrap_or(count - 1)
+                                    .min(count - 1);
+                                let end = self.doc.edit_text(target).len();
+                                self.activate_block_with_cursor(target, Some(end), window, cx);
+                                self.input.update(cx, |state, cx| {
+                                    state.replace(ch_str.to_owned(), &mut *window, cx);
+                                });
+                                let next_val = self.input.read(cx).value().to_string();
+                                let next_cur = self.input.read(cx).cursor();
+                                self.record_active_discrete_step(next_val.clone(), next_cur);
+                                self.update_active_row_height_for_text(target, &next_val);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
+}
+
+/// 判断块是否属于结构化围栏/表格/分割线/硬切块（段首 Backspace / 段尾 Delete 不直接做原始字符串拼接以免破坏语法）。
+fn is_non_mergeable_atomic_block(body: &str, hard_split: bool, code_chunk: bool) -> bool {
+    if hard_split || code_chunk {
+        return true;
+    }
+    let t = body.trim();
+    if t.starts_with("```")
+        || t.starts_with("~~~")
+        || t.starts_with("$$")
+        || t.starts_with("\\[")
+        || (t.starts_with('|') && t.contains("---"))
+        || t == "---"
+        || t == "***"
+        || t == "___"
+    {
+        return true;
+    }
+    false
 }

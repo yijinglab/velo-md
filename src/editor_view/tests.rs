@@ -352,3 +352,28 @@ fn table_grid_parses_mutates_and_serializes_aligned_gfm_markdown() {
     assert!(out.contains("A\\|B"));
     assert!(out.contains("Mermaid"));
 }
+
+#[test]
+fn dialog_filename_sanitization_and_markdown_extension_guards() {
+    use std::path::PathBuf;
+
+    use super::helpers::{ensure_markdown_extension, sanitize_dialog_file_name};
+
+    assert_eq!(
+        sanitize_dialog_file_name("report:2026/Q1*?.md", "untitled.md"),
+        "report_2026_Q1__.md"
+    );
+    assert_eq!(sanitize_dialog_file_name("   ... ", "untitled.md"), "untitled.md");
+    assert_eq!(
+        ensure_markdown_extension(PathBuf::from("/tmp/my_note")),
+        PathBuf::from("/tmp/my_note.md")
+    );
+    assert_eq!(
+        ensure_markdown_extension(PathBuf::from("/tmp/my_note.markdown")),
+        PathBuf::from("/tmp/my_note.markdown")
+    );
+    assert_eq!(
+        ensure_markdown_extension(PathBuf::from("/tmp/readme.txt")),
+        PathBuf::from("/tmp/readme.txt")
+    );
+}

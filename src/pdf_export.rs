@@ -8,8 +8,7 @@
 //! - 采用 `.tmp` -> `sync_all` -> `rename` 原子落盘，防半截文件损坏。
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -517,30 +516,8 @@ fn escape_typst_string(s: &str) -> String {
 }
 
 fn write_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录: {e}"))?;
-    }
-    let tmp_name = format!(
-        ".{}.velo-pdf-{}.tmp",
-        out_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("export.pdf"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = File::create(&tmp_path).map_err(|e| format!("创建临时 PDF 失败: {e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("写入 PDF 字节失败: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("落盘同步 PDF 失败: {e}"))?;
-    }
-    fs::rename(&tmp_path, out_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("原子替换 PDF 文件失败: {e}")
-    })
+    crate::document::write_bytes_atomically(out_path, bytes)
+        .map_err(|e| format!("原子写入 PDF 文件失败: {e}"))
 }
 
 #[cfg(test)]

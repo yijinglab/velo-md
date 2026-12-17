@@ -97,7 +97,22 @@ impl EditorView {
         }
         if let Some(ix) = self.active_block {
             self.sync_active_draft_history(cx);
-            let body = self.input.read(cx).value().to_string();
+            let (body, sel) = {
+                let state = self.input.read(cx);
+                (state.value().to_string(), state.selected_range())
+            };
+            if let Some((next, next_sel)) = apply_line_block_format_if_multiline(&body, sel, fmt) {
+                self.input.update(cx, |state, cx| {
+                    state.set_value(next.clone(), &mut *window, cx);
+                    state.set_selected_range(next_sel.clone(), cx);
+                });
+                self.record_active_discrete_step(next.clone(), next_sel.end);
+                self.update_active_row_height_for_text(ix, &next);
+                let handle = self.input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
             match formatting::apply_block_format(&body, fmt) {
                 BlockOutcome::ModifyCurrent(next) => {
                     let active_h = if self.view_mode == ViewMode::Source {
@@ -808,6 +823,7 @@ impl EditorView {
     }
 
     /// 局部更新被编辑/插入/删除区间的行高表，避免在 50 万块文档上全表重算。
+    /// 若检测到长度漂移则自动全表自愈重算，杜绝虚拟列表越界 panic。
     pub(super) fn splice_heights(&mut self, ix: usize, old_count: usize, new_count: usize) {
         let tm = self.settings.typography_metrics();
         let mut new_base = Vec::with_capacity(new_count);
@@ -818,11 +834,18 @@ impl EditorView {
             new_base.push(h);
             new_sizes.push(Size::new(px(0.0), px(disp)));
         }
-        let end = (ix + old_count).min(self.base_heights.len());
-        self.base_heights.splice(ix..end, new_base);
+        let base_start = ix.min(self.base_heights.len());
+        let base_end = base_start.saturating_add(old_count).min(self.base_heights.len());
+        self.base_heights.splice(base_start..base_end, new_base);
         let sizes = Rc::make_mut(&mut self.item_sizes);
-        let size_end = (ix + old_count).min(sizes.len());
-        sizes.splice(ix..size_end, new_sizes);
+        let size_start = ix.min(sizes.len());
+        let size_end = size_start.saturating_add(old_count).min(sizes.len());
+        sizes.splice(size_start..size_end, new_sizes);
+        if self.base_heights.len() != self.doc.block_count()
+            || self.item_sizes.len() != self.doc.block_count()
+        {
+            self.rebuild_all_heights();
+        }
     }
 
     /// 获取或解析单块的 RichBlock（按 `(ix, revision)` 走视口级 128 项 LRU 缓存）。
