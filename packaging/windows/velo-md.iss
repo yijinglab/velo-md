@@ -2,7 +2,7 @@
 ; Compiles cleanly on GitHub Actions `windows-latest` via ISCC.exe
 
 #ifndef AppVersion
-  #define AppVersion "1.2.1"
+  #define AppVersion "1.2.2"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\..\target\release\velo-md.exe"

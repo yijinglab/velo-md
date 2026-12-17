@@ -15,6 +15,38 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = REPO_ROOT / "packaging" / "RELEASE_NOTES.md"
 
 HISTORICAL_NOTES: dict[str, str] = {
+    "v1.2.1": """# Velo-MD v1.2.1
+
+> **Rust + GPUI + Ropey + Typst 0.13 原生构建的高性能流式 Markdown 创作工作台**
+> 50MB 超大文档毫秒秒开 · 120Hz 满帧虚拟滚动 · 原生矢量 PDF 导出 · 纯 Rust Mermaid 图表 · 多标签与 Ctrl+K 命令面板 · 中英双语热切 · Ed25519 签名与二进制差分更新
+
+---
+
+## 📥 全平台下载选型指南（对应版本怎么选？）
+
+请按您的**操作系统与芯片架构**直接选择对应安装包（均为零运行时依赖原生构建，开箱即用）：
+
+| 操作系统与芯片架构 | 推荐下载的文件 | 说明与安装方式 |
+|---|---|---|
+| **Windows 10 (1903+) / Windows 11（64 位 x64）** | **`Velo-MD-Setup-x64.exe`**（标准安装版）<br>或 `velo-md.exe` / `Velo-MD-Windows.zip`（单文件绿色版） | DirectX 11 GPU 硬件加速；标准安装版自动创建开始菜单/桌面快捷方式并关联 `.md`/`.markdown` 文件；绿色版免安装双击即用 |
+| **macOS 12.3+ Monterey 及以上（M1 / M2 / M3 / M4 芯片 Mac）** | **`Velo-MD-macOS-arm64.dmg`**（推荐）<br>或 `Velo-MD-macOS-arm64.zip` / `Velo-MD-macOS-universal.dmg` | 纯 Apple Silicon 原生包体积更小、Metal 硬件加速；打开 `.dmg` 将 `Velo-MD.app` 拖入 `Applications` |
+| **macOS 12.3+ Monterey 及以上（Intel 芯片 Mac）** | **`Velo-MD-macOS-x86_64.dmg`**（推荐）<br>或 `Velo-MD-macOS-x86_64.zip` / `Velo-MD-macOS-universal.dmg` | 纯 Intel 原生包体积更小；打开 `.dmg` 将 `Velo-MD.app` 拖入 `Applications` |
+| **macOS 12.3+（不确定芯片型号 / 跨机型通用）** | **`Velo-MD-macOS-universal.dmg`** / `.zip` | Universal2 单包同时内含 `arm64 + x86_64` 双架构，Intel 与 M 系列 Mac 均可原生运行 |
+| **Ubuntu 22.04+ / 24.04+、Debian 12+、Mint、Deepin/UOS（x86_64 电脑）** | **`velo-md_1.2.1_amd64.deb`** | 执行 `sudo apt install ./velo-md_1.2.1_amd64.deb`，自动补全运行库并注册桌面图标与 `.md` 文件关联 |
+| **Ubuntu 22.04+ / 24.04+、Debian 12+（ARM64 / 树莓派 4/5 等）** | **`velo-md_1.2.1_arm64.deb`** | 执行 `sudo apt install ./velo-md_1.2.1_arm64.deb`，原生 Wayland & X11 + Vulkan 硬件加速 |
+| **Arch Linux / Manjaro / Fedora / openSUSE 等通用 Linux（x86_64）** | **`Velo-MD-Linux-x86_64.tar.gz`** | 解压后运行 `./install.sh`（用户级 `~/.local`，免 root）或 `sudo ./install.sh --system` |
+| **Arch Linux ARM / Asahi Linux 等通用 Linux（ARM64 / aarch64）** | **`Velo-MD-Linux-aarch64.tar.gz`** | 解压后运行 `./install.sh` 即可安装桌面快捷方式与 `.md` 关联 |
+
+---
+
+## ✨ v1.2.1 核心更新
+
+- **正式启用 Ed25519 / Minisign 非对称签名与官方公钥静态固化**：四平台二进制内置官方 Ed25519 发布公钥（`RWQXxGTmw2au0sEy6/Rx/YfrrO9iEaPfg1s8f0gMSVfyVJFbDdzDBb0K`，Key ID `17c464e6c366aed2`），发布同步附带经 CI 严格自验签的 `update-manifest.json.minisig` 与 `SHA256SUMS.txt.minisig`；
+- **`VDELTA01` 纯 Rust 二进制差分补丁**：自动生成相对上一版本的 `.vdelta` 增量补丁，客户端更新优先下载极小差分包本地重建，异常无缝回退完整包；
+- **完整继承 v1.2.0 全部核心特性**：多标签工作区、自动保存与冲突检测、原生 Typst 矢量 PDF 导出、纯 Rust Mermaid、动图播放、可视化表格编辑器、中英双语热切与全平台原生安装包。
+
+**完整提交记录**：https://github.com/yijinglab/velo-md/compare/v1.2.0...v1.2.1
+""",
     "v1.2.0": """# Velo-MD v1.2.0
 
 > **Rust + GPUI + Ropey + Typst 0.13 原生构建的高性能流式 Markdown 创作工作台**
@@ -334,6 +366,8 @@ def render_release_notes(
 
     if prev_tag:
         compare_url = f"https://github.com/{repo}/compare/{prev_tag}...{tag}"
+    elif tag == "v1.2.2":
+        compare_url = f"https://github.com/{repo}/compare/v1.2.1...v1.2.2"
     elif tag == "v1.2.1":
         compare_url = f"https://github.com/{repo}/compare/v1.2.0...v1.2.1"
     elif tag == "v1.2.0":
