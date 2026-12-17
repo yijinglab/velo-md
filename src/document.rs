@@ -596,7 +596,7 @@ impl Document {
 
             // 分块建表与「UTF-8 校验 + Rope 构建」并行重叠，且一次性预留 EDIT_HEADROOM，
             // 彻底省去 `collect()` 之后的二次 16 MiB 重分配与 8 MiB memcpy。
-            let ((idx_blocks, idx_hard, idx_code, idx_ms), (valid, maybe_rope, r_ms)) =
+            let (idx_res, (valid, maybe_rope, r_ms)) =
                 std::thread::scope(|scope| {
                     let indexer = scope.spawn(|| {
                         let ti = Instant::now();
